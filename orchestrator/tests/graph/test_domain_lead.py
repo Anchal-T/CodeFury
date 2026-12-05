@@ -168,7 +168,7 @@ def test_passing_reconcile_report_is_merged_and_done(store, worktrees, git_repo)
     report = Report(
         task_id=recon.id, agent=f"worker:{recon.id}", summary="resolved",
         diff_ref=worktrees.branch_name(recon.id), tests_passed=True,
-        tokens_used=0, blockers=[],
+        commit_sha=worktrees.branch_tip(recon.id), tokens_used=0, blockers=[],
     )
 
     decision = review(
@@ -229,7 +229,7 @@ def test_reconcile_merge_conflicting_again_escalates(store, worktrees, git_repo)
     report = Report(
         task_id=recon.id, agent=f"worker:{recon.id}", summary="wrote resolution",
         diff_ref=worktrees.branch_name(recon.id), tests_passed=True,
-        tokens_used=0, blockers=[],
+        commit_sha=worktrees.branch_tip(recon.id), tokens_used=0, blockers=[],
     )
 
     decision = review(
@@ -244,3 +244,37 @@ def test_reconcile_merge_conflicting_again_escalates(store, worktrees, git_repo)
     assert decision.escalated == [recon.id]
     assert any(CONFLICT_BLOCKER_PREFIX in b for b in decision.blockers)
     assert store.get_task(recon.id).status == "failed"
+
+
+def test_reconcile_pass_without_reviewed_sha_escalates_without_merging(
+    store, worktrees, git_repo
+) -> None:
+    """A passing reconciliation report with no recorded commit cannot be verified,
+    so the lead escalates it instead of merging the branch."""
+    recon = Task(
+        id="mgr-1-reconcile-1", parent_id="lead-1", level=0,
+        goal="resolve shared.txt", deliverable="integrated", dependencies=[],
+        status="review", domain="backend",
+    )
+    store.save_task(recon)
+    worktree = worktrees.create(recon.id)
+    (worktree / "shared.txt").write_text("unverified\n", encoding="utf-8")
+    worktrees.commit(recon.id, "reconcile change")
+    report = Report(
+        task_id=recon.id, agent=f"worker:{recon.id}", summary="resolved",
+        diff_ref=worktrees.branch_name(recon.id), tests_passed=True,
+        tokens_used=0, blockers=[],
+    )
+
+    decision = review(
+        store,
+        worktrees,
+        results=[make_manager_result(final_status="review")],
+        reports=[report],
+        recons=[recon.model_dump()],
+        attempts={"mgr-1": 1},
+    )
+    assert decision.merged_recons == []
+    assert decision.escalated == [recon.id]
+    assert any("reviewed commit SHA missing" in b for b in decision.blockers)
+    assert not (git_repo / "shared.txt").exists()

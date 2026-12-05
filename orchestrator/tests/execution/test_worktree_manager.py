@@ -4,10 +4,9 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
 from orchestrator.contracts import CONFLICT_BLOCKER_PREFIX
+from orchestrator.execution.merge_errors import MergeConflictError
 from orchestrator.execution.worktree_manager import (
-    MergeConflictError,
     WorktreeManager,
     find_repo_root,
     sanitize_worker_id,
@@ -15,7 +14,9 @@ from orchestrator.execution.worktree_manager import (
 
 
 def _git(args: list[str], cwd: Path) -> str:
-    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, shell=False)
+    proc = subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True, shell=False
+    )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout
 
@@ -42,16 +43,16 @@ def test_sanitize_worker_id_strips_invalid_chars() -> None:
     assert sanitize_worker_id("") == "unknown"
 
 
-def test_create_makes_worktree_and_branch(manager: WorktreeManager, git_repo: Path) -> None:
+def test_create_makes_worktree_and_branch(
+    manager: WorktreeManager, git_repo: Path
+) -> None:
     path = manager.create("w1")
     assert path.is_dir()
     assert "orchestrator/worker-w1" in _git(["branch", "--list"], cwd=git_repo)
     assert str(path) in _git(["worktree", "list"], cwd=git_repo)
 
 
-def test_branch_prefix_namespaces_eval_branches(
-    git_repo: Path, tmp_path: Path
-) -> None:
+def test_branch_prefix_namespaces_eval_branches(git_repo: Path, tmp_path: Path) -> None:
     """Phase 12: eval replays reuse task ids — a custom branch prefix keeps
     their branches from clobbering real worker branches."""
     eval_manager = WorktreeManager(
@@ -109,40 +110,98 @@ def test_changed_files_survives_base_movement(
     assert manager.changed_files("w1") == ["worker.txt"]
 
 
-def test_create_is_idempotent_for_retries(manager: WorktreeManager) -> None:
-    """A retried task id must get a fresh worktree, not a collision error."""
+def test_create_requires_explicit_reuse_for_retry(manager: WorktreeManager) -> None:
+    """A task's retained workspace is replaced only after retry authorization."""
     first = manager.create("w5")
     (first / "leftover.txt").write_text("stale attempt\n", encoding="utf-8")
     manager.commit("w5", "first attempt")
 
-    second = manager.create("w5")
+    with pytest.raises(RuntimeError, match="already exists"):
+        manager.create("w5")
+    assert (first / "leftover.txt").is_file()
+
+    second = manager.create("w5", manager.head_sha(), allow_reuse=True)
     assert second == first
     assert second.is_dir()
-    assert not (second / "leftover.txt").exists(), "retry must start from a clean worktree"
+    assert not (second / "leftover.txt").exists(), (
+        "retry must start from a clean worktree"
+    )
     (second / "retry.txt").write_text("fresh\n", encoding="utf-8")
     assert manager.commit("w5", "retry attempt") is True
 
 
-def test_merge_brings_changes_into_repo(manager: WorktreeManager, git_repo: Path) -> None:
+def test_create_pins_worktree_to_requested_commit(
+    manager: WorktreeManager, git_repo: Path
+) -> None:
+    base_sha = manager.head_sha()
+    (git_repo / "later.txt").write_text("later\n", encoding="utf-8")
+    _git(["add", "-A"], cwd=git_repo)
+    _git(["commit", "-m", "move base"], cwd=git_repo)
+
+    path = manager.create("pinned", base_sha)
+
+    assert _git(["rev-parse", "HEAD"], cwd=path).strip() == base_sha
+    assert not (path / "later.txt").exists()
+
+
+def test_missing_base_commit_does_not_remove_owned_worktree(
+    manager: WorktreeManager,
+) -> None:
+    path = manager.create("owned")
+    (path / "keep.txt").write_text("preserve\n", encoding="utf-8")
+    manager.commit("owned", "keep workspace")
+    before = manager.branch_tip("owned")
+
+    with pytest.raises(RuntimeError, match="resolve commit"):
+        manager.create("owned", "0" * 40, allow_reuse=True)
+
+    assert path.is_dir()
+    assert (path / "keep.txt").is_file()
+    assert manager.branch_tip("owned") == before
+
+
+def test_merge_rejects_a_branch_tip_changed_after_review(
+    manager: WorktreeManager, git_repo: Path
+) -> None:
+    path = manager.create("reviewed")
+    (path / "change.txt").write_text("reviewed\n", encoding="utf-8")
+    manager.commit("reviewed", "reviewed change")
+    reviewed_tip = manager.branch_tip("reviewed")
+    (path / "change.txt").write_text("changed after review\n", encoding="utf-8")
+    manager.commit("reviewed", "unreviewed change")
+
+    with pytest.raises(RuntimeError, match="branch changed after review"):
+        manager.merge("reviewed", expected_sha=reviewed_tip)
+
+    assert not (git_repo / "change.txt").exists()
+
+
+def test_merge_brings_changes_into_repo(
+    manager: WorktreeManager, git_repo: Path
+) -> None:
     manager.create("w2")
     (manager.worktree_path("w2") / "merged.txt").write_text("data\n", encoding="utf-8")
     manager.commit("w2", "add merged")
-    manager.merge("w2")
+    manager.merge("w2", expected_sha=manager.branch_tip("w2"))
     assert (git_repo / "merged.txt").read_text(encoding="utf-8") == "data\n"
 
 
-def test_failed_merge_aborts_and_leaves_repo_clean(manager: WorktreeManager, git_repo: Path) -> None:
+def test_failed_merge_aborts_and_leaves_repo_clean(
+    manager: WorktreeManager, git_repo: Path
+) -> None:
     """A conflicted merge must not leave MERGE_HEAD dangling: the repo stays
     clean so subsequent merges (other workers) still work."""
     manager.create("w6")
-    (manager.worktree_path("w6") / "conflict.txt").write_text("worker version\n", encoding="utf-8")
+    (manager.worktree_path("w6") / "conflict.txt").write_text(
+        "worker version\n", encoding="utf-8"
+    )
     manager.commit("w6", "worker change")
     (git_repo / "conflict.txt").write_text("base version\n", encoding="utf-8")
     _git(["add", "-A"], cwd=git_repo)
     _git(["commit", "-m", "base change"], cwd=git_repo)
 
     with pytest.raises(RuntimeError):
-        manager.merge("w6")
+        manager.merge("w6", expected_sha=manager.branch_tip("w6"))
 
     status = _git(["status", "--porcelain"], cwd=git_repo)
     assert "UU" not in status, "no unmerged paths may remain"
@@ -152,7 +211,7 @@ def test_failed_merge_aborts_and_leaves_repo_clean(manager: WorktreeManager, git
     manager.create("w7")
     (manager.worktree_path("w7") / "later.txt").write_text("later\n", encoding="utf-8")
     manager.commit("w7", "later change")
-    manager.merge("w7")
+    manager.merge("w7", expected_sha=manager.branch_tip("w7"))
     assert (git_repo / "later.txt").read_text(encoding="utf-8") == "later\n"
 
 
@@ -161,14 +220,16 @@ def test_merge_conflict_raises_typed_error_naming_files(
 ) -> None:
     """The Domain Lead needs the conflicted paths to write the reconciler goal."""
     manager.create("w8")
-    (manager.worktree_path("w8") / "conflict.txt").write_text("worker version\n", encoding="utf-8")
+    (manager.worktree_path("w8") / "conflict.txt").write_text(
+        "worker version\n", encoding="utf-8"
+    )
     manager.commit("w8", "worker change")
     (git_repo / "conflict.txt").write_text("base version\n", encoding="utf-8")
     _git(["add", "-A"], cwd=git_repo)
     _git(["commit", "-m", "base change"], cwd=git_repo)
 
     with pytest.raises(MergeConflictError) as excinfo:
-        manager.merge("w8")
+        manager.merge("w8", expected_sha=manager.branch_tip("w8"))
     assert excinfo.value.conflicted_files == ["conflict.txt"]
 
 

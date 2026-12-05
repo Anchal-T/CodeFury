@@ -8,27 +8,108 @@ import asyncio
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor as CallerPool
 from pathlib import Path
 
 import pytest
-
 from orchestrator.config import BudgetsConfig
 from orchestrator.contracts import Task
 from orchestrator.execution.cli_runner import AgentCliRunner
+from orchestrator.execution.local_executor import LocalExecutor
 from orchestrator.execution.runner import RunnerResult
 from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.budget import BUDGET_EXHAUSTED_PREFIX, BudgetTracker
-from orchestrator.graph.worker import (
-    make_worker_node,
-    run_worker_task,
+from orchestrator.graph.worker_node import (
+    make_worker_node as _make_worker_node,
 )
+from orchestrator.graph.worker_node import (
+    run_worker_task as _run_worker_task,
+)
+from orchestrator.graph.worker_attempts import WorkerAttemptRegistry
 from orchestrator.memory.store import StateStore
 
 FAKE_WORKER = Path(__file__).resolve().parents[2] / "scripts" / "fake_worker.py"
 
 
+def _local_executor(worktrees: WorktreeManager, runner) -> LocalExecutor:
+    return LocalExecutor(
+        worktrees=worktrees,
+        runner=runner,
+        repo_id=str(worktrees.repo_root.resolve()),
+        worker_timeout_s=getattr(runner, "timeout", 1800.0),
+    )
+
+
+def run_worker_task(
+    task: Task,
+    *,
+    store: StateStore,
+    worktrees: WorktreeManager | None = None,
+    runner=None,
+    executor: LocalExecutor | None = None,
+    test_command: list[str],
+    attempt: int = 1,
+    **kwargs,
+):
+    """Adapt existing pipeline tests to the Executor-backed Worker API."""
+    if executor is None:
+        assert worktrees is not None and runner is not None
+        with _local_executor(worktrees, runner) as executor:
+            report = _run_worker_task(
+                task,
+                store=store,
+                executor=executor,
+                repo_id=executor.repo_id,
+                base_sha_provider=worktrees.head_sha,
+                worker_timeout_s=executor.worker_timeout_s,
+                test_command=test_command,
+                attempt=attempt,
+                **kwargs,
+            )
+            executor.resolve_review(task.id, attempt)
+            return report
+    assert worktrees is not None
+    return _run_worker_task(
+        task,
+        store=store,
+        executor=executor,
+        repo_id=executor.repo_id,
+        base_sha_provider=worktrees.head_sha,
+        worker_timeout_s=executor.worker_timeout_s,
+        test_command=test_command,
+        attempt=attempt,
+        **kwargs,
+    )
+
+
+def make_worker_node(
+    *,
+    store: StateStore,
+    worktrees: WorktreeManager | None = None,
+    runner=None,
+    executor: LocalExecutor | None = None,
+    test_command: list[str],
+    max_workers: int = 3,
+    **kwargs,
+):
+    if executor is None and worktrees is not None and runner is not None:
+        executor = _local_executor(worktrees, runner)
+    return _make_worker_node(
+        store=store,
+        executor=executor,
+        repo_id=executor.repo_id if executor is not None else "",
+        base_sha_provider=worktrees.head_sha if worktrees is not None else lambda: "",
+        worker_timeout_s=executor.worker_timeout_s if executor is not None else 1800.0,
+        test_command=test_command,
+        max_workers=max_workers,
+        **kwargs,
+    )
+
+
 def _git(args: list[str], cwd: Path) -> str:
-    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, shell=False)
+    proc = subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True, shell=False
+    )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout
 
@@ -105,7 +186,9 @@ def test_failing_tests_fail_the_task(pipeline) -> None:
     assert store.get_task("t-42").status == "failed"
 
 
-def test_worker_timeout_blocks_and_fails(tmp_path: Path, git_repo: Path, python_bin: str) -> None:
+def test_worker_timeout_blocks_and_fails(
+    tmp_path: Path, git_repo: Path, python_bin: str
+) -> None:
     store = StateStore(tmp_path / "data" / "orchestrator.db")
     store.init_schema()
     try:
@@ -128,7 +211,9 @@ def test_worker_timeout_blocks_and_fails(tmp_path: Path, git_repo: Path, python_
         store.close()
 
 
-def test_blocked_marker_becomes_blocker(git_repo: Path, tmp_path: Path, python_bin: str) -> None:
+def test_blocked_marker_becomes_blocker(
+    git_repo: Path, tmp_path: Path, python_bin: str
+) -> None:
     store = StateStore(tmp_path / "data" / "orchestrator.db")
     store.init_schema()
     try:
@@ -153,7 +238,9 @@ def test_blocked_marker_becomes_blocker(git_repo: Path, tmp_path: Path, python_b
         store.close()
 
 
-def test_test_timeout_saves_failed_report(git_repo: Path, tmp_path: Path, python_bin: str) -> None:
+def test_test_timeout_saves_failed_report(
+    git_repo: Path, tmp_path: Path, python_bin: str
+) -> None:
     """A hung test run must produce a failed Report, not a stuck task."""
     store = StateStore(tmp_path / "data" / "orchestrator.db")
     store.init_schema()
@@ -196,7 +283,7 @@ def test_pipeline_crash_saves_failed_report(git_repo: Path, tmp_path: Path) -> N
             test_command=["anything"],
         )
         assert not report.tests_passed
-        assert any(b.startswith("pipeline error") for b in report.blockers)
+        assert any(b.startswith("execution error") for b in report.blockers)
         assert "boom" in report.summary
         assert store.get_task("t-42").status == "failed"
         assert store.latest_report("t-42") == report
@@ -204,7 +291,9 @@ def test_pipeline_crash_saves_failed_report(git_repo: Path, tmp_path: Path) -> N
         store.close()
 
 
-def test_retry_same_task_id_gets_fresh_worktree(git_repo: Path, tmp_path: Path, python_bin: str) -> None:
+def test_retry_same_task_id_gets_fresh_worktree(
+    git_repo: Path, tmp_path: Path, python_bin: str
+) -> None:
     """Retrying a failed task under the same id must succeed end-to-end."""
     store = StateStore(tmp_path / "data" / "orchestrator.db")
     store.init_schema()
@@ -214,15 +303,28 @@ def test_retry_same_task_id_gets_fresh_worktree(git_repo: Path, tmp_path: Path, 
         failing = [python_bin, "-c", "raise SystemExit(1)"]
         passing = [python_bin, "-c", "print('tests ok')"]
 
-        first = run_worker_task(
-            make_task(), store=store, worktrees=worktrees, runner=runner, test_command=failing
-        )
-        assert not first.tests_passed
+        with _local_executor(worktrees, runner) as executor:
+            first = run_worker_task(
+                make_task(),
+                store=store,
+                worktrees=worktrees,
+                executor=executor,
+                test_command=failing,
+                attempt=1,
+            )
+            assert not first.tests_passed
 
-        second = run_worker_task(
-            make_task(), store=store, worktrees=worktrees, runner=runner, test_command=passing
-        )
-        assert second.tests_passed
+            executor.resolve_review("t-42", 1, retry=True)
+            second = run_worker_task(
+                make_task(),
+                store=store,
+                worktrees=worktrees,
+                executor=executor,
+                test_command=passing,
+                attempt=2,
+            )
+            assert second.tests_passed
+            executor.resolve_review("t-42", 2)
         assert store.get_task("t-42").status == "review"
     finally:
         store.close()
@@ -244,7 +346,13 @@ class CountingRunner(AgentCliRunner):
             self.max_active = max(self.max_active, self.active)
         try:
             time.sleep(self.hold_s)
-            return RunnerResult(returncode=0, stdout="ok", stderr="", timed_out=False, duration_s=self.hold_s)
+            return RunnerResult(
+                returncode=0,
+                stdout="ok",
+                stderr="",
+                timed_out=False,
+                duration_s=self.hold_s,
+            )
         finally:
             with self._lock:
                 self.active -= 1
@@ -298,8 +406,14 @@ def test_worker_node_semaphore_caps_concurrency(
         worktrees = WorktreeManager(git_repo, git_repo / "workspaces")
         tasks = [
             Task(
-                id=f"t-{n}", parent_id="m-1", level=0, goal=f"g{n}", deliverable="d",
-                dependencies=[], status="pending", assigned_to=None,
+                id=f"t-{n}",
+                parent_id="m-1",
+                level=0,
+                goal=f"g{n}",
+                deliverable="d",
+                dependencies=[],
+                status="pending",
+                assigned_to=None,
             )
             for n in range(3)
         ]
@@ -309,10 +423,19 @@ def test_worker_node_semaphore_caps_concurrency(
         async def scenario(max_workers: int) -> CountingRunner:
             runner = CountingRunner(command=[python_bin, "-c", "pass"])
             node = make_worker_node(
-                store=store, worktrees=worktrees, runner=runner,
-                test_command=[python_bin, "-c", "print('ok')"], max_workers=max_workers,
+                store=store,
+                worktrees=worktrees,
+                runner=runner,
+                test_command=[python_bin, "-c", "print('ok')"],
+                max_workers=max_workers,
             )
-            await asyncio.gather(*(node({"task": t.model_dump()}) for t in tasks))
+            scenario_tasks = [
+                task.model_copy(update={"id": f"{task.id}-{max_workers}"})
+                for task in tasks
+            ]
+            await asyncio.gather(
+                *(node({"task": task.model_dump()}) for task in scenario_tasks)
+            )
             return runner
 
         capped = asyncio.run(scenario(max_workers=1))
@@ -332,7 +455,9 @@ class RecordingRunner:
 
     def run(self, prompt: str, cwd: Path) -> RunnerResult:
         self.prompts.append(prompt)
-        return RunnerResult(returncode=0, stdout="ok", stderr="", timed_out=False, duration_s=0.0)
+        return RunnerResult(
+            returncode=0, stdout="ok", stderr="", timed_out=False, duration_s=0.0
+        )
 
 
 def make_domain_task(domain: str | None) -> Task:
@@ -401,7 +526,9 @@ def test_worker_node_threads_state_feedback(
         task = make_task()
         store.save_task(task)
 
-        update = asyncio.run(node({"task": task.model_dump(), "feedback": "fix the flub"}))
+        update = asyncio.run(
+            node({"task": task.model_dump(), "feedback": "fix the flub"})
+        )
 
         assert update["reports"][0]["tests_passed"] is True
         assert "fix the flub" in runner.prompts[0]
@@ -701,6 +828,60 @@ def test_runner_reported_tokens_win_over_output_marker(pipeline) -> None:
     assert budget.remaining(0) == 700
 
 
+def test_duplicate_worker_attempt_is_finalized_once(pipeline) -> None:
+    store, worktrees, _, passing_tests, _ = pipeline
+
+    class CountingTokenRunner:
+        timeout = 10.0
+
+        def __init__(self) -> None:
+            self.calls = 0
+            self.lock = threading.Lock()
+
+        def run(self, prompt: str, cwd: Path) -> RunnerResult:
+            with self.lock:
+                self.calls += 1
+            return RunnerResult(
+                returncode=0,
+                stdout="worked",
+                stderr="",
+                timed_out=False,
+                duration_s=0.1,
+                tokens_used=300,
+            )
+
+    runner = CountingTokenRunner()
+    executor = _local_executor(worktrees, runner)
+    attempt_registry = WorkerAttemptRegistry()
+    budget = BudgetTracker(store, BudgetsConfig(worker_tokens=1000))
+
+    def run_duplicate(_index: int):
+        return run_worker_task(
+            make_task(),
+            store=store,
+            worktrees=worktrees,
+            executor=executor,
+            test_command=passing_tests,
+            budget=budget,
+            attempt_registry=attempt_registry,
+        )
+
+    with executor, CallerPool(max_workers=2) as callers:
+        first, second = callers.map(run_duplicate, range(2))
+
+    assert first is second
+    assert runner.calls == 1
+    assert first.commit_sha is not None
+    assert first.tokens_used == 300
+    assert store.total_tokens_by_level(0) == 300
+    report_count = (
+        store.connection()
+        .execute("SELECT COUNT(*) FROM reports WHERE task_id = ?", ("t-42",))
+        .fetchone()[0]
+    )
+    assert report_count == 1
+
+
 def test_critic_flags_test_tampering_and_persists_warnings(pipeline) -> None:
     """Phase 11: the critic runs after the worker commits; its warnings ride
     on the (single) persisted Report."""
@@ -715,7 +896,9 @@ def test_critic_flags_test_tampering_and_persists_warnings(pipeline) -> None:
             (tests_dir / "test_game.py").write_text(
                 "def test_x():\n    assert True\n", encoding="utf-8"
             )
-            return RunnerResult(returncode=0, stdout="ok", stderr="", timed_out=False, duration_s=0.0)
+            return RunnerResult(
+                returncode=0, stdout="ok", stderr="", timed_out=False, duration_s=0.0
+            )
 
     report = run_worker_task(
         make_task(),

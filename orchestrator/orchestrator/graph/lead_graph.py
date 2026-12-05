@@ -11,6 +11,7 @@ section to domains/<domain>/repo_map.md via KnowledgeDocs.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -19,7 +20,8 @@ from langgraph.graph import StateGraph
 from langgraph.types import Send
 
 from orchestrator.contracts import Report, Task
-from orchestrator.execution.runner import Runner
+from orchestrator.execution.executor import Executor
+from orchestrator.execution.tests_runner import run_tests
 from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.retry_policy import RetryPolicy
 from orchestrator.graph.build_graph import TEST_TIMEOUT_S, build_graph
@@ -32,8 +34,8 @@ from orchestrator.graph.outcome_recorder import (
     RecordRequest,
 )
 from orchestrator.graph.state import LeadState
-from orchestrator.execution.tests_runner import run_tests
-from orchestrator.graph.worker import make_worker_node
+from orchestrator.graph.worker_node import make_worker_node
+from orchestrator.graph.worker_attempts import WorkerAttemptRegistry
 from orchestrator.memory.knowledge_docs import KnowledgeDocs
 from orchestrator.memory.store import StateStore
 from orchestrator.memory.vector import recall_context
@@ -61,7 +63,10 @@ def build_lead_graph(
     *,
     store: StateStore,
     worktrees: WorktreeManager,
-    runner: Runner,
+    executor: Executor,
+    repo_id: str,
+    base_sha_provider: Callable[[], str],
+    worker_timeout_s: float,
     decomposer: DomainDecomposer,
     test_command: list[str],
     max_workers: int = 3,
@@ -76,6 +81,8 @@ def build_lead_graph(
     runlog=None,
     memory=None,
     critic: "CriticConfig | None" = None,
+    review_resolver: Callable[[str, int, bool], None] | None = None,
+    attempt_registry: WorkerAttemptRegistry | None = None,
 ):
     """Assemble and compile Architect-less lead → managers → workers graph.
 
@@ -89,13 +96,17 @@ def build_lead_graph(
     knowledge = knowledge or KnowledgeDocs()
     retry_policy = retry_policy or RetryPolicy()
     semaphore = asyncio.Semaphore(max_workers)
+    attempts = attempt_registry or WorkerAttemptRegistry()
 
     # The nested Manager/Worker graph shares this process's single worker cap.
     # Tier-1 memory is wired into every worker via the shared KnowledgeDocs.
     manager_graph = build_graph(
         store=store,
         worktrees=worktrees,
-        runner=runner,
+        executor=executor,
+        repo_id=repo_id,
+        base_sha_provider=base_sha_provider,
+        worker_timeout_s=worker_timeout_s,
         decomposer=worker_decomposer or SingleWorkerDecomposer(),
         retry_policy=retry_policy,
         test_command=test_command,
@@ -108,11 +119,15 @@ def build_lead_graph(
         runlog=runlog,
         memory=memory,
         critic=critic,
+        review_resolver=review_resolver,
+        attempt_registry=attempts,
     )
     reconcile_worker = make_worker_node(
         store=store,
-        worktrees=worktrees,
-        runner=runner,
+        executor=executor,
+        repo_id=repo_id,
+        base_sha_provider=base_sha_provider,
+        worker_timeout_s=worker_timeout_s,
         test_command=test_command,
         max_workers=max_workers,
         tests_timeout=tests_timeout,
@@ -123,6 +138,7 @@ def build_lead_graph(
         runlog=runlog,
         memory=memory,
         critic=critic,
+        attempt_registry=attempts,
     )
 
     recorder = OutcomeRecorder(
@@ -222,8 +238,10 @@ def build_lead_graph(
         resolved = set(state.get("resolved_managers") or [])
         in_reconciliation = set((state.get("reconcile_attempts") or {}).keys())
         pending_results = [
-            r for r in (state.get("manager_results") or [])
-            if r.get("task_id") not in resolved and r.get("task_id") not in in_reconciliation
+            r
+            for r in (state.get("manager_results") or [])
+            if r.get("task_id") not in resolved
+            and r.get("task_id") not in in_reconciliation
         ]
         reports = [Report.model_validate(r) for r in state.get("reports", [])]
         decision = lead_review(
@@ -235,6 +253,8 @@ def build_lead_graph(
             max_reconcile_attempts=max_reconcile_attempts,
             worktrees=worktrees,
             store=store,
+            execution_attempts=dict(state.get("attempts") or {}),
+            review_resolver=review_resolver,
         )
         # A manager whose reconciliation merged cleanly counts as resolved.
         reconciled_managers = [
@@ -271,7 +291,8 @@ def build_lead_graph(
                 decision.blockers.append(INTEGRATION_FAILED_BLOCKER)
                 ever_blockers.append(INTEGRATION_FAILED_BLOCKER)
         escalated_manager_ids = sorted(
-            (set(state.get("escalated") or []) | set(decision.escalated)) & set(total_ids)
+            (set(state.get("escalated") or []) | set(decision.escalated))
+            & set(total_ids)
         )
         _finalize(
             lead_task,
@@ -303,14 +324,12 @@ def build_lead_graph(
             ]
         managers = state.get("manager_tasks") or []
         if managers and not state.get("manager_results"):
-            return [
-                Send("manager", {"manager_task": t}) for t in managers
-            ]
+            return [Send("manager", {"manager_task": t}) for t in managers]
         return END
 
     builder = StateGraph(LeadState)
     builder.add_node("lead", lead)
-    builder.add_node("manager", manager_graph)   # native subgraph node
+    builder.add_node("manager", manager_graph)  # native subgraph node
     builder.add_node("worker", reconcile_worker)
     builder.add_edge(START, "lead")
     builder.add_conditional_edges("lead", route, ["manager", "worker", END])

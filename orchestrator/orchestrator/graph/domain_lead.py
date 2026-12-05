@@ -6,10 +6,13 @@ node wrapper lives in build_graph; this review logic stays pure/injectable.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from orchestrator.contracts import CONFLICT_BLOCKER_PREFIX, Report, Task
-from orchestrator.execution.worktree_manager import MergeConflictError, WorktreeManager
+from orchestrator.execution.merge_errors import MergeConflictError
+from orchestrator.execution.worktree_manager import WorktreeManager
+from orchestrator.graph.merge_gate import require_reviewed_tip
 from orchestrator.memory.store import StateStore
 
 
@@ -25,16 +28,22 @@ def conflict_files_from_blocker(blocker: str) -> list[str]:
 class LeadDecision:
     """Outcome of reviewing all manager results for one lead round."""
 
-    done_managers: list[str] = field(default_factory=list)   # managers finished clean
-    escalated: list[str] = field(default_factory=list)       # ids failed for good
-    reconcile: list[dict] = field(default_factory=list)      # serialized recon Tasks to Send
-    merged_recons: list[str] = field(default_factory=list)   # recon ids merged this round
-    blockers: list[str] = field(default_factory=list)        # aggregate blockers
+    done_managers: list[str] = field(default_factory=list)  # managers finished clean
+    escalated: list[str] = field(default_factory=list)  # ids failed for good
+    reconcile: list[dict] = field(
+        default_factory=list
+    )  # serialized recon Tasks to Send
+    merged_recons: list[str] = field(
+        default_factory=list
+    )  # recon ids merged this round
+    blockers: list[str] = field(default_factory=list)  # aggregate blockers
     all_done: bool = False
 
 
 def _is_conflict_only(blockers: list[str]) -> bool:
-    return bool(blockers) and all(b.startswith(CONFLICT_BLOCKER_PREFIX) for b in blockers)
+    return bool(blockers) and all(
+        b.startswith(CONFLICT_BLOCKER_PREFIX) for b in blockers
+    )
 
 
 def _fail_if_known(store: StateStore, task_id: str) -> None:
@@ -52,6 +61,8 @@ def lead_review(
     max_reconcile_attempts: int,
     worktrees: WorktreeManager,
     store: StateStore,
+    execution_attempts: dict[str, int] | None = None,
+    review_resolver: Callable[[str, int, bool], None] | None = None,
 ) -> LeadDecision:
     """Review the latest state of every manager/reconciliation task.
 
@@ -62,6 +73,12 @@ def lead_review(
     - Any non-conflict blocker → escalate immediately, no reconciler.
     """
     decision = LeadDecision()
+
+    def resolve(task_id: str) -> None:
+        if review_resolver is not None:
+            attempt = (execution_attempts or {}).get(task_id, 1)
+            review_resolver(task_id, attempt, False)
+
     latest_by_task = {report.task_id: report for report in reports}
     unresolved_managers = 0
     open_recons = 0
@@ -72,30 +89,36 @@ def lead_review(
         if report is None:
             open_recons += 1
             continue
-        if report.tests_passed and not report.blockers:
+        report = require_reviewed_tip(report)
+        if report.tests_passed and not report.blockers and report.commit_sha is not None:
             try:
-                worktrees.merge(recon.id)
+                worktrees.merge(recon.id, expected_sha=report.commit_sha)
             except MergeConflictError as exc:
                 decision.escalated.append(recon.id)
-                files = ", ".join(exc.conflicted_files) or "unknown files"
+                conflict_files = ", ".join(exc.conflicted_files) or "unknown files"
                 decision.blockers.append(
                     f"{CONFLICT_BLOCKER_PREFIX} for {recon.id}: reconciliation merge "
-                    f"conflicted again: files: {files}"
+                    f"conflicted again: files: {conflict_files}"
                 )
                 _fail_if_known(store, recon.id)
             except RuntimeError as exc:
                 decision.escalated.append(recon.id)
-                decision.blockers.append(f"reconciliation merge failed for {recon.id}: {exc}")
+                decision.blockers.append(
+                    f"reconciliation merge failed for {recon.id}: {exc}"
+                )
                 _fail_if_known(store, recon.id)
             else:
                 decision.merged_recons.append(recon.id)
                 if store.get_task(recon.id) is not None:
                     store.set_task_status(recon.id, "done")
+            finally:
+                resolve(recon.id)
         else:
             decision.escalated.append(recon.id)
             joined = "; ".join(report.blockers) or "no report details"
             decision.blockers.append(f"reconciliation for {recon.id} failed: {joined}")
             _fail_if_known(store, recon.id)
+            resolve(recon.id)
 
     for result in manager_results:
         manager_id = str(result.get("task_id"))

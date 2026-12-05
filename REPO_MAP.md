@@ -20,45 +20,57 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/scripts/fake_worker.py` — fake worker command for demos/manual testing: failure, fail-until-feedback (Phase 10 loop proof), sleep, target/content, role modes, TOKENS_USED reporting, reconciler self-labeling from '-reconcile-' prompt ids, {prompt}-placeholder flag parsing (dev utility, not imported by the package).
 - `orchestrator/scripts/token_report.py` — per-level token burn report from a run database (Phase 8 budget tuning; dev utility).
 - `orchestrator/orchestrator/__init__.py` — package marker + version.
-- `orchestrator/orchestrator/cli_eval.py` — Phase 12 eval CLI: replays level-0 tasks from a source run database through the current pipeline into namespaced eval worktrees, prints the old-vs-new comparison, optional JSON --out.
+- `orchestrator/orchestrator/cli_eval.py` — Phase 12 eval CLI: replays level-0 tasks through one invocation-scoped LocalExecutor in namespaced eval worktrees, prints the old-vs-new comparison, optional JSON --out.
 - `orchestrator/orchestrator/eval/__init__.py` — package marker for eval replay (Phase 12).
 - `orchestrator/orchestrator/eval/source.py` — read-only (SQLite mode=ro) snapshot of a past run: level-0 tasks + latest reports; task selection with id/limit filters.
-- `orchestrator/orchestrator/eval/replay.py` — EvalRunner: re-dispatches tasks through the current pipeline (prompts/harness/knowledge/critic) into `orchestrator/eval-`-namespaced worktrees; no merging; best-effort worktree cleanup; per-task ReplayResult.
+- `orchestrator/orchestrator/eval/replay.py` — EvalRunner: re-dispatches tasks through the Executor-backed pipeline into namespaced worktrees; no merging; releases review reservations and removes only the worktrees it created (an unowned leftover is kept and surfaced as a blocker); per-task ReplayResult.
 - `orchestrator/orchestrator/eval/compare.py` — old-vs-new comparison: per-task pass/token table, aggregate pass rates and token burn, console render + JSON export.
-- `orchestrator/orchestrator/main.py` — CLI entrypoint (run/manage/lead/status/logs/recall/reindex/eval); run drives Phase 1, manage the Phase 2 graph, lead the Phase 3 graph; status prints the SQLite task tree; logs tails/follows the JSONL run log; recall/reindex expose Tier-3 semantic memory; registers the Phase 4 epic commands, Phase 6 budget/logging wiring, and the Phase 12 eval command.
+- `orchestrator/orchestrator/main.py` — CLI entrypoint (run/manage/lead/status/logs/recall/reindex/eval); creates one LocalExecutor per run/manage/lead invocation and passes it into graph workers; retains status, logging, memory, and governance commands.
 - `orchestrator/orchestrator/cli_status.py` — read-only CLI helpers: task-tree renderer (orphan-safe, token display) and JSONL tailing (newest-run pick, last-N print, partial-line-safe follow loop).
 - `orchestrator/tests/test_cli_status.py` — tree rendering, newest-file selection, tail printing, follow-loop partial-line holdback tests.
-- `orchestrator/orchestrator/cli_epic.py` — Phase 4 epic CLI commands (start/approve): epic planning, duplicate-id rejection, approved-leads resume, pending_approval gate.
+- `orchestrator/orchestrator/cli_epic.py` — Phase 4 epic CLI commands (start/approve): epic planning, duplicate-id rejection, approved-leads resume with one shared LocalExecutor, pending_approval gate.
 - `orchestrator/orchestrator/__main__.py` — enables `python -m orchestrator`.
 - `orchestrator/orchestrator/config.py` — typed config.yaml loader (paths/execution/concurrency/retries/budgets) with WORKER_CMD env override (legacy ZCODE_CMD accepted), execution.harness selection, and concurrency/budget validation.
 - `orchestrator/orchestrator/prompts.py` — builds the worker prompt from a Task contract, prepending the latest Tier-1 knowledge section and (on retries, Phase 10) the previous-attempt feedback block.
-- `orchestrator/orchestrator/contracts.py` — Task/Report pydantic models (incl. pending_approval status), the only objects crossing levels; Report carries critic warnings (Phase 11) plus the CONFLICT_BLOCKER_PREFIX convention.
+- `orchestrator/orchestrator/contracts.py` — Task/Report pydantic models (incl. pending_approval status), the only objects crossing levels; Report includes reviewed commit SHA and critic warnings.
 - `orchestrator/orchestrator/logging_setup.py` — thread-safe JSONL RunLogger; setup_logging opens logs/run_<UTC ts>.jsonl per invocation.
 - `orchestrator/orchestrator/graph/__init__.py` — package marker for graph nodes.
 - `orchestrator/orchestrator/graph/architect.py` — Level 3 epic planning with the pending_approval gate, epic finalization + PROJECT_STATE.md, and the checkpoint-aware approved-leads resume driver (stable thread ids).
-- `orchestrator/orchestrator/graph/domain_lead.py` — Level 2 lead review: conflict-only reconciliation dispatch (capped once), immediate escalation of other failures.
+- `orchestrator/orchestrator/graph/domain_lead.py` — Level 2 lead review: merges reviewed reconciliation tips, releases executor reservations, dispatches conflict-only reconciliation once, escalates other failures.
 - `orchestrator/tests/graph/test_domain_lead.py` — lead_review tests: reconcile-once cap, escalation rules, recon merge outcomes.
 - `orchestrator/orchestrator/graph/state.py` — OrchestratorState + LeadState schemas with fan-out-safe reducers (append lists, max-merge attempts).
 - `orchestrator/orchestrator/graph/decompose.py` — Decomposer protocol (Domain/Epic specializations) with planning-context seam; Static* decomposers (levels 0/1/2) and Single* defaults.
 - `orchestrator/orchestrator/graph/critic.py` — deterministic report critic (Phase 11): fnmatch heuristics over the worker's diff and Report (test-file tampering, forbidden paths, churn cap, empty-diff/empty-summary, BLOCKED.md inconsistency); pure, 'critic:'-prefixed warnings.
 - `orchestrator/tests/graph/test_critic.py` — critic heuristic tests: one per rule, negatives, prefix contract.
-- `orchestrator/orchestrator/graph/manager.py` — Level 1 review logic: merge gating, retry decisions with previous-attempt feedback attached to retry dispatches (Phase 10), strict critic-warning promotion (Phase 11), conflict handling, parent finalization with post-merge integration tests.
+- `orchestrator/orchestrator/graph/manager.py` — Level 1 review logic: verifies reported branch tips before merge (a pass without a recorded commit SHA becomes a blocker), fails stale-tip or failed merges with a blocker, releases executor reservations, authorizes reviewed retries, applies feedback/critic/conflict policy, finalizes parents after integration tests.
 - `orchestrator/orchestrator/graph/feedback.py` — retry feedback builder (Phase 10): renders a failed Report into a capped 'Previous attempt feedback' prompt block (blockers, summary); empty when nothing actionable.
 - `orchestrator/tests/graph/test_feedback.py` — feedback builder tests: content, empty case, hard cap with truncation marker, cap degenerate case.
-- `orchestrator/orchestrator/graph/worker.py` — Level 0 pipeline (run_worker_task): harness-agnostic Runner injection, token attribution (runner-reported or output convention), budget-gated dispatch, Tier-1 knowledge + retry-feedback injection into prompts, post-commit critic warnings (Phase 11), task_start/task_end events, async node factory with concurrency cap.
-- `orchestrator/orchestrator/graph/lead_graph.py` — Level 2 lead StateGraph: nested manager subgraph via Send, capped reconciliation, repo_map.md append, Tier-1 knowledge + semantic-recall planning seam + checkpoint wiring.
-- `orchestrator/orchestrator/graph/build_graph.py` — wires Manager/Worker into one LangGraph StateGraph with Send fan-out, retry routing, per-manager summaries, and Tier-1 knowledge wiring.
+- `orchestrator/orchestrator/graph/worker.py` — Level 0 pipeline (run_worker_task): submits and waits through the Executor protocol, owns prompts/budgets/token attribution/report persistence/critic.
+- `orchestrator/orchestrator/graph/worker_node.py` — async LangGraph Level 0 node factory (make_worker_node) with the shared concurrency cap; split from worker.py.
+- `orchestrator/orchestrator/graph/merge_gate.py` — merge precondition: a passing report without a recorded commit SHA gains a blocker instead of merging unverified.
+- `orchestrator/orchestrator/graph/lead_graph.py` — Level 2 lead StateGraph: shares one Executor and Worker attempt registry across nested manager/reconciliation workers, with capped reconciliation, knowledge docs, and checkpoint wiring.
+- `orchestrator/orchestrator/graph/build_graph.py` — injects Executor and review callback into the Manager/Worker StateGraph; wires Send fan-out, retry routing, summaries, and Tier-1 knowledge.
 - `orchestrator/orchestrator/execution/__init__.py` — package marker for execution layer.
+- `orchestrator/orchestrator/execution/executor.py` — immutable execution request/handle/result contracts and the backend-neutral Executor protocol.
+- `orchestrator/orchestrator/execution/local_executor.py` — local execution pipeline: pinned worktree, agent, tests, commit, and terminal result.
+- `orchestrator/orchestrator/execution/registry.py` — thread-safe in-memory idempotency/state registry and review-scoped workspace reservations.
 - `orchestrator/orchestrator/execution/runner.py` — harness contract layer (Phase 9): Runner protocol, RunnerResult (incl. runner-reported tokens_used), agent-CLI TOKENS_USED convention, and the config→runner factory with an extensible harness registry.
 - `orchestrator/orchestrator/execution/cli_runner.py` — built-in agent-CLI harness adapter: cross-platform worker subprocess wrapper (injectable worker_command, {prompt} injection, psutil tree-kill on timeout, token attribution from output); ZCodeRunner kept as alias.
-- `orchestrator/orchestrator/execution/worktree_manager.py` — worktree create/commit/merge/remove, configurable branch prefix (eval namespacing), merge-base-anchored changed_files (Phase 11 critic input), repo-root discovery, MergeConflictError with conflicted-file extraction.
-- `orchestrator/orchestrator/execution/tests_runner.py` — runs the test command inside a worktree (list-form, shell=False); timeout = failure, never an exception (split from worker.py, Phase 11).
+- `orchestrator/orchestrator/execution/merge_errors.py` — MergeConflictError and git conflict-output parsing (split from worktree_manager.py).
+- `orchestrator/orchestrator/execution/build_executor.py` — builds the local Executor from loaded config; shared by the run/manage/lead/epic/eval CLIs.
+- `orchestrator/orchestrator/execution/worktree_manager.py` — validates and pins worktree base commits, protects branch reuse, commits changes, verifies reviewed tips before merge, and supports eval namespaces/conflict reporting.
+- `orchestrator/orchestrator/execution/tests_runner.py` — runs test commands inside worktrees (list-form, shell=False) and returns pass, timeout, output, and exit-code data.
 - `orchestrator/tests/execution/test_tests_runner.py` — test-gate tests: pass/fail outputs, exit-code-5 pass, timeout-is-failure contract.
 - `orchestrator/tests/execution/test_runner.py` — harness contract tests: token convention, RunnerResult defaults, protocol conformance, factory wiring + registry extension.
 - `orchestrator/tests/execution/test_cli_runner.py` — CLI adapter tests: prompt passing (append + {prompt} forms), exit codes, timeout tree-kill.
-- `orchestrator/tests/execution/test_worktree_manager.py` — worktree create/commit/merge lifecycle tests against a temp git repo, incl. typed merge-conflict errors.
+- `orchestrator/tests/execution/test_worktree_manager.py` — pinned worktree/reuse/merge-tip lifecycle tests against a temp git repo, including typed merge-conflict errors.
+- `orchestrator/tests/execution/test_local_executor.py` — local executor outcome tests: success, no-op, worker/test failures, timeouts, blocked marker, runner exceptions.
+- `orchestrator/tests/execution/test_local_executor_lifecycle.py` — local executor lifecycle tests: idempotency, cancellation, workspace collisions, review-authorized retries, invalid requests.
+- `orchestrator/tests/execution/local_executor_support.py` — shared FakeRunner, git helper, and request builder for the LocalExecutor tests.
+- `orchestrator/tests/execution/test_merge_errors.py` — conflicted-file parsing and MergeConflictError shape.
+- `orchestrator/tests/execution/test_build_executor.py` — executor factory wiring from config (repo ID, worker timeout, worktrees).
 - `orchestrator/tests/eval/test_source.py` — snapshot loading, read-only enforcement (byte-identical source), id/limit selection with unknown-id naming.
-- `orchestrator/tests/eval/test_replay.py` — EvalRunner tests: replay + persistence, default worktree cleanup, keep flag, eval branch namespacing, failure-capture.
+- `orchestrator/tests/eval/test_replay.py` — EvalRunner tests: replay + persistence, default worktree cleanup, keep flag, eval branch namespacing, failure-capture, unowned leftover preservation.
 - `orchestrator/tests/eval/test_compare.py` — comparison math, console render, JSON round trip, empty-report handling.
 - `orchestrator/tests/eval/test_cli_eval.py` — end-to-end eval CLI against a toy repo + seeded source db; source DB byte-identical; eval db separate; unknown-task-id error.
 - `orchestrator/orchestrator/memory/__init__.py` — package marker for memory tier.
@@ -80,7 +92,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/test_contracts.py` — Task/Report contract tests: domain field, conflict-blocker convention.
 - `orchestrator/tests/test_config.py` — config loading: real file, defaults, env override, budgets caps (null = uncapped), paths.logs.
 - `orchestrator/tests/test_prompts.py` — worker prompt content tests.
-- `orchestrator/tests/test_main.py` — manage/lead/start/approve CLI end-to-end tests via CliRunner, plus status tree and logs tailing commands.
+- `orchestrator/tests/test_main.py` — manage/lead/start/approve CLI tests, checkpoint resume, and safe refusal to overwrite an unowned worktree after a hard process stop.
 - `orchestrator/tests/graph/test_architect.py` — architect tests: epic planning gate, finalization, PROJECT_STATE appends, approved-leads resume.
 - `orchestrator/tests/test_fake_worker.py` — fake worker script behavior incl. failure mode and TOKENS_USED reporting.
 - `orchestrator/tests/governance/test_retry_policy.py` — retry/escalation cap boundary tests.
@@ -88,12 +100,23 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/test_token_report.py` — token report utility tests: per-level table, empty/missing databases.
 - `orchestrator/tests/test_logging_setup.py` — RunLogger tests: timestamped file, JSON line format, ordering, thread-safety, idempotent close.
 - `orchestrator/tests/test_cross_platform_audit.py` — suite-enforced portability audit (plan §7): no shell spawns/string commands/os.path, psutil-only kills, lightweight deps.
-- `orchestrator/tests/graph/test_worker.py` — Phase 1 pipeline tests (incl. TOKENS_USED parsing, budget-gated dispatch, JSONL events) + async worker node and semaphore cap tests.
+- `orchestrator/tests/graph/test_merge_gate.py` — reviewed-tip gate: passing reports without a commit SHA gain a blocker; others unchanged.
+- `orchestrator/tests/graph/test_worker.py` — Executor-backed Worker tests for reports, retries, exact-once tokens/reports, critics, budget gates, logging, and concurrency.
 - `orchestrator/tests/graph/test_decompose.py` — StaticDecomposer and StaticDomainDecomposer child-task tests.
 - `orchestrator/tests/graph/test_lead_graph.py` — lead graph E2E: clean managers, conflict→reconciliation, escalation, empty decomposition.
 - `orchestrator/tests/graph/test_state.py` — state reducer tests (append lists, max-merge attempts).
 - `orchestrator/tests/graph/test_manager.py` — manager review tests: merge, retry, conflict, finalization.
 - `orchestrator/tests/e2e/test_epic_end_to_end.py` — Phase 8 end-to-end: full Architect→Lead→Manager→Worker hierarchy via real CLI, plus concurrency soak and zombie hygiene.
 - `orchestrator/tests/graph/test_build_graph.py` — end-to-end graph tests: fan-out merge, retry-cap termination, empty decomposition, manager_results contract.
+- `orchestrator/orchestrator/graph/worker_attempts.py` — process-local exact-once coordination for Worker attempt report finalization.
+- `.cursor/skills/verify-codefury/SKILL.md` — verification workflow for the CodeFury CLI, its isolated driver, evidence, and feature map.
+- `.cursor/skills/verify-codefury/scripts/drive_cli.py` — disposable Git fixture driver for the public run, manager, lead, epic, and eval CLI journeys.
+- `.cursor/skills/verify-codefury/scripts/verification_fixture.py` — isolated Git/runtime fixture, subprocess capture, and command helpers for the CLI verifier.
+- `.cursor/skills/verify-codefury/features/README.md` — index of user-facing CodeFury CLI verification journeys.
+- `.cursor/skills/verify-codefury/features/run-task.md` — verification flow and observable outcomes for `orchestrator run`.
+- `.cursor/skills/verify-codefury/features/hierarchical-execution.md` — verification flows for `orchestrator manage` and `orchestrator lead`.
+- `.cursor/skills/verify-codefury/features/epic-approval.md` — verification flow for epic planning, approval, and resume.
+- `.cursor/skills/verify-codefury/features/status-and-logs.md` — read-only verification of persisted tasks and JSONL run logs.
+- `.cursor/skills/verify-codefury/features/eval-replay.md` — verification flow for isolated evaluation replay and source-database preservation.
 - `orchestrator/orchestrator/graph/outcome_recorder.py` — shared finalization: terminal status, aggregate Report, integration gate, knowledge-doc append (INTEGRATION_FAILED_BLOCKER).
 - `orchestrator/tests/graph/test_outcome_recorder.py` — recorder tests: ok/failed status mapping, integration gate blocker, knowledge append.

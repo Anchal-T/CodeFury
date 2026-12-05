@@ -26,8 +26,8 @@ from orchestrator.cli_status import (
 )
 from orchestrator.config import load_config
 from orchestrator.contracts import Task
+from orchestrator.execution.build_executor import build_local_executor
 from orchestrator.execution.worktree_manager import WorktreeManager, find_repo_root
-from orchestrator.execution.runner import build_runner
 from orchestrator.governance.budget import BudgetTracker
 from orchestrator.governance.retry_policy import RetryPolicy
 from orchestrator.graph.build_graph import build_graph
@@ -75,7 +75,9 @@ _FOLLOW_INTERVAL_S = 0.5
     type=click.Path(path_type=Path),
     help="Path to config.yaml.",
 )
-def run(goal: str, deliverable: str | None, task_id: str | None, config_path: Path) -> None:
+def run(
+    goal: str, deliverable: str | None, task_id: str | None, config_path: Path
+) -> None:
     """Run one Task through the Phase 1 single-worker loop."""
     config = load_config(config_path)
     base = config_path.resolve().parent
@@ -90,26 +92,29 @@ def run(goal: str, deliverable: str | None, task_id: str | None, config_path: Pa
         status="pending",
         assigned_to=None,
     )
-    runner = build_runner(config.execution)
     # Relative paths in config.yaml resolve against the config file's
     # directory (base), so runtime artifacts stay under orchestrator/.
     worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
+    executor = build_local_executor(config, worktrees, repo_root)
     runlog = setup_logging(base / config.paths.logs)
-    with runlog, StateStore(base / config.paths.db) as store:
+    with runlog, StateStore(base / config.paths.db) as store, executor:
         store.init_schema()
         memory = auto_memory(store)
         click.echo(f"[run] task {task.id} → worker loop (repo: {repo_root})")
         report = run_worker_task(
             task,
             store=store,
-            worktrees=worktrees,
-            runner=runner,
+            executor=executor,
+            repo_id=executor.repo_id,
+            base_sha_provider=worktrees.head_sha,
+            worker_timeout_s=config.execution.worker_timeout_s,
             test_command=config.execution.test_command,
             budget=_budget(store, config),
             runlog=runlog,
             memory=memory,
             critic=config.critic,
         )
+        executor.resolve_review(task.id, 1)
     click.echo(
         f"\n[report] task={report.task_id} agent={report.agent}\n"
         f"  tests_passed: {report.tests_passed}\n"
@@ -123,11 +128,19 @@ def run(goal: str, deliverable: str | None, task_id: str | None, config_path: Pa
 
 
 @cli.command()
-@click.option("--goal", required=True, help="What the manager's workers should achieve together.")
 @click.option(
-    "--sub-goal", "sub_goals", multiple=True, required=True, help="One worker goal per flag."
+    "--goal", required=True, help="What the manager's workers should achieve together."
 )
-@click.option("--task-id", default=None, help="Stable manager task id (default: generated).")
+@click.option(
+    "--sub-goal",
+    "sub_goals",
+    multiple=True,
+    required=True,
+    help="One worker goal per flag.",
+)
+@click.option(
+    "--task-id", default=None, help="Stable manager task id (default: generated)."
+)
 @click.option(
     "--config",
     "config_path",
@@ -135,7 +148,9 @@ def run(goal: str, deliverable: str | None, task_id: str | None, config_path: Pa
     type=click.Path(path_type=Path),
     help="Path to config.yaml.",
 )
-def manage(goal: str, sub_goals: tuple[str, ...], task_id: str | None, config_path: Path) -> None:
+def manage(
+    goal: str, sub_goals: tuple[str, ...], task_id: str | None, config_path: Path
+) -> None:
     """Run a Manager task: fan workers out, review, merge or retry (Phase 2)."""
     config = load_config(config_path)
     base = config_path.resolve().parent
@@ -151,13 +166,18 @@ def manage(goal: str, sub_goals: tuple[str, ...], task_id: str | None, config_pa
         assigned_to=None,
     )
     runlog = setup_logging(base / config.paths.logs)
-    with runlog, StateStore(base / config.paths.db) as store:
+    worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
+    executor = build_local_executor(config, worktrees, repo_root)
+    with runlog, StateStore(base / config.paths.db) as store, executor:
         store.init_schema()
         memory = auto_memory(store)
         graph = build_graph(
             store=store,
-            worktrees=WorktreeManager(repo_root, base / config.paths.workspaces),
-            runner=build_runner(config.execution),
+            worktrees=worktrees,
+            executor=executor,
+            repo_id=executor.repo_id,
+            base_sha_provider=worktrees.head_sha,
+            worker_timeout_s=config.execution.worker_timeout_s,
             decomposer=StaticDecomposer(list(sub_goals)),
             retry_policy=RetryPolicy.from_config(config),
             test_command=config.execution.test_command,
@@ -168,8 +188,11 @@ def manage(goal: str, sub_goals: tuple[str, ...], task_id: str | None, config_pa
             runlog=runlog,
             memory=memory,
             critic=config.critic,
+            review_resolver=executor.resolve_review,
         )
-        click.echo(f"[manage] task {parent.id} → {len(sub_goals)} worker(s), cap {config.concurrency.max_workers}")
+        click.echo(
+            f"[manage] task {parent.id} → {len(sub_goals)} worker(s), cap {config.concurrency.max_workers}"
+        )
         result = asyncio.run(graph.ainvoke({"manager_task": parent.model_dump()}))
 
     final = result.get("final_status", "unknown")
@@ -188,11 +211,18 @@ def manage(goal: str, sub_goals: tuple[str, ...], task_id: str | None, config_pa
 @cli.command()
 @click.option("--goal", required=True, help="What the domain should achieve together.")
 @click.option(
-    "--manager-goal", "manager_goals", multiple=True, required=True,
+    "--manager-goal",
+    "manager_goals",
+    multiple=True,
+    required=True,
     help="One manager task goal per flag.",
 )
-@click.option("--domain", required=True, help="Domain name (owns domains/<domain>/repo_map.md).")
-@click.option("--task-id", default=None, help="Stable lead task id (default: generated).")
+@click.option(
+    "--domain", required=True, help="Domain name (owns domains/<domain>/repo_map.md)."
+)
+@click.option(
+    "--task-id", default=None, help="Stable lead task id (default: generated)."
+)
 @click.option(
     "--config",
     "config_path",
@@ -223,13 +253,18 @@ def lead(
         domain=domain,
     )
     runlog = setup_logging(base / config.paths.logs)
-    with runlog, StateStore(base / config.paths.db) as store:
+    worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
+    executor = build_local_executor(config, worktrees, repo_root)
+    with runlog, StateStore(base / config.paths.db) as store, executor:
         store.init_schema()
         memory = auto_memory(store)
         graph = build_lead_graph(
             store=store,
-            worktrees=WorktreeManager(repo_root, base / config.paths.workspaces),
-            runner=build_runner(config.execution),
+            worktrees=worktrees,
+            executor=executor,
+            repo_id=executor.repo_id,
+            base_sha_provider=worktrees.head_sha,
+            worker_timeout_s=config.execution.worker_timeout_s,
             decomposer=StaticDomainDecomposer(list(manager_goals)),
             test_command=config.execution.test_command,
             max_workers=config.concurrency.max_workers,
@@ -240,6 +275,7 @@ def lead(
             runlog=runlog,
             memory=memory,
             critic=config.critic,
+            review_resolver=executor.resolve_review,
         )
         click.echo(
             f"[lead] task {parent.id} → {len(manager_goals)} manager(s), "
@@ -316,7 +352,10 @@ def logs(tail: str | None, config_path: Path) -> None:
             if tail is None:
                 click.echo(f"[logs] no run logs in {logs_dir}")
                 return
-            click.echo(f"[logs] waiting for the first run log in {logs_dir} — Ctrl+C to stop", err=True)
+            click.echo(
+                f"[logs] waiting for the first run log in {logs_dir} — Ctrl+C to stop",
+                err=True,
+            )
             latest = wait_for_newest_run_file(logs_dir, interval_s=_FOLLOW_INTERVAL_S)
 
         if tail is None:
@@ -329,7 +368,9 @@ def logs(tail: str | None, config_path: Path) -> None:
             if n < 0:
                 raise ValueError
         except ValueError:
-            raise click.ClickException("--tail expects a non-negative integer") from None
+            raise click.ClickException(
+                "--tail expects a non-negative integer"
+            ) from None
         pos = print_last_lines(latest, n, out)
         click.echo(f"[logs] following {latest.name} — Ctrl+C to stop", err=True)
         follow_file(latest, pos, out, interval_s=_FOLLOW_INTERVAL_S)
@@ -366,7 +407,9 @@ def recall(query: str, top_k: int, config_path: Path) -> None:
             )
         hits = memory.search(query, top_k=top_k)
     if not hits:
-        click.echo(f"[recall] no entries match {query!r} — seed with `orchestrator reindex`")
+        click.echo(
+            f"[recall] no entries match {query!r} — seed with `orchestrator reindex`"
+        )
         return
     for hit in hits:
         label = hit["title"] or hit["ref"]
@@ -411,7 +454,9 @@ def reindex(config_path: Path) -> None:
             for title, body in parse_sections(text):
                 if not body.strip():
                     continue
-                memory.upsert(body, source="knowledge", ref=f"{doc}#{title}", title=title)
+                memory.upsert(
+                    body, source="knowledge", ref=f"{doc}#{title}", title=title
+                )
                 indexed += 1
         for report in store.latest_reports():
             summary = report.summary.strip()
@@ -424,7 +469,9 @@ def reindex(config_path: Path) -> None:
                 title=report.agent,
             )
             indexed += 1
-    click.echo(f"[reindex] {indexed} entr{'y' if indexed == 1 else 'ies'} indexed into Tier-3 memory")
+    click.echo(
+        f"[reindex] {indexed} entr{'y' if indexed == 1 else 'ies'} indexed into Tier-3 memory"
+    )
 
 
 if __name__ == "__main__":

@@ -13,12 +13,13 @@ import click
 
 from orchestrator.config import load_config
 from orchestrator.contracts import Task
+from orchestrator.execution.build_executor import build_local_executor
 from orchestrator.execution.worktree_manager import WorktreeManager, find_repo_root
-from orchestrator.execution.runner import build_runner
 from orchestrator.governance.budget import BudgetTracker
 from orchestrator.graph.architect import finalize_epic, plan_epic, run_approved_leads
 from orchestrator.graph.decompose import SingleManagerDecomposer, StaticEpicDecomposer
 from orchestrator.graph.lead_graph import build_lead_graph
+from orchestrator.graph.worker_attempts import WorkerAttemptRegistry
 from orchestrator.logging_setup import setup_logging
 from orchestrator.memory.knowledge_docs import KnowledgeDocs
 from orchestrator.memory.store import StateStore
@@ -26,14 +27,21 @@ from orchestrator.memory.vector import auto_memory, recall_context
 
 
 @click.command()
-@click.option("--epic", "epic_goal", default=None, help="Plan a new epic (requires --domain-goal pairs).")
+@click.option(
+    "--epic",
+    "epic_goal",
+    default=None,
+    help="Plan a new epic (requires --domain-goal pairs).",
+)
 @click.option(
     "--domain-goal",
     "domain_goals",
     multiple=True,
     help="One 'goal:domain' pair per planned lead task, e.g. 'ship auth api:backend'.",
 )
-@click.option("--task-id", default=None, help="Stable epic task id (default: generated).")
+@click.option(
+    "--task-id", default=None, help="Stable epic task id (default: generated)."
+)
 @click.option(
     "--config",
     "config_path",
@@ -65,7 +73,8 @@ def start(
                 "orchestrator start --epic \"...\" --domain-goal 'goal:domain'"
             )
         worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
-        runner = build_runner(config.execution)
+        executor = build_local_executor(config, worktrees, repo_root)
+        attempt_registry = WorkerAttemptRegistry()
         knowledge = KnowledgeDocs()
         domains_dir = base / config.paths.domains
         budget = BudgetTracker(store, config.budgets)
@@ -76,7 +85,10 @@ def start(
             return build_lead_graph(
                 store=store,
                 worktrees=worktrees,
-                runner=runner,
+                executor=executor,
+                repo_id=executor.repo_id,
+                base_sha_provider=worktrees.head_sha,
+                worker_timeout_s=config.execution.worker_timeout_s,
                 decomposer=SingleManagerDecomposer(),
                 test_command=config.execution.test_command,
                 max_workers=config.concurrency.max_workers,
@@ -88,15 +100,21 @@ def start(
                 runlog=runlog,
                 memory=memory,
                 critic=config.critic,
+                review_resolver=executor.resolve_review,
+                attempt_registry=attempt_registry,
             )
 
-        with runlog:
+        with runlog, executor:
             click.echo(f"[start] resuming epic {epic.id} ('{epic.goal}')")
             outcomes = run_approved_leads(
-                store=store, epic=store.get_task(epic.id), lead_graph_factory=lead_graph_factory
+                store=store,
+                epic=store.get_task(epic.id),
+                lead_graph_factory=lead_graph_factory,
             )
             for outcome in outcomes:
-                click.echo(f"[start] lead finished: outcome={outcome.get('outcome', 'unknown')}")
+                click.echo(
+                    f"[start] lead finished: outcome={outcome.get('outcome', 'unknown')}"
+                )
 
             report = finalize_epic(
                 epic=store.get_task(epic.id),
@@ -107,11 +125,21 @@ def start(
                 memory=memory,
             )
         if report is None:
-            waiting = [t for t in store.tasks_by_parent(epic.id) if t.status == "pending_approval"]
-            click.echo(f"[start] epic {epic.id}: {len(waiting)} lead(s) still awaiting approval:")
+            waiting = [
+                t
+                for t in store.tasks_by_parent(epic.id)
+                if t.status == "pending_approval"
+            ]
+            click.echo(
+                f"[start] epic {epic.id}: {len(waiting)} lead(s) still awaiting approval:"
+            )
             for lead in waiting:
-                click.echo(f"  [pending_approval] {lead.id} ({lead.domain}): {lead.goal}")
-            click.echo("Approve with: orchestrator approve <task_id>, then run `orchestrator start` again.")
+                click.echo(
+                    f"  [pending_approval] {lead.id} ({lead.domain}): {lead.goal}"
+                )
+            click.echo(
+                "Approve with: orchestrator approve <task_id>, then run `orchestrator start` again."
+            )
             return
         epic = store.get_task(epic.id) or epic  # finalize_epic updated the status
         click.echo(
@@ -161,7 +189,9 @@ def _start_plan_mode(
 ) -> None:
     """Create the epic and its pending_approval domain leads; run nothing."""
     if not domain_goals:
-        raise click.ClickException("--epic requires at least one --domain-goal 'goal:domain'")
+        raise click.ClickException(
+            "--epic requires at least one --domain-goal 'goal:domain'"
+        )
     pairs: list[tuple[str, str]] = []
     for entry in domain_goals:
         goal, sep, domain = entry.rpartition(":")
@@ -216,10 +246,14 @@ def _start_plan_mode(
         )
     if not leads:
         raise SystemExit(1)
-    click.echo(f"[start] epic {epic.id} planned — {len(leads)} domain lead(s) awaiting approval:")
+    click.echo(
+        f"[start] epic {epic.id} planned — {len(leads)} domain lead(s) awaiting approval:"
+    )
     for lead in leads:
         click.echo(f"  [pending_approval] {lead.id} ({lead.domain}): {lead.goal}")
-    click.echo("Approve with: orchestrator approve <task_id>, then run `orchestrator start` to resume.")
+    click.echo(
+        "Approve with: orchestrator approve <task_id>, then run `orchestrator start` to resume."
+    )
 
 
 def _latest_unfinished_epic(store: StateStore) -> Task | None:

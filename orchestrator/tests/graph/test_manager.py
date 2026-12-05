@@ -51,6 +51,13 @@ def make_worker_task(task_id: str = "w-1", status: str = "review") -> Task:
     )
 
 
+def passed_report(worktrees: WorktreeManager, task_id: str) -> Report:
+    """A passing report as the real pipeline writes it: it records the reviewed tip."""
+    return make_report(task_id, passed=True).model_copy(
+        update={"commit_sha": worktrees.branch_tip(task_id)}
+    )
+
+
 def make_report(task_id: str = "w-1", passed: bool = True) -> Report:
     return Report(
         task_id=task_id,
@@ -79,7 +86,7 @@ def test_passed_report_merges_branch(deps, store: StateStore, git_repo: Path) ->
     worktrees.commit("w-1", "worker change")
 
     decision = review_reports(
-        reports=[make_report("w-1", passed=True)],
+        reports=[passed_report(worktrees, "w-1")],
         worker_tasks=[task],
         attempts={"w-1": 1},
         worktrees=worktrees,
@@ -169,7 +176,7 @@ def test_merge_conflict_fails_without_retry(deps, store: StateStore, git_repo: P
     _git(["commit", "-m", "base change"], cwd=git_repo)
 
     decision = review_reports(
-        reports=[make_report("w-1", passed=True)],
+        reports=[passed_report(worktrees, "w-1")],
         worker_tasks=[task],
         attempts={"w-1": 1},
         worktrees=worktrees,
@@ -235,7 +242,7 @@ def test_review_emits_merge_and_retry_events(deps, store: StateStore) -> None:
 
     runlog = MemoryRunLogger()
     review_reports(
-        reports=[make_report("w-1", passed=True), make_report("w-2", passed=False)],
+        reports=[passed_report(worktrees, "w-1"), make_report("w-2", passed=False)],
         worker_tasks=[merged_task, retried_task],
         attempts={"w-1": 1, "w-2": 1},
         worktrees=worktrees,
@@ -286,7 +293,7 @@ def test_non_strict_critic_leaves_passing_reports_alone(
     worktree = worktrees.create("w-1")
     (worktree / "feature.txt").write_text("done\n", encoding="utf-8")
     worktrees.commit("w-1", "worker change")
-    report = make_report("w-1", passed=True).model_copy(
+    report = passed_report(worktrees, "w-1").model_copy(
         update={"warnings": ["critic: worker modified test files: tests/test_x.py"]}
     )
 
@@ -314,7 +321,7 @@ def test_missing_report_means_not_done(deps, store: StateStore) -> None:
     worktrees.commit("w-1", "worker change")
 
     decision = review_reports(
-        reports=[make_report("w-1", passed=True)],
+        reports=[passed_report(worktrees, "w-1")],
         worker_tasks=[task_a, task_b],
         attempts={"w-1": 1, "w-2": 1},
         worktrees=worktrees,
@@ -383,3 +390,67 @@ def test_finalize_parent_runs_integration_tests_after_merge(
     assert not report.tests_passed
     assert any("integration" in b for b in report.blockers)
     assert store.get_task("m-1").status == "failed"
+
+
+def test_stale_branch_tip_fails_task_and_releases_review(
+    deps, store: StateStore, git_repo: Path
+) -> None:
+    """If the branch moved after the report was written, the Manager must still
+    decide: fail the task with a blocker, release the review, and merge nothing."""
+    worktrees, policy = deps
+    task = make_worker_task("w-1")
+    store.save_task(task)
+    worktree = worktrees.create("w-1")
+    (worktree / "feature.txt").write_text("reviewed\n", encoding="utf-8")
+    worktrees.commit("w-1", "reviewed change")
+    reviewed_sha = worktrees.branch_tip("w-1")
+    (worktree / "feature.txt").write_text("late\n", encoding="utf-8")
+    worktrees.commit("w-1", "unreviewed change")
+    report = make_report("w-1", passed=True).model_copy(
+        update={"commit_sha": reviewed_sha}
+    )
+    released: list[tuple[str, int, bool]] = []
+
+    decision = review_reports(
+        reports=[report],
+        worker_tasks=[task],
+        attempts={"w-1": 1},
+        worktrees=worktrees,
+        retry_policy=policy,
+        store=store,
+        review_resolver=lambda tid, attempt, retry: released.append((tid, attempt, retry)),
+    )
+
+    assert decision.merged == []
+    assert decision.failed == ["w-1"]
+    assert any("branch changed after review" in b for b in decision.blockers)
+    assert store.get_task("w-1").status == "failed"
+    assert released == [("w-1", 1, False)]
+    assert not (git_repo / "feature.txt").exists()
+
+
+def test_passed_report_without_reviewed_sha_is_not_merged(
+    deps, store: StateStore, git_repo: Path
+) -> None:
+    """A passing report that never recorded its commit cannot prove which tip
+    was reviewed, so the Manager must not merge the branch on its word."""
+    worktrees, policy = deps
+    task = make_worker_task("w-1")
+    store.save_task(task)
+    worktree = worktrees.create("w-1")
+    (worktree / "feature.txt").write_text("unverified\n", encoding="utf-8")
+    worktrees.commit("w-1", "worker change")
+
+    decision = review_reports(
+        reports=[make_report("w-1", passed=True)],
+        worker_tasks=[task],
+        attempts={"w-1": 1},
+        worktrees=worktrees,
+        retry_policy=policy,
+        store=store,
+    )
+
+    assert decision.merged == []
+    assert not (git_repo / "feature.txt").exists()
+    assert [t["id"] for t in decision.retry] == ["w-1"]
+    assert "reviewed commit SHA missing" in decision.retry[0]["feedback"]

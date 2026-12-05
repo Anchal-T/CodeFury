@@ -5,15 +5,18 @@ lives in build_graph; the review logic is kept pure and injectable.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from orchestrator.contracts import CONFLICT_BLOCKER_PREFIX, Report, Task
-from orchestrator.execution.worktree_manager import MergeConflictError, WorktreeManager
+from orchestrator.execution.merge_errors import MergeConflictError
+from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.budget import BUDGET_EXHAUSTED_PREFIX
 from orchestrator.governance.retry_policy import RetryPolicy
 from orchestrator.graph.feedback import build_feedback
+from orchestrator.graph.merge_gate import require_reviewed_tip
 from orchestrator.graph.outcome_recorder import (
     IntegrationGate,
     OutcomeRecorder,
@@ -31,11 +34,11 @@ if TYPE_CHECKING:
 class ReviewDecision:
     """Outcome of reviewing all worker reports for one manager round."""
 
-    merged: list[str] = field(default_factory=list)     # worker task ids merged
-    retry: list[dict] = field(default_factory=list)      # worker task dicts to re-dispatch
-    failed: list[str] = field(default_factory=list)      # worker task ids failed for good
-    blockers: list[str] = field(default_factory=list)    # aggregate blockers
-    all_done: bool = False                               # every task merged or failed
+    merged: list[str] = field(default_factory=list)  # worker task ids merged
+    retry: list[dict] = field(default_factory=list)  # worker task dicts to re-dispatch
+    failed: list[str] = field(default_factory=list)  # worker task ids failed for good
+    blockers: list[str] = field(default_factory=list)  # aggregate blockers
+    all_done: bool = False  # every task merged or failed
 
 
 def review_reports(
@@ -48,6 +51,7 @@ def review_reports(
     store: StateStore,
     runlog: "RunLogger | None" = None,
     critic: "CriticConfig | None" = None,
+    review_resolver: Callable[[str, int, bool], None] | None = None,
 ) -> ReviewDecision:
     """Review the latest report per worker task and act on it.
 
@@ -61,6 +65,11 @@ def review_reports(
     Phase 10 retry-with-feedback path instead of merging.
     """
     decision = ReviewDecision()
+
+    def resolve(task_id: str, *, retry: bool = False) -> None:
+        if review_resolver is not None:
+            review_resolver(task_id, attempts.get(task_id, 1), retry)
+
     latest_by_task = {report.task_id: report for report in reports}
     for task in worker_tasks:
         report = latest_by_task.get(task.id)
@@ -72,9 +81,10 @@ def review_reports(
                 update={"blockers": [*report.blockers, *report.warnings]}
             )
 
-        if report.tests_passed and not report.blockers:
+        report = require_reviewed_tip(report)
+        if report.tests_passed and not report.blockers and report.commit_sha is not None:
             try:
-                worktrees.merge(task.id)
+                worktrees.merge(task.id, expected_sha=report.commit_sha)
             except MergeConflictError as exc:
                 decision.failed.append(task.id)
                 files = ", ".join(exc.conflicted_files) or "unknown files"
@@ -83,11 +93,21 @@ def review_reports(
                 )
                 store.set_task_status(task.id, "failed")
                 continue
-            decision.merged.append(task.id)
-            store.set_task_status(task.id, "done")
-            if runlog is not None:
-                runlog.event("merge", task_id=task.id)
-            continue
+            except RuntimeError as exc:
+                # A moved branch tip or a git failure: no merge happened, so the
+                # Manager still owes a decision. Fail the task without retrying.
+                decision.failed.append(task.id)
+                decision.blockers.append(f"merge failed for {task.id}: {exc}")
+                store.set_task_status(task.id, "failed")
+                continue
+            else:
+                decision.merged.append(task.id)
+                store.set_task_status(task.id, "done")
+                if runlog is not None:
+                    runlog.event("merge", task_id=task.id)
+                continue
+            finally:
+                resolve(task.id)
 
         if any(b.startswith(BUDGET_EXHAUSTED_PREFIX) for b in report.blockers):
             # The level is out of tokens: a retry would bounce off the gate
@@ -95,6 +115,7 @@ def review_reports(
             decision.failed.append(task.id)
             decision.blockers.extend(report.blockers)
             store.set_task_status(task.id, "failed")
+            resolve(task.id)
             continue
 
         if retry_policy.can_retry(task.id, attempts.get(task.id, 0)):
@@ -102,6 +123,7 @@ def review_reports(
             store.save_task(task)
             feedback = build_feedback(report)
             decision.retry.append({**task.model_dump(), "feedback": feedback})
+            resolve(task.id, retry=True)
             if runlog is not None:
                 runlog.event(
                     "retry",
@@ -113,9 +135,14 @@ def review_reports(
             decision.failed.append(task.id)
             decision.blockers.append(f"worker {task.id} exhausted retries")
             store.set_task_status(task.id, "failed")
+            resolve(task.id)
 
-    resolved = set(decision.merged) | set(decision.failed) | {t["id"] for t in decision.retry}
-    decision.all_done = resolved == {task.id for task in worker_tasks} and not decision.retry
+    resolved = (
+        set(decision.merged) | set(decision.failed) | {t["id"] for t in decision.retry}
+    )
+    decision.all_done = (
+        resolved == {task.id for task in worker_tasks} and not decision.retry
+    )
     return decision
 
 

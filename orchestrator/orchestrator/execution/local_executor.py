@@ -1,0 +1,248 @@
+"""In-process executor that owns one task's worktree, runner, tests, and commit."""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import replace
+from pathlib import Path
+from typing import Self
+
+from orchestrator.execution.executor import (
+    ExecutionHandle,
+    ExecutionRequest,
+    ExecutionRequestError,
+    ExecutionResult,
+    ExecutionState,
+)
+from orchestrator.execution.registry import ExecutionRegistry
+from orchestrator.execution.runner import Runner, RunnerResult
+from orchestrator.execution.tests_runner import TestResult, run_tests
+from orchestrator.execution.worktree_manager import WorktreeManager
+
+_FULL_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+
+
+class LocalExecutor:
+    """Run submitted executions in a bounded thread pool with an in-memory registry."""
+
+    def __init__(
+        self,
+        *,
+        worktrees: WorktreeManager,
+        runner: Runner,
+        repo_id: str | None = None,
+        worker_timeout_s: float | None = None,
+        max_workers: int = 3,
+    ) -> None:
+        if max_workers < 1:
+            raise ValueError("max_workers must be >= 1")
+        self.worktrees = worktrees
+        self.runner = runner
+        self._repo_root = worktrees.repo_root.resolve()
+        self.repo_id = repo_id or str(self._repo_root)
+        configured_timeout = getattr(runner, "timeout", 1800.0)
+        self.worker_timeout_s = float(
+            configured_timeout if worker_timeout_s is None else worker_timeout_s
+        )
+        if not math.isfinite(self.worker_timeout_s) or self.worker_timeout_s <= 0:
+            raise ValueError("worker_timeout_s must be a positive finite number")
+        self._registry = ExecutionRegistry(
+            repo_id=self.repo_id,
+            worktrees=worktrees,
+            run=self._execute,
+            max_workers=max_workers,
+        )
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.shutdown()
+
+    def submit(self, request: ExecutionRequest) -> ExecutionHandle:
+        return self._registry.submit(self._normalize_request(request))
+
+    def status(self, handle: ExecutionHandle) -> ExecutionState:
+        return self._registry.status(handle)
+
+    def wait(self, handle: ExecutionHandle) -> ExecutionResult:
+        return self._registry.wait(handle)
+
+    def cancel(self, handle: ExecutionHandle) -> bool:
+        return self._registry.cancel(handle)
+
+    def resolve_review(self, task_id: str, attempt: int, retry: bool = False) -> None:
+        self._registry.resolve_review(task_id, attempt, retry)
+
+    def shutdown(self) -> None:
+        self._registry.shutdown()
+
+    def _normalize_request(self, request: ExecutionRequest) -> ExecutionRequest:
+        if not isinstance(request, ExecutionRequest):
+            raise ExecutionRequestError("request must be an ExecutionRequest")
+        if not request.repo_id:
+            raise ExecutionRequestError("repo_id must be nonempty")
+        try:
+            request_root = Path(request.repo_id).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError):
+            request_root = None
+        if request.repo_id != self.repo_id and request_root != self._repo_root:
+            raise ExecutionRequestError(f"unknown repository ID: {request.repo_id!r}")
+        if not request.task_id.strip():
+            raise ExecutionRequestError("task_id must be nonempty")
+        if (
+            isinstance(request.attempt, bool)
+            or not isinstance(request.attempt, int)
+            or request.attempt < 1
+        ):
+            raise ExecutionRequestError("attempt must be a positive integer")
+        if not _FULL_SHA_RE.fullmatch(request.base_sha):
+            raise ExecutionRequestError("base_sha must be a full Git commit ID")
+        if not isinstance(request.test_command, tuple) or not request.test_command:
+            raise ExecutionRequestError(
+                "test_command must be a nonempty tuple of argv strings"
+            )
+        if (
+            any(not isinstance(arg, str) for arg in request.test_command)
+            or not request.test_command[0].strip()
+        ):
+            raise ExecutionRequestError(
+                "test_command must begin with a nonempty executable"
+            )
+        for name, timeout in (
+            ("worker_timeout_s", request.worker_timeout_s),
+            ("test_timeout_s", request.test_timeout_s),
+        ):
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ExecutionRequestError(f"{name} must be a positive finite number")
+        if not math.isclose(
+            request.worker_timeout_s, self.worker_timeout_s, rel_tol=0, abs_tol=1e-9
+        ):
+            raise ExecutionRequestError(
+                "worker_timeout_s differs from the configured local runner"
+            )
+        resources = request.resources
+        if resources is not None:
+            for name, value in (
+                ("cpu_millicores", resources.cpu_millicores),
+                ("memory_bytes", resources.memory_bytes),
+            ):
+                if value is not None and (
+                    isinstance(value, bool) or not isinstance(value, int) or value <= 0
+                ):
+                    raise ExecutionRequestError(
+                        f"{name} must be a positive integer when supplied"
+                    )
+        return replace(request, repo_id=self.repo_id)
+
+    def _execute(
+        self, request: ExecutionRequest, handle: ExecutionHandle, allow_reuse: bool
+    ) -> ExecutionResult:
+        worktree: Path | None = None
+        worker: RunnerResult | None = None
+        tests: TestResult | None = None
+        diff_ref: str | None = None
+        commit_sha: str | None = None
+        changed_files: tuple[str, ...] | None = None
+        try:
+            worktree = self.worktrees.create(
+                request.task_id,
+                request.base_sha,
+                allow_reuse=allow_reuse,
+            )
+            diff_ref = self.worktrees.branch_name(request.task_id)
+            worker = self.runner.run(request.prompt, cwd=worktree)
+            tests = run_tests(
+                list(request.test_command), cwd=worktree, timeout=request.test_timeout_s
+            )
+            self.worktrees.commit(request.task_id, request.commit_message)
+            commit_sha = self.worktrees.branch_tip(request.task_id)
+            try:
+                changed_files = tuple(self.worktrees.changed_files(request.task_id))
+            except RuntimeError:
+                pass
+            blocked = (worktree / "BLOCKED.md").is_file()
+            if worker.timed_out or tests.timed_out:
+                state = "timed_out"
+            elif worker.returncode != 0 or not tests.passed or blocked:
+                state = "failed"
+            else:
+                state = "succeeded"
+            stdout = worker.stdout
+            if worker.tokens_used is not None:
+                stdout = f"{stdout.rstrip()}\nTOKENS_USED: {worker.tokens_used}".strip()
+            return ExecutionResult(
+                execution_id=handle.execution_id,
+                state=state,
+                worker_exit_code=worker.returncode,
+                test_exit_code=tests.returncode,
+                worker_timed_out=worker.timed_out,
+                test_timed_out=tests.timed_out,
+                worker_duration_s=worker.duration_s,
+                tests_passed=tests.passed,
+                blocked_marker=blocked,
+                stdout=stdout,
+                stderr=worker.stderr,
+                test_output=tests.output,
+                diff_ref=diff_ref,
+                commit_sha=commit_sha,
+                changed_files=changed_files,
+            )
+        except Exception as exc:
+            return self._error_result(
+                request,
+                handle,
+                exc,
+                worker=worker,
+                tests=tests,
+                worktree=worktree,
+                diff_ref=diff_ref,
+                commit_sha=commit_sha,
+                changed_files=changed_files,
+            )
+
+    def _error_result(
+        self,
+        request: ExecutionRequest,
+        handle: ExecutionHandle,
+        exc: Exception,
+        *,
+        worker: RunnerResult | None = None,
+        tests: TestResult | None = None,
+        worktree: Path | None = None,
+        diff_ref: str | None = None,
+        commit_sha: str | None = None,
+        changed_files: tuple[str, ...] | None = None,
+    ) -> ExecutionResult:
+        if worktree is not None:
+            if diff_ref is None:
+                diff_ref = self.worktrees.branch_name(request.task_id)
+            if commit_sha is None:
+                try:
+                    commit_sha = self.worktrees.branch_tip(request.task_id)
+                except RuntimeError:
+                    pass
+            if changed_files is None:
+                try:
+                    changed_files = tuple(self.worktrees.changed_files(request.task_id))
+                except RuntimeError:
+                    pass
+        return ExecutionResult(
+            execution_id=handle.execution_id,
+            state="failed",
+            worker_exit_code=worker.returncode if worker is not None else None,
+            test_exit_code=tests.returncode if tests is not None else None,
+            worker_timed_out=worker.timed_out if worker is not None else False,
+            test_timed_out=tests.timed_out if tests is not None else False,
+            worker_duration_s=worker.duration_s if worker is not None else None,
+            tests_passed=tests.passed if tests is not None else False,
+            blocked_marker=bool(worktree and (worktree / "BLOCKED.md").is_file()),
+            stdout=worker.stdout if worker is not None else "",
+            stderr=worker.stderr if worker is not None else "",
+            test_output=tests.output if tests is not None else "",
+            diff_ref=diff_ref,
+            commit_sha=commit_sha,
+            changed_files=changed_files,
+            error=f"{type(exc).__name__}: {exc}",
+        )

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from orchestrator.contracts import Report, Task
-from orchestrator.graph.worker import run_tests
+from orchestrator.execution.tests_runner import run_tests
 from orchestrator.memory.knowledge_docs import KnowledgeDocs
 from orchestrator.memory.store import StateStore
 
