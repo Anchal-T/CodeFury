@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 import yaml
 from click.testing import CliRunner
-
 from orchestrator.contracts import Task
 from orchestrator.graph.architect import plan_epic
 from orchestrator.graph.decompose import StaticEpicDecomposer
@@ -19,7 +18,9 @@ FAKE_WORKER = Path(__file__).resolve().parents[1] / "scripts" / "fake_worker.py"
 
 
 def _git(args: list[str], cwd: Path) -> None:
-    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, shell=False)
+    proc = subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True, shell=False
+    )
     assert proc.returncode == 0, proc.stderr
 
 
@@ -32,8 +33,15 @@ def _init_repo(root: Path, git_init) -> None:
 
 def _write_config(root: Path, python_bin: str) -> None:
     config = {
-        "execution": {"worker_command": [python_bin, str(FAKE_WORKER)], "worker_timeout_s": 60},
-        "paths": {"db": "./data/db.sqlite", "workspaces": "./workspaces", "domains": "./domains"},
+        "execution": {
+            "worker_command": [python_bin, str(FAKE_WORKER)],
+            "worker_timeout_s": 60,
+        },
+        "paths": {
+            "db": "./data/db.sqlite",
+            "workspaces": "./workspaces",
+            "domains": "./domains",
+        },
         "retries": {"max_worker_retries": 1, "max_reconcile_attempts": 1},
     }
     (root / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -42,14 +50,22 @@ def _write_config(root: Path, python_bin: str) -> None:
 def _plan_epic_in_db(root: Path, epic_id: str = "epic-t") -> list[Task]:
     """Plan a two-domain epic directly into the CLI's database."""
     epic = Task(
-        id=epic_id, parent_id=None, level=3, goal="g", deliverable="d",
-        dependencies=[], status="pending", assigned_to=None,
+        id=epic_id,
+        parent_id=None,
+        level=3,
+        goal="g",
+        deliverable="d",
+        dependencies=[],
+        status="pending",
+        assigned_to=None,
     )
     with StateStore(root / "data" / "db.sqlite") as store:
         store.init_schema()
         return plan_epic(
             epic=epic,
-            decomposer=StaticEpicDecomposer([("goal b", "backend"), ("goal i", "infra")]),
+            decomposer=StaticEpicDecomposer(
+                [("goal b", "backend"), ("goal i", "infra")]
+            ),
             store=store,
         )
 
@@ -102,10 +118,15 @@ def test_start_epic_plans_and_awaits_approval(
     result = CliRunner().invoke(
         cli,
         [
-            "start", "--epic", "ship the platform",
-            "--domain-goal", "ship auth api:backend",
-            "--domain-goal", "wire pipeline:infra",
-            "--task-id", "epic-42",
+            "start",
+            "--epic",
+            "ship the platform",
+            "--domain-goal",
+            "ship auth api:backend",
+            "--domain-goal",
+            "wire pipeline:infra",
+            "--task-id",
+            "epic-42",
         ],
         catch_exceptions=False,
     )
@@ -150,8 +171,15 @@ def test_start_rejects_duplicate_epic_task_id(
     monkeypatch.chdir(root)
     runner = CliRunner()
     args = [
-        "start", "--epic", "g", "--domain-goal", "a:backend", "--domain-goal", "b:infra",
-        "--task-id", "epic-dup",
+        "start",
+        "--epic",
+        "g",
+        "--domain-goal",
+        "a:backend",
+        "--domain-goal",
+        "b:infra",
+        "--task-id",
+        "epic-dup",
     ]
 
     first = runner.invoke(cli, args, catch_exceptions=False)
@@ -160,9 +188,13 @@ def test_start_rejects_duplicate_epic_task_id(
     second = runner.invoke(cli, args)
     assert second.exit_code != 0
     assert "epic-dup" in second.output
-    assert "WARNING" in second.output, "the rejection must carry an explicit user warning"
+    assert "WARNING" in second.output, (
+        "the rejection must carry an explicit user warning"
+    )
     assert "2 child lead(s)" in second.output, "warning states what is at stake"
-    assert "orchestrator start" in second.output, "warning tells the user how to proceed"
+    assert "orchestrator start" in second.output, (
+        "warning tells the user how to proceed"
+    )
 
     with StateStore(root / "data" / "db.sqlite") as store:
         assert len(store.tasks_by_parent("epic-dup")) == 2, "no stale children appended"
@@ -182,10 +214,15 @@ def test_start_resume_runs_only_approved_leads_and_finishes_epic(
     planned = runner.invoke(
         cli,
         [
-            "start", "--epic", "ship the platform",
-            "--domain-goal", "ship auth api:backend",
-            "--domain-goal", "wire pipeline:infra",
-            "--task-id", "epic-42",
+            "start",
+            "--epic",
+            "ship the platform",
+            "--domain-goal",
+            "ship auth api:backend",
+            "--domain-goal",
+            "wire pipeline:infra",
+            "--task-id",
+            "epic-42",
         ],
         catch_exceptions=False,
     )
@@ -196,7 +233,12 @@ def test_start_resume_runs_only_approved_leads_and_finishes_epic(
         backend_lead, infra_lead = leads[0], leads[1]
 
     # Approve only backend and resume: backend runs, infra stays untouched.
-    assert runner.invoke(cli, ["approve", backend_lead.id], catch_exceptions=False).exit_code == 0
+    assert (
+        runner.invoke(
+            cli, ["approve", backend_lead.id], catch_exceptions=False
+        ).exit_code
+        == 0
+    )
     partial = runner.invoke(cli, ["start"], catch_exceptions=False)
     assert partial.exit_code == 0, partial.output
 
@@ -204,10 +246,15 @@ def test_start_resume_runs_only_approved_leads_and_finishes_epic(
     with StateStore(root / "data" / "db.sqlite") as store:
         assert store.get_task(infra_lead.id).status == "pending_approval"
         assert store.get_task("epic-42").status == "review", "epic waits for infra"
-    assert not (root / "domains" / "PROJECT_STATE.md").exists(), "no epic section until done"
+    assert not (root / "domains" / "PROJECT_STATE.md").exists(), (
+        "no epic section until done"
+    )
 
     # Approve infra and resume: everything runs, epic finalizes.
-    assert runner.invoke(cli, ["approve", infra_lead.id], catch_exceptions=False).exit_code == 0
+    assert (
+        runner.invoke(cli, ["approve", infra_lead.id], catch_exceptions=False).exit_code
+        == 0
+    )
     final = runner.invoke(cli, ["start"], catch_exceptions=False)
     assert final.exit_code == 0, final.output
 
@@ -243,7 +290,10 @@ def test_manage_command_runs_graph_end_to_end(
     root = tmp_path / "repo"
     _init_repo(root, git_init)
     config = {
-        "execution": {"worker_command": [python_bin, str(FAKE_WORKER)], "worker_timeout_s": 60},
+        "execution": {
+            "worker_command": [python_bin, str(FAKE_WORKER)],
+            "worker_timeout_s": 60,
+        },
         "paths": {"db": "./data/db.sqlite", "workspaces": "./workspaces"},
         "retries": {"max_worker_retries": 1},
     }
@@ -252,13 +302,23 @@ def test_manage_command_runs_graph_end_to_end(
 
     result = CliRunner().invoke(
         cli,
-        ["manage", "--goal", "ship modules", "--sub-goal", "module one", "--sub-goal", "module two"],
+        [
+            "manage",
+            "--goal",
+            "ship modules",
+            "--sub-goal",
+            "module one",
+            "--sub-goal",
+            "module two",
+        ],
         catch_exceptions=False,
     )
 
     assert result.exit_code == 0, result.output
     assert "review" in result.output
-    assert len(list(root.glob("module_*.py"))) == 2, "worker branches should be merged into the repo"
+    assert len(list(root.glob("module_*.py"))) == 2, (
+        "worker branches should be merged into the repo"
+    )
 
     import sqlite3
 
@@ -280,8 +340,15 @@ def test_lead_command_runs_lead_graph_end_to_end(
     root = tmp_path / "repo"
     _init_repo(root, git_init)
     config = {
-        "execution": {"worker_command": [python_bin, str(FAKE_WORKER)], "worker_timeout_s": 60},
-        "paths": {"db": "./data/db.sqlite", "workspaces": "./workspaces", "domains": "./domains"},
+        "execution": {
+            "worker_command": [python_bin, str(FAKE_WORKER)],
+            "worker_timeout_s": 60,
+        },
+        "paths": {
+            "db": "./data/db.sqlite",
+            "workspaces": "./workspaces",
+            "domains": "./domains",
+        },
         "retries": {"max_worker_retries": 1, "max_reconcile_attempts": 1},
     }
     (root / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -291,10 +358,14 @@ def test_lead_command_runs_lead_graph_end_to_end(
         cli,
         [
             "lead",
-            "--goal", "ship the backend slice",
-            "--manager-goal", "slice one",
-            "--manager-goal", "slice two",
-            "--domain", "backend",
+            "--goal",
+            "ship the backend slice",
+            "--manager-goal",
+            "slice one",
+            "--manager-goal",
+            "slice two",
+            "--domain",
+            "backend",
         ],
         catch_exceptions=False,
     )
@@ -347,12 +418,14 @@ def _kill_process_tree(pid: int) -> None:
         pass
 
 
-def test_start_resume_after_kill9_continues_from_sqlite(
+def test_start_resume_after_kill9_preserves_unowned_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, python_bin: str, git_init
 ) -> None:
-    """The Phase 5 acceptance: kill -9 the orchestrator mid-worker, re-invoke,
-    and the epic finishes purely from persisted state — attempts preserved,
-    exactly one report per task, one repo_map section (no duplicated work)."""
+    """A process restart cannot prove ownership of an in-flight local worktree.
+
+    Resume must surface the stale workspace rather than deleting or overwriting
+    its branch; the owner can inspect it and resolve it explicitly.
+    """
     import os
     import time
 
@@ -363,27 +436,57 @@ def test_start_resume_after_kill9_continues_from_sqlite(
 
     planned = CliRunner().invoke(
         cli,
-        ["start", "--epic", "ship it", "--domain-goal", "build the slice:backend",
-         "--task-id", "epic-k"],
+        [
+            "start",
+            "--epic",
+            "ship it",
+            "--domain-goal",
+            "build the slice:backend",
+            "--task-id",
+            "epic-k",
+        ],
         catch_exceptions=False,
     )
     assert planned.exit_code == 0, planned.output
     with StateStore(root / "data" / "db.sqlite") as store:
         lead_id = store.tasks_by_parent("epic-k")[0].id
-    assert CliRunner().invoke(cli, ["approve", lead_id], catch_exceptions=False).exit_code == 0
+    assert (
+        CliRunner().invoke(cli, ["approve", lead_id], catch_exceptions=False).exit_code
+        == 0
+    )
 
-    env = {**os.environ, "FAKE_WORKER_SLEEP_S": "4", "PYTHONPATH": str(FAKE_WORKER.parents[1])}
-    args = [python_bin, "-m", "orchestrator", "start",
-            "--config", str(root / "config.yaml")]
+    env = {
+        **os.environ,
+        "FAKE_WORKER_SLEEP_S": "4",
+        "PYTHONPATH": str(FAKE_WORKER.parents[1]),
+    }
+    args = [
+        python_bin,
+        "-m",
+        "orchestrator",
+        "start",
+        "--config",
+        str(root / "config.yaml"),
+    ]
 
-    killed = subprocess.Popen(args, cwd=str(root), env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    killed = subprocess.Popen(
+        args,
+        cwd=str(root),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
 
     def worker_in_flight() -> bool:
         with StateStore(root / "data" / "db.sqlite") as store:
-            rows = store.connection().execute(
-                "SELECT COUNT(*) FROM tasks WHERE status = 'in_progress' AND level = 0"
-            ).fetchone()[0]
+            rows = (
+                store.connection()
+                .execute(
+                    "SELECT COUNT(*) FROM tasks WHERE status = 'in_progress' AND level = 0"
+                )
+                .fetchone()[0]
+            )
         return rows > 0
 
     deadline = time.monotonic() + 60
@@ -404,23 +507,53 @@ def test_start_resume_after_kill9_continues_from_sqlite(
 
     with StateStore(root / "data" / "db.sqlite") as store:
         lead_status = store.get_task(lead_id).status
-        assert lead_status in ("in_progress",), "killed mid-run, not after finalize"
-        assert store.connection().execute(
-            "SELECT COUNT(*) FROM reports WHERE task_id LIKE ? AND agent LIKE 'worker:%'",
-            (f"{lead_id}%",),
-        ).fetchone()[0] <= 1
+        assert lead_status == "in_progress", "killed mid-run, not after finalize"
+        assert (
+            store.connection()
+            .execute(
+                "SELECT COUNT(*) FROM reports WHERE task_id LIKE ? AND agent LIKE 'worker:%'",
+                (f"{lead_id}%",),
+            )
+            .fetchone()[0]
+            <= 1
+        )
+        worker_id = (
+            store.connection()
+            .execute("SELECT id FROM tasks WHERE level = 0")
+            .fetchone()["id"]
+        )
 
-    resumed = subprocess.run(args, cwd=str(root), env=env,
-                             capture_output=True, text=True, shell=False, timeout=180)
-    assert resumed.returncode == 0, f"{resumed.stdout}\n{resumed.stderr}"
-    assert "final=done" in resumed.stdout
+    workspace = root / "workspaces" / f"worker_{worker_id}"
+    assert workspace.is_dir(), "the interrupted worktree must remain available"
+
+    resumed = subprocess.run(
+        args,
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+        shell=False,
+        timeout=180,
+    )
+    assert resumed.returncode != 0, f"{resumed.stdout}\n{resumed.stderr}"
+    assert "final=failed" in resumed.stdout
 
     with StateStore(root / "data" / "db.sqlite") as store:
-        assert store.get_task("epic-k").status == "done"
-        duplicates = store.connection().execute(
-            "SELECT task_id, COUNT(*) AS c FROM reports GROUP BY task_id HAVING c > 1"
-        ).fetchall()
-        assert duplicates == [], "resume must not duplicate reports/dispatches"
+        assert store.get_task("epic-k").status == "failed"
+        conflict_reports = (
+            store.connection()
+            .execute(
+                "SELECT payload FROM reports WHERE task_id = ? AND agent LIKE 'worker:%'",
+                (worker_id,),
+            )
+            .fetchall()
+        )
+        assert conflict_reports
+        assert all(
+            "unowned workspace or branch already exists" in row["payload"]
+            for row in conflict_reports
+        )
+    assert workspace.is_dir(), "resume must not delete the unowned worktree"
 
     repo_map = root / "domains" / "backend" / "repo_map.md"
     assert repo_map.is_file(), "resumed lead still maintains its knowledge doc"
@@ -486,7 +619,9 @@ def test_logs_prints_newest_run_file(
     logs_dir = root / "logs"
     logs_dir.mkdir()
     # Names must sort like real UTC-stamped run files do.
-    (logs_dir / "run_20260101T000000Z.jsonl").write_text('{"event": "older"}\n', encoding="utf-8")
+    (logs_dir / "run_20260101T000000Z.jsonl").write_text(
+        '{"event": "older"}\n', encoding="utf-8"
+    )
     (logs_dir / "run_20260102T000000Z.jsonl").write_text(
         '{"event": "task_start"}\n{"event": "merge"}\n', encoding="utf-8"
     )
@@ -573,8 +708,13 @@ def test_recall_prints_ranked_hits(
 
     memory = FakeVectorMemory(
         hits=[
-            {"score": 0.81, "source": "knowledge", "ref": "d.md#r", "title": "reconciliation policy",
-             "body": "one reconciler per conflict"},
+            {
+                "score": 0.81,
+                "source": "knowledge",
+                "ref": "d.md#r",
+                "title": "reconciliation policy",
+                "body": "one reconciler per conflict",
+            },
         ]
     )
     monkeypatch.setattr(main_module, "auto_memory", lambda store: memory)
@@ -587,7 +727,9 @@ def test_recall_prints_ranked_hits(
         store.init_schema()
     monkeypatch.chdir(root)
 
-    result = CliRunner().invoke(cli, ["recall", "how do we resolve conflicts?"], catch_exceptions=False)
+    result = CliRunner().invoke(
+        cli, ["recall", "how do we resolve conflicts?"], catch_exceptions=False
+    )
 
     assert result.exit_code == 0, result.output
     assert "0.810" in result.output
@@ -619,9 +761,8 @@ def test_recall_without_tier3_fails_with_hint(
 def test_reindex_walks_docs_and_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, python_bin: str, git_init
 ) -> None:
-    from orchestrator.contracts import Report
-
     import orchestrator.main as main_module
+    from orchestrator.contracts import Report
 
     memory = FakeVectorMemory()
     monkeypatch.setattr(main_module, "auto_memory", lambda store: memory)
@@ -637,10 +778,16 @@ def test_reindex_walks_docs_and_reports(
     )
     with StateStore(root / "data" / "db.sqlite") as store:
         store.init_schema()
-        store.save_report(Report(
-            task_id="w-1", agent="worker:w-1", summary="wrote module_a",
-            diff_ref=None, tests_passed=True, tokens_used=10,
-        ))
+        store.save_report(
+            Report(
+                task_id="w-1",
+                agent="worker:w-1",
+                summary="wrote module_a",
+                diff_ref=None,
+                tests_passed=True,
+                tokens_used=10,
+            )
+        )
     monkeypatch.chdir(root)
 
     result = CliRunner().invoke(cli, ["reindex"], catch_exceptions=False)

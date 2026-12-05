@@ -15,7 +15,7 @@ from orchestrator.config import load_config
 from orchestrator.eval.compare import compare, render, report_to_json
 from orchestrator.eval.replay import EvalRunner
 from orchestrator.eval.source import load_snapshot, select_tasks
-from orchestrator.execution.runner import build_runner
+from orchestrator.execution.build_executor import build_local_executor
 from orchestrator.execution.worktree_manager import WorktreeManager, find_repo_root
 from orchestrator.memory.knowledge_docs import KnowledgeDocs
 from orchestrator.memory.store import StateStore
@@ -53,9 +53,16 @@ def _check_eval_db(eval_db: Path, source_db: Path, live_db: Path) -> None:
 )
 @click.option("--task", "task_ids", multiple=True, help="Replay only these task ids.")
 @click.option("--limit", type=int, default=None, help="Replay only the first N tasks.")
-@click.option("--out", "out_path", type=click.Path(path_type=Path), default=None,
-              help="Also write the comparison report as JSON to this path.")
-@click.option("--keep-worktrees", is_flag=True, help="Keep replay worktrees for inspection.")
+@click.option(
+    "--out",
+    "out_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Also write the comparison report as JSON to this path.",
+)
+@click.option(
+    "--keep-worktrees", is_flag=True, help="Keep replay worktrees for inspection."
+)
 @click.option(
     "--config",
     "config_path",
@@ -99,14 +106,19 @@ def eval_command(
         f"[eval] replaying {len(selected)} task(s) from {source_db.name} "
         f"against {repo_root} (eval db: {eval_db.name})"
     )
-    with StateStore(eval_db) as store:
+    worktrees = WorktreeManager(
+        repo_root, eval_workspaces, branch_prefix=EVAL_BRANCH_PREFIX
+    )
+    executor = build_local_executor(config, worktrees, repo_root)
+    with StateStore(eval_db) as store, executor:
         store.init_schema()
         runner = EvalRunner(
             store=store,
-            worktrees=WorktreeManager(
-                repo_root, eval_workspaces, branch_prefix=EVAL_BRANCH_PREFIX
-            ),
-            runner=build_runner(config.execution),
+            worktrees=worktrees,
+            executor=executor,
+            repo_id=executor.repo_id,
+            worker_timeout_s=config.execution.worker_timeout_s,
+            review_resolver=executor.resolve_review,
             test_command=config.execution.test_command,
             knowledge=KnowledgeDocs(),
             domains_dir=base / config.paths.domains,

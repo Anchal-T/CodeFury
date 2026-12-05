@@ -8,6 +8,7 @@ terminates when everything is merged or failed.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from langgraph.constants import END, START
@@ -15,7 +16,7 @@ from langgraph.graph import StateGraph
 from langgraph.types import Send
 
 from orchestrator.contracts import Report, Task
-from orchestrator.execution.runner import Runner
+from orchestrator.execution.executor import Executor
 from orchestrator.execution.tests_runner import TEST_TIMEOUT_S
 from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.budget import BudgetTracker
@@ -23,7 +24,8 @@ from orchestrator.governance.retry_policy import RetryPolicy
 from orchestrator.graph.decompose import Decomposer
 from orchestrator.graph.manager import ReviewDecision, finalize_parent, review_reports
 from orchestrator.graph.state import OrchestratorState
-from orchestrator.graph.worker import TEST_TIMEOUT_S, make_worker_node
+from orchestrator.graph.worker_node import make_worker_node
+from orchestrator.graph.worker_attempts import WorkerAttemptRegistry
 from orchestrator.memory.store import StateStore
 
 if TYPE_CHECKING:
@@ -35,7 +37,10 @@ def build_graph(
     *,
     store: StateStore,
     worktrees: WorktreeManager,
-    runner: Runner,
+    executor: Executor,
+    repo_id: str,
+    base_sha_provider: Callable[[], str],
+    worker_timeout_s: float,
     decomposer: Decomposer,
     retry_policy: RetryPolicy,
     test_command: list[str],
@@ -48,6 +53,8 @@ def build_graph(
     runlog: "RunLogger | None" = None,
     memory=None,
     critic: "CriticConfig | None" = None,
+    review_resolver: Callable[[str, int, bool], None] | None = None,
+    attempt_registry: WorkerAttemptRegistry | None = None,
 ):
     """Assemble and compile the Manager/Worker StateGraph with injected deps.
 
@@ -60,8 +67,10 @@ def build_graph(
     """
     worker = make_worker_node(
         store=store,
-        worktrees=worktrees,
-        runner=runner,
+        executor=executor,
+        repo_id=repo_id,
+        base_sha_provider=base_sha_provider,
+        worker_timeout_s=worker_timeout_s,
         test_command=test_command,
         max_workers=max_workers,
         tests_timeout=tests_timeout,
@@ -72,6 +81,7 @@ def build_graph(
         runlog=runlog,
         memory=memory,
         critic=critic,
+        attempt_registry=attempt_registry,
     )
 
     def _result(
@@ -100,8 +110,12 @@ def build_graph(
                     blockers=["manager produced no sub-tasks"], all_done=True
                 )
                 finalize_parent(
-                    parent=parent, decision=decision, reports=[], store=store,
-                    repo_root=worktrees.repo_root, test_command=test_command,
+                    parent=parent,
+                    decision=decision,
+                    reports=[],
+                    store=store,
+                    repo_root=worktrees.repo_root,
+                    test_command=test_command,
                     runlog=runlog,
                 )
                 return {
@@ -113,7 +127,10 @@ def build_graph(
                 }
             for child in children:
                 store.save_task(child)
-            return {"worker_tasks": [child.model_dump() for child in children], "retrying": []}
+            return {
+                "worker_tasks": [child.model_dump() for child in children],
+                "retrying": [],
+            }
 
         # Review mode: act on the latest report per worker task.
         reports = [Report.model_validate(r) for r in state.get("reports", [])]
@@ -127,6 +144,7 @@ def build_graph(
             store=store,
             runlog=runlog,
             critic=critic,
+            review_resolver=review_resolver,
         )
         update: dict = {
             "merged": decision.merged,
@@ -135,13 +153,22 @@ def build_graph(
         }
         if decision.all_done:
             finalize_parent(
-                parent=parent, decision=decision, reports=reports, store=store,
-                repo_root=worktrees.repo_root, test_command=test_command,
+                parent=parent,
+                decision=decision,
+                reports=reports,
+                store=store,
+                repo_root=worktrees.repo_root,
+                test_command=test_command,
                 runlog=runlog,
             )
             update["final_status"] = parent.status
             update["manager_results"] = [
-                _result(parent, decision.merged, decision.blockers, state.get("attempts", {}))
+                _result(
+                    parent,
+                    decision.merged,
+                    decision.blockers,
+                    state.get("attempts", {}),
+                )
             ]
         return update
 
@@ -154,7 +181,11 @@ def build_graph(
             batch = retrying
         else:
             already_dispatched = set(state.get("dispatched", []))
-            batch = [t for t in state.get("worker_tasks", []) if t["id"] not in already_dispatched]
+            batch = [
+                t
+                for t in state.get("worker_tasks", [])
+                if t["id"] not in already_dispatched
+            ]
         if not batch:
             return END
         attempts = state.get("attempts", {})

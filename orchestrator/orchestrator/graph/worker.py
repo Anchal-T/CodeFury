@@ -7,54 +7,64 @@ manager are all injected, so the loop is unit-testable without a real LLM.
 
 from __future__ import annotations
 
-import asyncio
+from collections.abc import Callable
 from contextlib import nullcontext
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from orchestrator.contracts import Report, Task
-from orchestrator.execution.runner import Runner, RunnerResult
-from orchestrator.execution.tests_runner import TEST_TIMEOUT_S, TestResult, run_tests
-from orchestrator.execution.worktree_manager import WorktreeManager
+from orchestrator.execution.executor import ExecutionRequest, ExecutionResult, Executor
+from orchestrator.execution.runner import tokens_from_output
+from orchestrator.execution.tests_runner import TEST_TIMEOUT_S
 from orchestrator.governance.budget import BudgetTracker
 from orchestrator.graph.critic import criticize
+from orchestrator.graph.worker_attempts import WorkerAttemptRegistry
 from orchestrator.memory.store import StateStore
 from orchestrator.prompts import build_worker_prompt
 
 if TYPE_CHECKING:
     from orchestrator.config import CriticConfig
     from orchestrator.logging_setup import RunLogger
-    from orchestrator.memory.knowledge_docs import KnowledgeDocs
     from orchestrator.memory.vector import VectorMemory
 
 SUMMARY_MAX_CHARS = 500
 
 
-def _summarize(result: RunnerResult, tests: TestResult) -> str:
+def _summarize(result: ExecutionResult) -> str:
     parts: list[str] = []
-    if result.timed_out:
-        parts.append(f"worker timed out after {result.duration_s:.0f}s")
-    parts.append(f"worker exit={result.returncode}, tests {'passed' if tests.passed else 'failed'}")
+    if result.worker_timed_out:
+        parts.append(f"worker timed out after {(result.worker_duration_s or 0):.0f}s")
+    parts.append(
+        f"worker exit={result.worker_exit_code}, tests {'passed' if result.tests_passed else 'failed'}"
+    )
     worker_tail = (result.stdout or result.stderr).strip()
     if worker_tail:
         parts.append(worker_tail[:SUMMARY_MAX_CHARS])
-    if not tests.passed:
-        parts.append("test output tail:\n" + tests.output[-SUMMARY_MAX_CHARS:])
+    if not result.tests_passed and result.test_output:
+        parts.append("test output tail:\n" + result.test_output[-SUMMARY_MAX_CHARS:])
+    if result.error:
+        parts.append(f"execution error: {result.error}")
     return "\n".join(parts)
 
 
-def _blockers(result: RunnerResult, tests: TestResult, worktree: Path) -> list[str]:
+def _blockers(result: ExecutionResult) -> list[str]:
     blockers: list[str] = []
-    if result.timed_out:
-        blockers.append("worker subprocess timed out")
-    elif result.returncode != 0:
-        blockers.append(f"worker subprocess exited with code {result.returncode}")
-    if tests.timed_out:
-        blockers.append("tests timed out in worktree")
-    elif not tests.passed:
-        blockers.append("tests failed in worktree")
-    if (worktree / "BLOCKED.md").is_file():
-        blockers.append("worker wrote BLOCKED.md")
+    if result.state == "cancelled":
+        blockers.append("execution cancelled before launch")
+    else:
+        if result.worker_timed_out:
+            blockers.append("worker subprocess timed out")
+        elif result.worker_exit_code is not None and result.worker_exit_code != 0:
+            blockers.append(
+                f"worker subprocess exited with code {result.worker_exit_code}"
+            )
+        if result.test_timed_out:
+            blockers.append("tests timed out in worktree")
+        elif result.test_exit_code is not None and not result.tests_passed:
+            blockers.append("tests failed in worktree")
+        if result.blocked_marker:
+            blockers.append("worker wrote BLOCKED.md")
+        if result.error:
+            blockers.append(f"execution error: {result.error}")
     return blockers
 
 
@@ -62,9 +72,12 @@ def run_worker_task(
     task: Task,
     *,
     store: StateStore,
-    worktrees: WorktreeManager,
-    runner: Runner,
+    executor: Executor,
+    repo_id: str,
+    base_sha_provider: Callable[[], str],
+    worker_timeout_s: float,
     test_command: list[str],
+    attempt: int = 1,
     tests_timeout: float = TEST_TIMEOUT_S,
     knowledge_context: str = "",
     feedback: str = "",
@@ -72,29 +85,63 @@ def run_worker_task(
     runlog: "RunLogger | None" = None,
     memory: "VectorMemory | None" = None,
     critic: "CriticConfig | None" = None,
+    attempt_registry: WorkerAttemptRegistry | None = None,
 ) -> Report:
-    """Execute one Task end-to-end and persist the Report.
+    """Submit one attempt and persist its report exactly once in this process."""
+    registry = attempt_registry or WorkerAttemptRegistry()
+    key = (repo_id, task.id, attempt)
+    return registry.run_once(
+        key,
+        lambda: _run_worker_attempt(
+            task,
+            store=store,
+            executor=executor,
+            repo_id=repo_id,
+            base_sha_provider=base_sha_provider,
+            worker_timeout_s=worker_timeout_s,
+            test_command=test_command,
+            attempt=attempt,
+            tests_timeout=tests_timeout,
+            knowledge_context=knowledge_context,
+            feedback=feedback,
+            budget=budget,
+            runlog=runlog,
+            memory=memory,
+            critic=critic,
+        ),
+    )
 
-    The task moves pending → in_progress → review (success) or failed, and a
-    Report is ALWAYS saved — even when the pipeline itself crashes — so a
-    task is never left in_progress with no trace of what happened.
-    ``knowledge_context`` carries the latest Tier-1 memory section (plan §9
-    Phase 5) into the worker prompt. ``feedback`` (Phase 10) carries the
-    previous attempt's feedback block on retries. ``budget`` (Phase 6) gates
-    the dispatch: an exhausted level budget short-circuits with a blocker
-    Report before any worktree or subprocess exists. ``runlog`` receives
-    task_start/task_end events for the JSONL run log. ``memory`` (Phase 7)
-    indexes the report summary into Tier-3 semantic memory.
-    """
+
+def _run_worker_attempt(
+    task: Task,
+    *,
+    store: StateStore,
+    executor: Executor,
+    repo_id: str,
+    base_sha_provider: Callable[[], str],
+    worker_timeout_s: float,
+    test_command: list[str],
+    attempt: int,
+    tests_timeout: float,
+    knowledge_context: str,
+    feedback: str,
+    budget: BudgetTracker | None,
+    runlog: "RunLogger | None",
+    memory: "VectorMemory | None",
+    critic: "CriticConfig | None",
+) -> Report:
     task.status = "in_progress"
     store.save_task(task)
     try:
         return _run_pipeline(
             task,
             store=store,
-            worktrees=worktrees,
-            runner=runner,
+            executor=executor,
+            repo_id=repo_id,
+            base_sha_provider=base_sha_provider,
+            worker_timeout_s=worker_timeout_s,
             test_command=test_command,
+            attempt=attempt,
             tests_timeout=tests_timeout,
             knowledge_context=knowledge_context,
             feedback=feedback,
@@ -123,9 +170,12 @@ def _run_pipeline(
     task: Task,
     *,
     store: StateStore,
-    worktrees: WorktreeManager,
-    runner: Runner,
+    executor: Executor,
+    repo_id: str,
+    base_sha_provider: Callable[[], str],
+    worker_timeout_s: float,
     test_command: list[str],
+    attempt: int,
     tests_timeout: float,
     knowledge_context: str = "",
     feedback: str = "",
@@ -156,44 +206,45 @@ def _run_pipeline(
                 runlog.event("task_end", task_id=task.id, status=task.status)
             return report
 
-        worktree = worktrees.create(task.id)
         prompt = build_worker_prompt(task, knowledge_context, feedback)
-        result = runner.run(prompt, cwd=worktree)
-        tests = run_tests(test_command, cwd=worktree, timeout=tests_timeout)
-        worktrees.commit(task.id, f"worker({task.id}): {task.goal}")
-
-        tokens_used = result.effective_tokens()
+        request = ExecutionRequest(
+            repo_id=repo_id,
+            task_id=task.id,
+            attempt=attempt,
+            base_sha=base_sha_provider(),
+            prompt=prompt,
+            test_command=tuple(test_command),
+            worker_timeout_s=worker_timeout_s,
+            test_timeout_s=tests_timeout,
+            commit_message=f"worker({task.id}): {task.goal}",
+        )
+        result = executor.wait(executor.submit(request))
+        tokens_used = tokens_from_output(result.stdout, result.stderr)
         if budget is not None:
             budget.record(task.level, tokens_used)
 
-        blockers = _blockers(result, tests, worktree)
+        blockers = _blockers(result)
         report = Report(
             task_id=task.id,
             agent=f"worker:{task.id}",
-            summary=_summarize(result, tests),
-            diff_ref=worktrees.branch_name(task.id),
-            tests_passed=tests.passed and not blockers,
+            summary=_summarize(result),
+            diff_ref=result.diff_ref,
+            commit_sha=result.commit_sha,
+            tests_passed=result.state == "succeeded",
             tokens_used=tokens_used,
             blockers=blockers,
         )
-        if critic is not None and critic.enabled:
-            # Critique after the commit so the merge-base diff exists; git
-            # trouble skips the diff heuristics (fail-soft, never blocks).
-            try:
-                changed_files: list[str] | None = worktrees.changed_files(task.id)
-            except RuntimeError:
-                changed_files = None
-            if changed_files is not None:
-                critique = criticize(
-                    report,
-                    changed_files=changed_files,
-                    blocked=(worktree / "BLOCKED.md").is_file(),
-                    config=critic,
-                )
-                if critique.warnings:
-                    report = report.model_copy(update={"warnings": critique.warnings})
-                    if runlog is not None:
-                        runlog.event("critic", task_id=task.id, warnings=critique.warnings)
+        if critic is not None and critic.enabled and result.changed_files is not None:
+            critique = criticize(
+                report,
+                changed_files=list(result.changed_files),
+                blocked=result.blocked_marker,
+                config=critic,
+            )
+            if critique.warnings:
+                report = report.model_copy(update={"warnings": critique.warnings})
+                if runlog is not None:
+                    runlog.event("critic", task_id=task.id, warnings=critique.warnings)
         store.save_report(report)
         task.status = "failed" if blockers else "review"
         store.save_task(task)
@@ -207,79 +258,3 @@ def _run_pipeline(
                 title=f"worker:{task.id}",
             )
         return report
-
-def make_worker_node(
-    *,
-    store: StateStore,
-    worktrees: WorktreeManager,
-    runner: Runner,
-    test_command: list[str],
-    max_workers: int = 3,
-    tests_timeout: float = TEST_TIMEOUT_S,
-    semaphore: asyncio.Semaphore | None = None,
-    knowledge: KnowledgeDocs | None = None,
-    domains_dir: Path | None = None,
-    budget: BudgetTracker | None = None,
-    runlog: "RunLogger | None" = None,
-    memory: "VectorMemory | None" = None,
-    critic: "CriticConfig | None" = None,
-):
-    """Build the async LangGraph worker node with a concurrency cap.
-
-    The node's state input is the Send payload: ``task`` (serialized Task),
-    ``attempt`` (1-based dispatch count), and ``feedback`` (Phase 10: the
-    previous attempt's feedback block on retries, "" on first dispatch).
-
-    The semaphore enforces config concurrency.max_workers (plan §4): never
-    more worker subprocesses than the budget allows, real parallelism below
-    it. Pass an injected ``semaphore`` to share one cap across graphs (the
-    Domain Lead reuses the manager graph's cap so the global worker budget
-    holds). The blocking pipeline runs in a thread so one implementation
-    serves both the CLI and the graph.
-
-    ``knowledge`` + ``domains_dir`` wire Tier-1 memory through the level
-    (plan §9 Phase 5): the node prepends the latest
-    domains/<domain>/repo_map.md section to every worker prompt.
-
-    ``budget`` (Phase 6) gates every dispatch at the pipeline choke point:
-    an exhausted level budget yields an instant blocker Report instead of a
-    spawned worker. ``runlog`` receives task_start/task_end events;
-    ``memory`` indexes each report summary into Tier-3 semantic search.
-    """
-    if max_workers < 1:
-        raise ValueError(f"max_workers must be >= 1, got {max_workers} (0 would deadlock)")
-    sem = semaphore if semaphore is not None else asyncio.Semaphore(max_workers)
-
-    def _context_for(task: Task) -> str:
-        if knowledge is None or domains_dir is None or not task.domain:
-            return ""
-        return knowledge.read_latest(domains_dir / task.domain / "repo_map.md")
-
-    async def node(state: dict) -> dict:
-        task = Task.model_validate(state["task"])
-        attempt = int(state.get("attempt", 1))
-        knowledge_context = _context_for(task)
-        feedback = str(state.get("feedback", ""))
-        async with sem:
-            report = await asyncio.to_thread(
-                run_worker_task,
-                task,
-                store=store,
-                worktrees=worktrees,
-                runner=runner,
-                test_command=test_command,
-                tests_timeout=tests_timeout,
-                knowledge_context=knowledge_context,
-                feedback=feedback,
-                budget=budget,
-                runlog=runlog,
-                memory=memory,
-                critic=critic,
-            )
-        return {
-            "reports": [report.model_dump()],
-            "attempts": {task.id: attempt},
-            "dispatched": [task.id],
-        }
-
-    return node

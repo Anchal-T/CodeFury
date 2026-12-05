@@ -20,9 +20,12 @@ class TestResult:
     passed: bool
     output: str
     timed_out: bool = False
+    returncode: int | None = None
 
 
-def run_tests(test_command: list[str], cwd: Path, timeout: float = TEST_TIMEOUT_S) -> TestResult:
+def run_tests(
+    test_command: list[str], cwd: Path, timeout: float = TEST_TIMEOUT_S
+) -> TestResult:
     """Run the test command in the worktree (list-form, shell=False).
 
     A timeout is a test failure, not an exception: the caller must always
@@ -45,4 +48,4 @@ def run_tests(test_command: list[str], cwd: Path, timeout: float = TEST_TIMEOUT_
         )
     output = (proc.stdout or "") + (proc.stderr or "")
     passed = proc.returncode in (0, PYTEST_NO_TESTS_EXIT_CODE)
-    return TestResult(passed=passed, output=output.strip())
+    return TestResult(passed=passed, output=output.strip(), returncode=proc.returncode)

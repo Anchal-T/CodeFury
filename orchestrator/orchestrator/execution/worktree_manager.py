@@ -15,42 +15,25 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from orchestrator.execution.merge_errors import MergeConflictError, parse_conflicted_files
+
 logger = logging.getLogger(__name__)
 
 _BRANCH_PREFIX = "orchestrator/worker-"
+_FULL_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 # Characters that are invalid in Windows paths or problematic in branch names.
 _INVALID_CHARS = '<>:"\\|?*'
-# git stderr lines like: CONFLICT (content): Merge conflict in src/app.py
-_CONFLICT_LINE_RE = re.compile(r"^CONFLICT \([^)]+\): (.+)$")
 #: A hung git call must not pin a worker-concurrency slot forever.
 GIT_TIMEOUT_S = 300.0
-
-
-class MergeConflictError(RuntimeError):
-    """A merge hit conflicts; carries the conflicted file paths for the Lead."""
-
-    def __init__(self, message: str, conflicted_files: list[str]) -> None:
-        super().__init__(message)
-        self.conflicted_files = conflicted_files
-
-
-def parse_conflicted_files(stderr: str) -> list[str]:
-    """Extract conflicted paths from git merge stderr (deduplicated, sorted)."""
-    files: set[str] = set()
-    for line in stderr.splitlines():
-        match = _CONFLICT_LINE_RE.match(line.strip())
-        if not match:
-            continue
-        detail = match.group(1)
-        _, sep, path = detail.rpartition(" in ")
-        files.add(path if sep else detail)
-    return sorted(files)
 
 
 def sanitize_worker_id(worker_id: str) -> str:
     """Make a worker id safe as a path segment and branch name on both OSes."""
     cleaned = "".join("-" if ch in _INVALID_CHARS else ch for ch in worker_id)
-    return "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in cleaned) or "unknown"
+    return (
+        "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in cleaned)
+        or "unknown"
+    )
 
 
 def find_repo_root(start: Path) -> Path:
@@ -98,11 +81,56 @@ class WorktreeManager:
 
     def _require(self, proc: subprocess.CompletedProcess[str], action: str) -> str:
         if proc.returncode != 0:
-            raise RuntimeError(f"git {action} failed ({proc.returncode}): {proc.stderr.strip()}")
+            raise RuntimeError(
+                f"git {action} failed ({proc.returncode}): {proc.stderr.strip()}"
+            )
         return proc.stdout
 
     def branch_name(self, worker_id: str) -> str:
         return f"{self.branch_prefix}{sanitize_worker_id(worker_id)}"
+
+    def head_sha(self) -> str:
+        return self._require(
+            self._git(["rev-parse", "HEAD"], cwd=self.repo_root), "rev-parse HEAD"
+        ).strip()
+
+    def branch_tip(self, worker_id: str) -> str:
+        branch = self.branch_name(worker_id)
+        return self._require(
+            self._git(
+                ["rev-parse", "--verify", f"refs/heads/{branch}"], cwd=self.repo_root
+            ),
+            f"rev-parse {branch}",
+        ).strip()
+
+    def workspace_exists(self, worker_id: str) -> bool:
+        path = self.worktree_path(worker_id)
+        branch = self.branch_name(worker_id)
+        listing = self._git(["branch", "--list", branch], cwd=self.repo_root)
+        self._require(listing, "branch --list")
+        return path.exists() or bool(listing.stdout.strip())
+
+    def _registered_worktrees(self) -> dict[str, str | None]:
+        output = self._require(
+            self._git(["worktree", "list", "--porcelain"], cwd=self.repo_root),
+            "worktree list",
+        )
+        registered: dict[str, str | None] = {}
+        path: Path | None = None
+        branch: str | None = None
+        for line in (*output.splitlines(), ""):
+            if line.startswith("worktree "):
+                if path is not None:
+                    registered[str(path.resolve()).casefold()] = branch
+                path = Path(line.removeprefix("worktree "))
+                branch = None
+            elif line.startswith("branch "):
+                branch = line.removeprefix("branch ")
+            elif not line and path is not None:
+                registered[str(path.resolve()).casefold()] = branch
+                path = None
+                branch = None
+        return registered
 
     def changed_files(self, worker_id: str) -> list[str]:
         """Files the worker branch changed relative to where it was cut.
@@ -127,32 +155,72 @@ class WorktreeManager:
     def worktree_path(self, worker_id: str) -> Path:
         return self.workspaces_dir / f"worker_{sanitize_worker_id(worker_id)}"
 
-    def create(self, worker_id: str) -> Path:
-        """Add a worktree on its own branch; return its path.
+    def create(
+        self, worker_id: str, base_sha: str | None = None, *, allow_reuse: bool = False
+    ) -> Path:
+        """Create a task worktree pinned to a commit.
 
-        Idempotent: leftovers from a previous attempt of the same task
-        (worktree directory and branch) are cleared first, so a retry
-        always starts fresh.
+        Replacing a retained workspace is only allowed when the caller can
+        prove ownership and has authorized a retry.
         """
-        self.workspaces_dir.mkdir(parents=True, exist_ok=True)
+        if base_sha is None:
+            base_sha = self.head_sha()
+        if not _FULL_SHA_RE.fullmatch(base_sha):
+            raise ValueError("base_sha must be a full Git commit ID")
+        self._require(
+            self._git(["cat-file", "-e", f"{base_sha}^{{commit}}"], cwd=self.repo_root),
+            f"resolve commit {base_sha}",
+        )
+
         path = self.worktree_path(worker_id)
         branch = self.branch_name(worker_id)
-        if path.is_dir():
-            remove = self._git(["worktree", "remove", "--force", str(path)], cwd=self.repo_root)
-            if remove.returncode != 0:
-                shutil.rmtree(path, ignore_errors=True)
-                if path.exists():
-                    logger.warning(
-                        "could not clear stale worktree %s: git=%r; manual cleanup may be needed",
-                        path,
-                        remove.stderr.strip(),
-                    )
-            self._git(["worktree", "prune"], cwd=self.repo_root)
         listing = self._git(["branch", "--list", branch], cwd=self.repo_root)
-        if listing.stdout.strip():
-            self._require(self._git(["branch", "-D", branch], cwd=self.repo_root), "branch -D")
-        proc = self._git(["worktree", "add", str(path), "-b", branch], cwd=self.repo_root)
-        self._require(proc, f"worktree add {path}")
+        self._require(listing, "branch --list")
+        branch_exists = bool(listing.stdout.strip())
+        path_exists = path.exists()
+        if path_exists or branch_exists:
+            if not allow_reuse:
+                raise RuntimeError(
+                    f"workspace or branch already exists for task {worker_id!r}"
+                )
+
+            registered = self._registered_worktrees()
+            path_key = str(path.resolve()).casefold()
+            registered_branch = registered.get(path_key)
+            branch_paths = [
+                key for key, ref in registered.items() if ref == f"refs/heads/{branch}"
+            ]
+            if path_exists and (
+                registered_branch != f"refs/heads/{branch}" or not branch_exists
+            ):
+                raise RuntimeError(
+                    f"workspace ownership cannot be verified for task {worker_id!r}"
+                )
+            if branch_paths and path_key not in branch_paths:
+                raise RuntimeError(
+                    f"branch is checked out in another workspace for task {worker_id!r}"
+                )
+
+            if path_exists:
+                self._require(
+                    self._git(
+                        ["worktree", "remove", "--force", str(path)], cwd=self.repo_root
+                    ),
+                    f"worktree remove {path}",
+                )
+            self._require(
+                self._git(["worktree", "prune"], cwd=self.repo_root), "worktree prune"
+            )
+            if branch_exists:
+                self._require(
+                    self._git(["branch", "-D", branch], cwd=self.repo_root), "branch -D"
+                )
+
+        self.workspaces_dir.mkdir(parents=True, exist_ok=True)
+        proc = self._git(
+            ["worktree", "add", "-b", branch, str(path), base_sha], cwd=self.repo_root
+        )
+        self._require(proc, f"worktree add {path} {base_sha}")
         return path
 
     def remove(self, worker_id: str) -> None:
@@ -162,7 +230,12 @@ class WorktreeManager:
         turns into its own failure mode.
         """
         path = self.worktree_path(worker_id)
-        if self._git(["worktree", "remove", "--force", str(path)], cwd=self.repo_root).returncode != 0:
+        if (
+            self._git(
+                ["worktree", "remove", "--force", str(path)], cwd=self.repo_root
+            ).returncode
+            != 0
+        ):
             shutil.rmtree(path, ignore_errors=True)
         self._git(["worktree", "prune"], cwd=self.repo_root)
         branch = self.branch_name(worker_id)
@@ -184,15 +257,23 @@ class WorktreeManager:
         self._require(self._git(["commit", "-m", message], cwd=path), "commit")
         return True
 
-    def merge(self, worker_id: str) -> None:
-        """Merge the worker's branch into the current branch of repo_root with --no-ff.
-
-        On failure the merge is aborted so the repo is left clean for the
-        next worker's merge; conflicts raise MergeConflictError naming the
-        conflicted files (the Domain Lead puts them in the reconciler goal).
-        """
+    def merge(self, worker_id: str, expected_sha: str) -> None:
+        """Merge the reviewed branch only if its tip still matches the review."""
+        if not _FULL_SHA_RE.fullmatch(expected_sha):
+            raise ValueError("expected_sha must be a full Git commit ID")
+        actual_sha = self.branch_tip(worker_id)
+        if actual_sha.lower() != expected_sha.lower():
+            raise RuntimeError(
+                f"worker branch changed after review: expected {expected_sha}, got {actual_sha}"
+            )
         proc = self._git(
-            ["merge", "--no-ff", self.branch_name(worker_id), "-m", f"merge(worker): {worker_id}"],
+            [
+                "merge",
+                "--no-ff",
+                self.branch_name(worker_id),
+                "-m",
+                f"merge(worker): {worker_id}",
+            ],
             cwd=self.repo_root,
         )
         if proc.returncode != 0:

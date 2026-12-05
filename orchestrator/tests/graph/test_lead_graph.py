@@ -13,11 +13,11 @@ import types
 from pathlib import Path
 
 import pytest
-
 from orchestrator.contracts import Task
-from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.execution.cli_runner import AgentCliRunner
-from orchestrator.graph.decompose import StaticDomainDecomposer, StaticDecomposer
+from orchestrator.execution.local_executor import LocalExecutor
+from orchestrator.execution.worktree_manager import WorktreeManager
+from orchestrator.graph.decompose import StaticDecomposer, StaticDomainDecomposer
 from orchestrator.graph.lead_graph import build_lead_graph
 from orchestrator.memory.knowledge_docs import KnowledgeDocs
 from orchestrator.memory.store import StateStore
@@ -27,7 +27,9 @@ GRAPH_TIMEOUT_S = 120.0
 
 
 def _git(args: list[str], cwd: Path) -> str:
-    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, shell=False)
+    proc = subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True, shell=False
+    )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout
 
@@ -70,13 +72,36 @@ def make_lead(domain: str = "backend") -> Task:
     )
 
 
-def build(store, git_repo, python_bin, decomposer, *, domains_dir=None,
-          max_reconcile_attempts=1, max_workers=2, checkpointer=None, runner=None,
-          memory=None):
+def build(
+    store,
+    git_repo,
+    python_bin,
+    decomposer,
+    *,
+    domains_dir=None,
+    max_reconcile_attempts=1,
+    max_workers=2,
+    checkpointer=None,
+    runner=None,
+    memory=None,
+):
+    worktrees = WorktreeManager(git_repo, git_repo / "workspaces")
+    runner = runner or AgentCliRunner(command=[python_bin, str(FAKE_WORKER)])
+    executor = LocalExecutor(
+        worktrees=worktrees,
+        runner=runner,
+        repo_id=str(git_repo.resolve()),
+        worker_timeout_s=getattr(runner, "timeout", 1800.0),
+        max_workers=max_workers,
+    )
     return build_lead_graph(
         store=store,
-        worktrees=WorktreeManager(git_repo, git_repo / "workspaces"),
-        runner=runner or AgentCliRunner(command=[python_bin, str(FAKE_WORKER)]),
+        worktrees=worktrees,
+        executor=executor,
+        repo_id=executor.repo_id,
+        base_sha_provider=worktrees.head_sha,
+        worker_timeout_s=executor.worker_timeout_s,
+        review_resolver=executor.resolve_review,
         decomposer=decomposer,
         test_command=[python_bin, "-c", "print('tests ok')"],
         max_workers=max_workers,
@@ -91,20 +116,28 @@ def build(store, git_repo, python_bin, decomposer, *, domains_dir=None,
 def test_lead_graph_merges_two_managers_end_to_end(
     git_repo: Path, store: StateStore, python_bin: str, domains_dir: Path
 ) -> None:
-    graph = build(store, git_repo, python_bin,
-                  StaticDomainDecomposer(["slice one", "slice two"]),
-                  domains_dir=domains_dir)
+    graph = build(
+        store,
+        git_repo,
+        python_bin,
+        StaticDomainDecomposer(["slice one", "slice two"]),
+        domains_dir=domains_dir,
+    )
 
     result = asyncio.run(
-        asyncio.wait_for(graph.ainvoke({"lead_task": make_lead().model_dump()}), GRAPH_TIMEOUT_S)
+        asyncio.wait_for(
+            graph.ainvoke({"lead_task": make_lead().model_dump()}), GRAPH_TIMEOUT_S
+        )
     )
 
     assert result["outcome"] == "review"
     assert len(list(git_repo.glob("module_*.py"))) == 2
 
-    managers = store.connection().execute(
-        "SELECT payload FROM tasks WHERE level = 1"
-    ).fetchall()
+    managers = (
+        store.connection()
+        .execute("SELECT payload FROM tasks WHERE level = 1")
+        .fetchall()
+    )
     assert len(managers) == 2
     assert store.get_task("lead-1").status == "review"
 
@@ -116,27 +149,38 @@ def test_lead_graph_merges_two_managers_end_to_end(
 
 
 def test_lead_graph_reconciles_cross_manager_conflict(
-    git_repo: Path, store: StateStore, python_bin: str, domains_dir: Path,
+    git_repo: Path,
+    store: StateStore,
+    python_bin: str,
+    domains_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Both workers target shared.txt with different prompts → add/add
     conflict at the second manager merge → Lead dispatches one reconciler."""
     monkeypatch.setenv("FAKE_WORKER_TARGET", "shared.txt")
-    graph = build(store, git_repo, python_bin,
-                  StaticDomainDecomposer(["slice one", "slice two"]),
-                  domains_dir=domains_dir)
+    graph = build(
+        store,
+        git_repo,
+        python_bin,
+        StaticDomainDecomposer(["slice one", "slice two"]),
+        domains_dir=domains_dir,
+    )
 
     result = asyncio.run(
-        asyncio.wait_for(graph.ainvoke({"lead_task": make_lead().model_dump()}), GRAPH_TIMEOUT_S)
+        asyncio.wait_for(
+            graph.ainvoke({"lead_task": make_lead().model_dump()}), GRAPH_TIMEOUT_S
+        )
     )
 
     assert result["outcome"] == "review", result.get("blockers")
     content = (git_repo / "shared.txt").read_text(encoding="utf-8")
     assert "reconciler" in content, "reconciler's resolution must win"
 
-    recons = store.connection().execute(
-        "SELECT payload FROM tasks WHERE id LIKE '%-reconcile-%'"
-    ).fetchall()
+    recons = (
+        store.connection()
+        .execute("SELECT payload FROM tasks WHERE id LIKE '%-reconcile-%'")
+        .fetchall()
+    )
     assert len(recons) == 1, "exactly one reconciliation dispatch"
     assert Task.model_validate_json(recons[0]["payload"]).status == "done"
 
@@ -145,23 +189,37 @@ def test_lead_graph_reconciles_cross_manager_conflict(
 
 
 def test_lead_graph_escalates_when_reconciliation_disabled(
-    git_repo: Path, store: StateStore, python_bin: str, domains_dir: Path,
+    git_repo: Path,
+    store: StateStore,
+    python_bin: str,
+    domains_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("FAKE_WORKER_TARGET", "shared.txt")
-    graph = build(store, git_repo, python_bin,
-                  StaticDomainDecomposer(["slice one", "slice two"]),
-                  domains_dir=domains_dir, max_reconcile_attempts=0)
+    graph = build(
+        store,
+        git_repo,
+        python_bin,
+        StaticDomainDecomposer(["slice one", "slice two"]),
+        domains_dir=domains_dir,
+        max_reconcile_attempts=0,
+    )
 
     result = asyncio.run(
-        asyncio.wait_for(graph.ainvoke({"lead_task": make_lead().model_dump()}), GRAPH_TIMEOUT_S)
+        asyncio.wait_for(
+            graph.ainvoke({"lead_task": make_lead().model_dump()}), GRAPH_TIMEOUT_S
+        )
     )
 
     assert result["outcome"] == "failed"
-    assert any("reconcil" in b.lower() or "conflict" in b.lower() for b in result["blockers"])
-    recons = store.connection().execute(
-        "SELECT COUNT(*) FROM tasks WHERE id LIKE '%-reconcile-%'"
-    ).fetchone()[0]
+    assert any(
+        "reconcil" in b.lower() or "conflict" in b.lower() for b in result["blockers"]
+    )
+    recons = (
+        store.connection()
+        .execute("SELECT COUNT(*) FROM tasks WHERE id LIKE '%-reconcile-%'")
+        .fetchone()[0]
+    )
     assert recons == 0
     assert store.get_task("lead-1").status == "failed"
 
@@ -169,11 +227,14 @@ def test_lead_graph_escalates_when_reconciliation_disabled(
 def test_lead_graph_empty_decomposition_fails_fast(
     git_repo: Path, store: StateStore, python_bin: str, domains_dir: Path
 ) -> None:
-    graph = build(store, git_repo, python_bin, StaticDomainDecomposer([]),
-                  domains_dir=domains_dir)
+    graph = build(
+        store, git_repo, python_bin, StaticDomainDecomposer([]), domains_dir=domains_dir
+    )
 
     result = asyncio.run(
-        asyncio.wait_for(graph.ainvoke({"lead_task": make_lead().model_dump()}), GRAPH_TIMEOUT_S)
+        asyncio.wait_for(
+            graph.ainvoke({"lead_task": make_lead().model_dump()}), GRAPH_TIMEOUT_S
+        )
     )
 
     assert result["outcome"] == "failed"
@@ -188,10 +249,14 @@ def test_lead_graph_checkpoints_state_under_stable_thread(
 
     async def _flow() -> dict:
         async with store.open_checkpointer() as checkpointer:
-            graph = build(store, git_repo, python_bin,
-                          StaticDomainDecomposer(["slice one", "slice two"]),
-                          domains_dir=domains_dir,
-                          checkpointer=checkpointer)
+            graph = build(
+                store,
+                git_repo,
+                python_bin,
+                StaticDomainDecomposer(["slice one", "slice two"]),
+                domains_dir=domains_dir,
+                checkpointer=checkpointer,
+            )
             config = {"configurable": {"thread_id": "lead:lead-1"}}
             result = await asyncio.wait_for(
                 graph.ainvoke({"lead_task": make_lead().model_dump()}, config),
@@ -232,7 +297,9 @@ def test_lead_passes_latest_repo_map_to_decomposer(
     graph = build(store, git_repo, python_bin, capturing, domains_dir=domains_dir)
 
     result = asyncio.run(
-        asyncio.wait_for(graph.ainvoke({"lead_task": make_lead().model_dump()}), GRAPH_TIMEOUT_S)
+        asyncio.wait_for(
+            graph.ainvoke({"lead_task": make_lead().model_dump()}), GRAPH_TIMEOUT_S
+        )
     )
 
     assert result["outcome"] == "failed", "empty decomposition fails fast"
@@ -251,8 +318,13 @@ class FakeVectorMemory:
 
     def search(self, query: str, *, top_k: int = 5) -> list[dict]:
         return [
-            {"score": 0.8 - n * 0.1, "source": "knowledge", "ref": ref,
-             "title": title, "body": body}
+            {
+                "score": 0.8 - n * 0.1,
+                "source": "knowledge",
+                "ref": ref,
+                "title": title,
+                "body": body,
+            }
             for n, (title, body, ref) in enumerate(self._entries[:top_k])
         ]
 
@@ -271,14 +343,19 @@ def test_lead_planning_context_includes_semantic_recall(
         body="MARKDOWN PRIMARY",
     )
     capturing = ContextCapturingDecomposer()
-    memory = FakeVectorMemory([
-        ("reconciliation policy", "one reconciler per conflict", "d.md#r"),
-    ])
-    graph = build(store, git_repo, python_bin, capturing,
-                  domains_dir=domains_dir, memory=memory)
+    memory = FakeVectorMemory(
+        [
+            ("reconciliation policy", "one reconciler per conflict", "d.md#r"),
+        ]
+    )
+    graph = build(
+        store, git_repo, python_bin, capturing, domains_dir=domains_dir, memory=memory
+    )
 
     asyncio.run(
-        asyncio.wait_for(graph.ainvoke({"lead_task": make_lead().model_dump()}), GRAPH_TIMEOUT_S)
+        asyncio.wait_for(
+            graph.ainvoke({"lead_task": make_lead().model_dump()}), GRAPH_TIMEOUT_S
+        )
     )
 
     context = capturing.contexts[0]
@@ -297,7 +374,9 @@ class RecordingNoopRunner:
         from orchestrator.execution.runner import RunnerResult
 
         self.prompts.append(prompt)
-        return RunnerResult(returncode=0, stdout="ok", stderr="", timed_out=False, duration_s=0.0)
+        return RunnerResult(
+            returncode=0, stdout="ok", stderr="", timed_out=False, duration_s=0.0
+        )
 
 
 def test_lead_graph_workers_receive_domain_knowledge_in_prompt(
@@ -311,12 +390,19 @@ def test_lead_graph_workers_receive_domain_knowledge_in_prompt(
         body="PROMPT MARKER QQQ",
     )
     runner = RecordingNoopRunner()
-    graph = build(store, git_repo, python_bin,
-                  StaticDomainDecomposer(["slice one"]),
-                  domains_dir=domains_dir, runner=runner)
+    graph = build(
+        store,
+        git_repo,
+        python_bin,
+        StaticDomainDecomposer(["slice one"]),
+        domains_dir=domains_dir,
+        runner=runner,
+    )
 
     result = asyncio.run(
-        asyncio.wait_for(graph.ainvoke({"lead_task": make_lead().model_dump()}), GRAPH_TIMEOUT_S)
+        asyncio.wait_for(
+            graph.ainvoke({"lead_task": make_lead().model_dump()}), GRAPH_TIMEOUT_S
+        )
     )
 
     assert result["outcome"] == "review"
