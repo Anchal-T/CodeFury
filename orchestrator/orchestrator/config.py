@@ -15,6 +15,7 @@ import shlex
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -33,6 +34,11 @@ PYTEST_NO_TESTS_EXIT_CODE = 5
 
 @dataclass
 class ExecutionConfig:
+    #: Which adapter dispatches executions: local process pool or Worker Service.
+    executor: str = "local"
+    remote_url: str = "http://127.0.0.1:8765"
+    remote_request_timeout_s: float = 10.0
+    remote_poll_interval_s: float = 0.25
     #: Which registered runner backend executes worker tasks (Phase 9).
     harness: str = DEFAULT_HARNESS
     #: Argv template for the worker harness; a ``{prompt}`` placeholder is
@@ -196,6 +202,14 @@ def load_config(path: Path | None = None) -> Config:
             logs=Path(paths_raw.get("logs", PathsConfig.logs)),
         ),
         execution=ExecutionConfig(
+            executor=str(exec_raw.get("executor", "local")).lower(),
+            remote_url=str(exec_raw.get("remote_url", "http://127.0.0.1:8765")),
+            remote_request_timeout_s=_positive_float(
+                exec_raw, "remote_request_timeout_s", 10.0
+            ),
+            remote_poll_interval_s=_positive_float(
+                exec_raw, "remote_poll_interval_s", 0.25
+            ),
             harness=str(exec_raw.get("harness", DEFAULT_HARNESS)),
             worker_command=_worker_command(exec_raw),
             test_command=_as_list(exec_raw.get("test_command")) or list(DEFAULT_TEST_COMMAND),
@@ -234,6 +248,21 @@ def load_config(path: Path | None = None) -> Config:
             ],
         ),
     )
+    if config.execution.executor not in {"local", "remote"}:
+        raise ValueError(
+            "execution.executor must be 'local' or 'remote', "
+            f"got {config.execution.executor!r}"
+        )
+    if config.execution.executor == "remote":
+        remote_url = urlsplit(config.execution.remote_url)
+        if remote_url.scheme != "http" or remote_url.hostname not in {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        }:
+            raise ValueError(
+                "execution.remote_url must be an HTTP localhost URL for this prototype"
+            )
     if config.concurrency.max_workers < 1:
         raise ValueError(
             f"concurrency.max_workers must be >= 1, got {config.concurrency.max_workers}"

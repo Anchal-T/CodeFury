@@ -5,6 +5,9 @@ pydantic
 pyyaml
 psutil
 click
+fastapi
+httpx
+uvicorn
 
 # Dev
 pytest

@@ -5,7 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from orchestrator.execution.executor import Executor
 from orchestrator.execution.local_executor import LocalExecutor
+from orchestrator.execution.remote_executor import RemoteExecutor
 from orchestrator.execution.runner import build_runner
 from orchestrator.execution.worktree_manager import WorktreeManager
 
@@ -24,3 +26,21 @@ def build_local_executor(
         worker_timeout_s=config.execution.worker_timeout_s,
         max_workers=config.concurrency.max_workers,
     )
+
+
+def build_executor(
+    config: Config, worktrees: WorktreeManager, repo_root: Path
+) -> Executor:
+    """Build the configured local or HTTP execution adapter."""
+    if config.execution.executor == "local":
+        return build_local_executor(config, worktrees, repo_root)
+    if config.execution.executor == "remote":
+        return RemoteExecutor(
+            base_url=config.execution.remote_url,
+            worktrees=worktrees,
+            repo_id=str(repo_root.resolve()),
+            worker_timeout_s=config.execution.worker_timeout_s,
+            request_timeout_s=config.execution.remote_request_timeout_s,
+            poll_interval_s=config.execution.remote_poll_interval_s,
+        )
+    raise ValueError(f"unknown execution.executor {config.execution.executor!r}")

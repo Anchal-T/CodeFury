@@ -1,0 +1,241 @@
+"""Worker Service API, idempotency, and lost-submit-response tests."""
+
+from __future__ import annotations
+
+import subprocess
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from local_executor_support import FakeRunner, make_request
+from orchestrator.execution.local_executor import LocalExecutor
+from orchestrator.execution.remote_executor import RemoteExecutor
+from orchestrator.execution.runner import RunnerResult
+from orchestrator.execution.serialization import execution_request_to_json
+from orchestrator.execution.worker_service import create_app
+from orchestrator.execution.worktree_manager import WorktreeManager
+
+
+def _git(args: list[str], cwd: Path) -> str:
+    proc = subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True, shell=False
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+@pytest.fixture()
+def git_repo(tmp_path: Path, git_init) -> Path:
+    root = tmp_path / "repo"
+    root.mkdir()
+    git_init(root)
+    (root / "README.md").write_text("init\n", encoding="utf-8")
+    _git(["add", "-A"], cwd=root)
+    _git(["commit", "-m", "init"], cwd=root)
+    return root
+
+
+def make_service(
+    git_repo: Path, runner: FakeRunner
+) -> tuple[LocalExecutor, WorktreeManager]:
+    worktrees = WorktreeManager(git_repo, git_repo / "service-workspaces")
+    executor = LocalExecutor(
+        worktrees=worktrees,
+        runner=runner,
+        repo_id="trusted-repo",
+        worker_timeout_s=runner.timeout,
+    )
+    return executor, worktrees
+
+
+def wait_for_terminal(client: TestClient, execution_id: str) -> dict[str, str]:
+    for _ in range(500):
+        response = client.get(f"/executions/{execution_id}")
+        assert response.status_code == 200
+        payload = response.json()
+        if payload["state"] not in {"queued", "running"}:
+            return payload
+        time.sleep(0.01)
+    pytest.fail("execution did not finish")
+
+
+def test_status_reports_queued_running_and_succeeded(
+    git_repo: Path, tmp_path: Path, python_bin: str
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def delayed_runner(_prompt: str, cwd: Path):
+        started.set()
+        assert release.wait(timeout=5)
+        (cwd / "finished.txt").write_text("done\n", encoding="utf-8")
+        return RunnerResult(0, "worker ok", "", False, 0.1)
+
+    worktrees = WorktreeManager(git_repo, tmp_path / "service-workspaces")
+    runner = FakeRunner(delayed_runner)
+    executor = LocalExecutor(
+        worktrees=worktrees,
+        runner=runner,
+        repo_id="trusted-repo",
+        worker_timeout_s=runner.timeout,
+        max_workers=1,
+    )
+    first_request = replace(
+        make_request(
+            worktrees, task_id="first", test_command=(python_bin, "-c", "pass")
+        ),
+        repo_id="trusted-repo",
+    )
+    second_request = replace(
+        make_request(
+            worktrees, task_id="second", test_command=(python_bin, "-c", "pass")
+        ),
+        repo_id="trusted-repo",
+    )
+
+    with TestClient(create_app(executor, worktrees)) as client:
+        first = client.post(
+            "/executions", json=execution_request_to_json(first_request)
+        )
+        first_id = first.json()["execution_id"]
+        assert started.wait(timeout=5)
+        assert client.get(f"/executions/{first_id}").json()["state"] == "running"
+
+        second = client.post(
+            "/executions", json=execution_request_to_json(second_request)
+        )
+        second_id = second.json()["execution_id"]
+        assert client.get(f"/executions/{second_id}").json()["state"] == "queued"
+
+        release.set()
+        assert wait_for_terminal(client, first_id)["state"] == "succeeded"
+        assert wait_for_terminal(client, second_id)["state"] == "succeeded"
+
+    executor.shutdown()
+    assert runner.calls == 2
+
+
+def test_endpoints_return_status_result_and_bundle(
+    git_repo: Path, python_bin: str
+) -> None:
+    def write_result(_prompt: str, cwd: Path):
+        (cwd / "generated.txt").write_text("remote\n", encoding="utf-8")
+        return RunnerResult(0, "worker ok", "", False, 0.1)
+
+    runner = FakeRunner(write_result)
+    executor, worktrees = make_service(git_repo, runner)
+    request = replace(
+        make_request(
+            worktrees,
+            test_command=(
+                python_bin,
+                "-c",
+                "from pathlib import Path; assert Path('generated.txt').read_text() == 'remote\\n'",
+            ),
+            test_timeout_s=5.0,
+        ),
+        repo_id="trusted-repo",
+    )
+
+    with TestClient(create_app(executor, worktrees)) as client:
+        assert client.get("/health").json() == {"status": "ok"}
+        accepted = client.post("/executions", json=execution_request_to_json(request))
+        assert accepted.status_code == 202
+        execution_id = accepted.json()["execution_id"]
+        assert accepted.json()["state"] in {"queued", "running", "succeeded"}
+
+        status = wait_for_terminal(client, execution_id)
+        assert status["state"] == "succeeded"
+        first = client.get(f"/executions/{execution_id}/result")
+        second = client.get(f"/executions/{execution_id}/result")
+        assert first.status_code == second.status_code == 200
+        assert first.json() == second.json()
+        assert first.json()["tests_passed"] is True
+        assert first.json()["changed_files"] == ["generated.txt"]
+        assert client.get(f"/executions/{execution_id}/bundle").content.startswith(
+            b"# v2 git bundle"
+        )
+
+    executor.shutdown()
+    assert runner.calls == 1
+
+
+def test_duplicate_submission_reuses_execution_and_rejects_changed_request(
+    git_repo: Path, python_bin: str
+) -> None:
+    runner = FakeRunner()
+    executor, worktrees = make_service(git_repo, runner)
+    request = replace(
+        make_request(
+            worktrees, test_command=(python_bin, "-c", "pass"), test_timeout_s=5.0
+        ),
+        repo_id="trusted-repo",
+    )
+    app = create_app(executor, worktrees)
+
+    with TestClient(app) as client:
+        first = client.post("/executions", json=execution_request_to_json(request))
+        second = client.post("/executions", json=execution_request_to_json(request))
+        changed = replace(
+            request, test_command=(python_bin, "-c", "raise SystemExit(1)")
+        )
+        conflict = client.post("/executions", json=execution_request_to_json(changed))
+        assert first.status_code == second.status_code == 202
+        assert first.json()["execution_id"] == second.json()["execution_id"]
+        assert conflict.status_code == 409
+        wait_for_terminal(client, first.json()["execution_id"])
+        assert (
+            client.get(f"/executions/{first.json()['execution_id']}/result").status_code
+            == 200
+        )
+
+    executor.shutdown()
+    assert runner.calls == 1
+
+
+def test_lost_submit_response_retries_same_idempotent_request(
+    git_repo: Path, python_bin: str
+) -> None:
+    runner = FakeRunner()
+    executor, worktrees = make_service(git_repo, runner)
+    app_client = TestClient(create_app(executor, worktrees))
+
+    class LostFirstResponse:
+        def __init__(self) -> None:
+            self.lost = False
+
+        def request(self, method: str, url: str, **kwargs):
+            response = app_client.request(method, url, **kwargs)
+            if method == "POST" and url == "/executions" and not self.lost:
+                self.lost = True
+                raise httpx.ReadTimeout(
+                    "response lost after acceptance",
+                    request=httpx.Request(method, "http://localhost/executions"),
+                )
+            return response
+
+    request = make_request(
+        worktrees, test_command=(python_bin, "-c", "pass"), test_timeout_s=5.0
+    )
+    remote = RemoteExecutor(
+        base_url="http://127.0.0.1:8765",
+        worktrees=worktrees,
+        repo_id="trusted-repo",
+        worker_timeout_s=runner.timeout,
+        poll_interval_s=0.01,
+        max_request_attempts=2,
+        client=LostFirstResponse(),  # type: ignore[arg-type]
+    )
+    try:
+        handle = remote.submit(request)
+        result = remote.wait(handle)
+        assert result.state == "succeeded"
+    finally:
+        remote.shutdown()
+        app_client.close()
+        executor.shutdown()
+    assert runner.calls == 1

@@ -26,7 +26,7 @@ from orchestrator.cli_status import (
 )
 from orchestrator.config import load_config
 from orchestrator.contracts import Task
-from orchestrator.execution.build_executor import build_local_executor
+from orchestrator.execution.build_executor import build_executor
 from orchestrator.execution.worktree_manager import WorktreeManager, find_repo_root
 from orchestrator.governance.budget import BudgetTracker
 from orchestrator.governance.retry_policy import RetryPolicy
@@ -95,7 +95,7 @@ def run(
     # Relative paths in config.yaml resolve against the config file's
     # directory (base), so runtime artifacts stay under orchestrator/.
     worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
-    executor = build_local_executor(config, worktrees, repo_root)
+    executor = build_executor(config, worktrees, repo_root)
     runlog = setup_logging(base / config.paths.logs)
     with runlog, StateStore(base / config.paths.db) as store, executor:
         store.init_schema()
@@ -167,7 +167,7 @@ def manage(
     )
     runlog = setup_logging(base / config.paths.logs)
     worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
-    executor = build_local_executor(config, worktrees, repo_root)
+    executor = build_executor(config, worktrees, repo_root)
     with runlog, StateStore(base / config.paths.db) as store, executor:
         store.init_schema()
         memory = auto_memory(store)
@@ -254,7 +254,7 @@ def lead(
     )
     runlog = setup_logging(base / config.paths.logs)
     worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
-    executor = build_local_executor(config, worktrees, repo_root)
+    executor = build_executor(config, worktrees, repo_root)
     with runlog, StateStore(base / config.paths.db) as store, executor:
         store.init_schema()
         memory = auto_memory(store)

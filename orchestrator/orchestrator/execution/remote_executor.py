@@ -1,0 +1,275 @@
+"""HTTP-backed Executor client for a separate Worker Service process."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import replace
+from pathlib import Path
+from threading import Lock
+from typing import Self
+from urllib.parse import urlsplit
+
+import httpx
+
+from orchestrator.execution.executor import (
+    ExecutionConflictError,
+    ExecutionHandle,
+    ExecutionNotFoundError,
+    ExecutionRequest,
+    ExecutionRequestError,
+    ExecutionResult,
+    ExecutionState,
+)
+from orchestrator.execution.git_bundle import GitBundleError, import_git_bundle
+from orchestrator.execution.serialization import (
+    execution_request_to_json,
+    execution_result_from_json,
+)
+from orchestrator.execution.worktree_manager import WorktreeManager
+
+_TERMINAL_STATES = {"succeeded", "failed", "timed_out", "cancelled"}
+
+
+class RemoteExecutionError(RuntimeError):
+    """Raised when the Worker Service returns an unexpected response."""
+
+
+class RemoteTransportError(RemoteExecutionError):
+    """Raised after the configured retries for a transient HTTP failure."""
+
+
+class RemoteExecutor:
+    """Preserve the Executor API while submitting and polling over HTTP."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        worktrees: WorktreeManager,
+        repo_id: str,
+        worker_timeout_s: float,
+        request_timeout_s: float = 10.0,
+        poll_interval_s: float = 0.25,
+        max_request_attempts: int = 3,
+        client: httpx.Client | None = None,
+    ) -> None:
+        parsed_url = urlsplit(base_url)
+        if parsed_url.scheme != "http" or parsed_url.hostname not in {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        }:
+            raise ValueError("RemoteExecutor is restricted to an HTTP localhost URL")
+        if request_timeout_s <= 0 or poll_interval_s <= 0:
+            raise ValueError("remote timeouts and polling interval must be positive")
+        if max_request_attempts < 1:
+            raise ValueError("max_request_attempts must be >= 1")
+        self.base_url = base_url.rstrip("/")
+        self.worktrees = worktrees
+        self.repo_id = repo_id
+        self.worker_timeout_s = worker_timeout_s
+        self.poll_interval_s = poll_interval_s
+        self.max_request_attempts = max_request_attempts
+        self._client = client or httpx.Client(
+            base_url=self.base_url, timeout=request_timeout_s
+        )
+        self._owns_client = client is None
+        self._lock = Lock()
+        self._requests: dict[str, ExecutionRequest] = {}
+        self._last_imported_tips: dict[str, str] = {}
+        self._authorized_retries: dict[str, int] = {}
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.shutdown()
+
+    def submit(self, request: ExecutionRequest) -> ExecutionHandle:
+        normalized = self._normalize_request(request)
+        response = self._request(
+            "POST", "/executions", json=execution_request_to_json(normalized)
+        )
+        try:
+            execution_id = response.json()["execution_id"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RemoteExecutionError(
+                "Worker Service returned an invalid handle"
+            ) from exc
+        if not isinstance(execution_id, str) or not execution_id:
+            raise RemoteExecutionError(
+                "Worker Service returned an invalid execution ID"
+            )
+        handle = ExecutionHandle(execution_id=execution_id)
+        with self._lock:
+            self._requests[execution_id] = normalized
+        return handle
+
+    def status(self, handle: ExecutionHandle) -> ExecutionState:
+        response = self._request("GET", f"/executions/{handle.execution_id}")
+        try:
+            payload = response.json()
+            state = payload["state"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RemoteExecutionError(
+                "Worker Service returned an invalid status"
+            ) from exc
+        if state not in {"queued", "running", *_TERMINAL_STATES}:
+            raise RemoteExecutionError(
+                f"Worker Service returned unknown state: {state!r}"
+            )
+        return state
+
+    def wait(self, handle: ExecutionHandle) -> ExecutionResult:
+        with self._lock:
+            request = self._requests.get(handle.execution_id)
+        if request is None:
+            raise ExecutionNotFoundError(
+                f"execution {handle.execution_id} was not submitted by this RemoteExecutor"
+            )
+
+        while True:
+            try:
+                state = self.status(handle)
+                if state not in _TERMINAL_STATES:
+                    time.sleep(self.poll_interval_s)
+                    continue
+                result = self._get_result(handle)
+                self._import_reviewed_commit(request, result)
+                return result
+            except RemoteTransportError:
+                # Keep polling the same execution. In particular, never resubmit
+                # after a lost connection: POST is idempotent at the service.
+                time.sleep(self.poll_interval_s)
+
+    def cancel(self, handle: ExecutionHandle) -> bool:
+        response = self._request("POST", f"/executions/{handle.execution_id}/cancel")
+        try:
+            return bool(response.json()["cancelled"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RemoteExecutionError(
+                "Worker Service returned an invalid cancel result"
+            ) from exc
+
+    def resolve_review(self, task_id: str, attempt: int, retry: bool = False) -> None:
+        self._request(
+            "POST",
+            "/reviews",
+            json={"task_id": task_id, "attempt": attempt, "retry": retry},
+        )
+        with self._lock:
+            if retry:
+                self._authorized_retries[task_id] = attempt + 1
+            else:
+                self._authorized_retries.pop(task_id, None)
+
+    def shutdown(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def _normalize_request(self, request: ExecutionRequest) -> ExecutionRequest:
+        if not isinstance(request, ExecutionRequest):
+            raise ExecutionRequestError("request must be an ExecutionRequest")
+        if request.repo_id != self.repo_id:
+            try:
+                request_root = Path(request.repo_id).expanduser().resolve(strict=True)
+                own_root = self.worktrees.repo_root.resolve(strict=True)
+            except (OSError, RuntimeError):
+                request_root = None
+                own_root = None
+            if request_root != own_root:
+                raise ExecutionRequestError(
+                    f"unknown repository ID: {request.repo_id!r}"
+                )
+        return replace(request, repo_id=self.repo_id)
+
+    def _get_result(self, handle: ExecutionHandle) -> ExecutionResult:
+        response = self._request("GET", f"/executions/{handle.execution_id}/result")
+        try:
+            result = execution_result_from_json(response.json())
+        except (ValueError, TypeError) as exc:
+            raise RemoteExecutionError(
+                "Worker Service returned an invalid result"
+            ) from exc
+        if result.execution_id != handle.execution_id:
+            raise RemoteExecutionError(
+                "Worker Service returned a result for another execution"
+            )
+        return result
+
+    def _import_reviewed_commit(
+        self, request: ExecutionRequest, result: ExecutionResult
+    ) -> None:
+        if result.commit_sha is None:
+            return
+        expected_branch = self.worktrees.branch_name(request.task_id)
+        if result.diff_ref != expected_branch:
+            raise GitBundleError(
+                f"Worker Service returned unexpected branch {result.diff_ref!r}; "
+                f"expected {expected_branch!r}"
+            )
+        bundle: bytes | None = None
+        if result.commit_sha.lower() != request.base_sha.lower():
+            response = self._request("GET", f"/executions/{result.execution_id}/bundle")
+            if response.status_code == 204:
+                raise GitBundleError(
+                    "Worker Service omitted the bundle for a new commit"
+                )
+            bundle = response.content
+
+        with self._lock:
+            previous_sha = self._last_imported_tips.get(request.task_id)
+            authorized_attempt = self._authorized_retries.get(request.task_id)
+            if authorized_attempt != request.attempt:
+                previous_sha = None
+        import_git_bundle(
+            self.worktrees.repo_root,
+            bundle,
+            branch=expected_branch,
+            base_sha=request.base_sha,
+            expected_sha=result.commit_sha,
+            previous_sha=previous_sha,
+        )
+        with self._lock:
+            self._last_imported_tips[request.task_id] = result.commit_sha
+            if self._authorized_retries.get(request.task_id) == request.attempt:
+                self._authorized_retries.pop(request.task_id, None)
+
+    def _request(
+        self, method: str, path: str, *, json: dict | None = None
+    ) -> httpx.Response:
+        last_error: Exception | None = None
+        for attempt in range(self.max_request_attempts):
+            try:
+                response = self._client.request(method, path, json=json)
+            except httpx.RequestError as exc:
+                last_error = exc
+                if attempt + 1 < self.max_request_attempts:
+                    time.sleep(0.05 * (2**attempt))
+                    continue
+                break
+            if response.status_code >= 500 and attempt + 1 < self.max_request_attempts:
+                time.sleep(0.05 * (2**attempt))
+                continue
+            if response.is_success:
+                return response
+            try:
+                detail = response.json().get("detail", response.text)
+            except (ValueError, AttributeError):
+                detail = response.text
+            message = f"Worker Service {method} {path} failed ({response.status_code}): {detail}"
+            if response.status_code == 404:
+                raise ExecutionNotFoundError(message)
+            if response.status_code == 409:
+                raise ExecutionConflictError(message)
+            if response.status_code == 422:
+                raise ExecutionRequestError(message)
+            if response.status_code >= 500:
+                last_error = RemoteExecutionError(message)
+                break
+            raise RemoteExecutionError(message)
+
+        raise RemoteTransportError(
+            f"Worker Service {method} {path} unavailable after "
+            f"{self.max_request_attempts} attempts: {last_error}"
+        ) from last_error

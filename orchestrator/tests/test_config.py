@@ -3,7 +3,6 @@
 from pathlib import Path
 
 import pytest
-
 from orchestrator.config import DEFAULT_TEST_COMMAND, load_config
 
 REPO_CONFIG = Path(__file__).resolve().parents[1] / "config.yaml"
@@ -144,7 +143,9 @@ def test_custom_yaml_sections(tmp_path: Path) -> None:
     assert config.paths.db == Path("./custom.db")
 
 
-def test_env_var_overrides_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_env_var_overrides_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("WORKER_CMD", "python3 scripts/fake_worker.py")
     config = load_config(tmp_path / "missing.yaml")
     assert config.execution.worker_command == ["python3", "scripts/fake_worker.py"]
@@ -173,7 +174,9 @@ def test_env_var_overrides_command_keeps_quoted_args(
 ) -> None:
     """Quoted arguments (spaces inside a single argv token) must survive —
     plain str.split() would silently mangle them into wrong argv entries."""
-    monkeypatch.setenv("WORKER_CMD", '"/usr/local/my agent/bin/agent" --flag "slow tests"')
+    monkeypatch.setenv(
+        "WORKER_CMD", '"/usr/local/my agent/bin/agent" --flag "slow tests"'
+    )
     config = load_config(tmp_path / "missing.yaml")
     assert config.execution.worker_command == [
         "/usr/local/my agent/bin/agent",
@@ -211,9 +214,7 @@ def test_empty_worker_command_falls_back_to_legacy_key(tmp_path: Path) -> None:
     key must still be honored rather than silently dropping to the default."""
     config_file = tmp_path / "config.yaml"
     config_file.write_text(
-        "execution:\n"
-        "  zcode_command: [legacy, agent]\n"
-        "  worker_command: []\n",
+        "execution:\n  zcode_command: [legacy, agent]\n  worker_command: []\n",
         encoding="utf-8",
     )
     config = load_config(config_file)
@@ -265,10 +266,44 @@ def test_harness_selects_backend(tmp_path: Path) -> None:
     assert load_config(config_file).execution.harness == "cli"
 
 
+def test_execution_adapter_defaults_to_local_and_loads_remote(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "execution:\n"
+        "  executor: remote\n"
+        "  remote_url: http://127.0.0.1:9000\n"
+        "  remote_request_timeout_s: 3\n"
+        "  remote_poll_interval_s: 0.1\n",
+        encoding="utf-8",
+    )
+    remote = load_config(config_file).execution
+    assert remote.executor == "remote"
+    assert remote.remote_url == "http://127.0.0.1:9000"
+    assert remote.remote_request_timeout_s == 3.0
+    assert remote.remote_poll_interval_s == 0.1
+    assert load_config(Path("does-not-exist.yaml")).execution.executor == "local"
+
+
+def test_unknown_execution_adapter_rejected(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("execution:\n  executor: cloud\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="execution.executor"):
+        load_config(config_file)
+
+
+def test_non_positive_remote_timeout_rejected(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "execution:\n  remote_request_timeout_s: 0\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="remote_request_timeout_s"):
+        load_config(config_file)
+
+
 def test_quoted_yaml_scalar_command_parsed_with_shlex(tmp_path: Path) -> None:
     config_file = tmp_path / "config.yaml"
     config_file.write_text(
-        'execution:\n  worker_command: \'run-agent --name "my agent"\'\n',
+        "execution:\n  worker_command: 'run-agent --name \"my agent\"'\n",
         encoding="utf-8",
     )
     config = load_config(config_file)

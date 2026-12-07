@@ -13,7 +13,7 @@ import click
 
 from orchestrator.config import load_config
 from orchestrator.contracts import Task
-from orchestrator.execution.build_executor import build_local_executor
+from orchestrator.execution.build_executor import build_executor
 from orchestrator.execution.worktree_manager import WorktreeManager, find_repo_root
 from orchestrator.governance.budget import BudgetTracker
 from orchestrator.graph.architect import finalize_epic, plan_epic, run_approved_leads
@@ -73,7 +73,7 @@ def start(
                 "orchestrator start --epic \"...\" --domain-goal 'goal:domain'"
             )
         worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
-        executor = build_local_executor(config, worktrees, repo_root)
+        executor = build_executor(config, worktrees, repo_root)
         attempt_registry = WorkerAttemptRegistry()
         knowledge = KnowledgeDocs()
         domains_dir = base / config.paths.domains
