@@ -8,18 +8,59 @@ checks the returned commit SHA, and then uses its existing review/merge path.
 
 ## Prepare the worker repository
 
-The Worker Service needs an independent clone containing the exact base commit
-that the orchestrator will send in each `ExecutionRequest`. For this prototype,
-seed that clone from the trusted integration repository before starting work:
+The Worker Service needs an independent clone of the trusted integration
+repository. `RemoteExecutor` checks whether each requested base commit exists on
+the service and sends a self-contained Git bundle when it does not. The service
+pins imported bases under `refs/orchestrator/bases/` without changing its
+checked-out branch. Seed the clone before starting work when convenient:
 
 ```bash
 git clone --no-hardlinks /path/to/integration-repo /path/to/worker-repo
 ```
 
 The worker service does not read or write the orchestrator's worktree directory.
-Only the returned bundle crosses back to the orchestrator. Importing new base
-commits into the worker clone is not part of this prototype; if a requested base
-SHA is missing there, the execution fails and cannot be merged.
+Base bundles travel from the orchestrator to the service before submission;
+reviewed result bundles continue to travel back to the orchestrator. The service
+verifies the requested SHA and required Git objects before accepting an execution.
+
+## Build and configure the Docker worker image
+
+The default runtime remains `process`. To run Worker Service attempts in Docker,
+build the image from the repository root:
+
+```bash
+docker build --file docker/worker.Dockerfile --tag codefury-worker:dev .
+```
+
+The initial image contains Git, pytest, and the fake worker only. For a Worker
+Service-owned config, set:
+
+```yaml
+execution:
+    runtime: docker
+    worker_command: [python, /opt/codefury/fake_worker.py]
+    docker:
+        image: codefury-worker:dev
+        cpu_limit: 2
+        memory_limit_mb: 1024
+        network: none
+```
+
+Each attempt runs the `ExecutionRequest` test command in the container. A
+host-specific Python executable path is mapped to the image's `python`, while
+the remaining arguments are preserved; other test executables must be installed
+in the worker image. Each attempt gets a non-root container with a private writable checkout, a read-only
+mount of the service Git object store, no Docker socket, no inherited service
+environment, and the configured CPU/memory/network limits. The service imports
+and verifies the container's transfer bundle, creates the reviewed commit itself,
+and then uses the existing result-bundle and Manager flow. Containers are
+stopped and removed after result collection.
+
+The default `network: none` is intended for fake-worker testing. Real agent CLIs
+will need an explicit, controlled model-provider network and credential policy;
+this image/runtime does not forward host credentials. The post-merge integration
+gate remains an orchestrator-side test, as defined by the executor boundary ADR;
+worker execution and its per-attempt tests run inside the selected runtime.
 
 ## Start the Worker Service
 

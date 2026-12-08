@@ -15,9 +15,12 @@ from orchestrator.execution.executor import (
     ExecutionResult,
     ExecutionState,
 )
+from orchestrator.execution.git_bundle import import_execution_bundle
+from orchestrator.execution.process_runtime import ProcessRuntime
 from orchestrator.execution.registry import ExecutionRegistry
 from orchestrator.execution.runner import Runner, RunnerResult
-from orchestrator.execution.tests_runner import TestResult, run_tests
+from orchestrator.execution.runtime import RuntimeResult, WorkerRuntime
+from orchestrator.execution.tests_runner import TestResult
 from orchestrator.execution.worktree_manager import WorktreeManager
 
 _FULL_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
@@ -34,11 +37,13 @@ class LocalExecutor:
         repo_id: str | None = None,
         worker_timeout_s: float | None = None,
         max_workers: int = 3,
+        runtime: WorkerRuntime | None = None,
     ) -> None:
         if max_workers < 1:
             raise ValueError("max_workers must be >= 1")
         self.worktrees = worktrees
         self.runner = runner
+        self.runtime = runtime if runtime is not None else ProcessRuntime()
         self._repo_root = worktrees.repo_root.resolve()
         self.repo_id = repo_id or str(self._repo_root)
         configured_timeout = getattr(runner, "timeout", 1800.0)
@@ -140,11 +145,14 @@ class LocalExecutor:
         self, request: ExecutionRequest, handle: ExecutionHandle, allow_reuse: bool
     ) -> ExecutionResult:
         worktree: Path | None = None
+        session: object | None = None
         worker: RunnerResult | None = None
         tests: TestResult | None = None
         diff_ref: str | None = None
         commit_sha: str | None = None
         changed_files: tuple[str, ...] | None = None
+        runtime_result: RuntimeResult | None = None
+        failure: Exception | None = None
         try:
             worktree = self.worktrees.create(
                 request.task_id,
@@ -152,48 +160,58 @@ class LocalExecutor:
                 allow_reuse=allow_reuse,
             )
             diff_ref = self.worktrees.branch_name(request.task_id)
-            worker = self.runner.run(request.prompt, cwd=worktree)
-            tests = run_tests(
-                list(request.test_command), cwd=worktree, timeout=request.test_timeout_s
+            session = self.runtime.prepare(
+                request, repo_root=self._repo_root, worktree=worktree
             )
+            runtime_result = self.runtime.run(session, request, runner=self.runner)
+            worker = runtime_result.worker
+            tests = runtime_result.tests
+            if runtime_result.bundle_path is not None:
+                if runtime_result.transfer_sha is None:
+                    raise RuntimeError(
+                        "runtime returned a bundle without a transfer SHA"
+                    )
+                trusted_commit = import_execution_bundle(
+                    self._repo_root,
+                    runtime_result.bundle_path,
+                    base_sha=request.base_sha,
+                    expected_transfer_sha=runtime_result.transfer_sha,
+                    commit_message=request.commit_message,
+                )
+                self.worktrees.reset_to_commit(
+                    request.task_id, request.base_sha, trusted_commit
+                )
+            elif runtime_result.transfer_sha is not None:
+                raise RuntimeError("runtime returned a transfer SHA without a bundle")
             self.worktrees.commit(request.task_id, request.commit_message)
             commit_sha = self.worktrees.branch_tip(request.task_id)
             try:
-                changed_files = tuple(self.worktrees.changed_files(request.task_id))
+                changed_files = tuple(
+                    self.worktrees.changed_files(request.task_id, request.base_sha)
+                )
             except RuntimeError:
                 pass
-            blocked = (worktree / "BLOCKED.md").is_file()
-            if worker.timed_out or tests.timed_out:
-                state = "timed_out"
-            elif worker.returncode != 0 or not tests.passed or blocked:
-                state = "failed"
-            else:
-                state = "succeeded"
-            stdout = worker.stdout
-            if worker.tokens_used is not None:
-                stdout = f"{stdout.rstrip()}\nTOKENS_USED: {worker.tokens_used}".strip()
-            return ExecutionResult(
-                execution_id=handle.execution_id,
-                state=state,
-                worker_exit_code=worker.returncode,
-                test_exit_code=tests.returncode,
-                worker_timed_out=worker.timed_out,
-                test_timed_out=tests.timed_out,
-                worker_duration_s=worker.duration_s,
-                tests_passed=tests.passed,
-                blocked_marker=blocked,
-                stdout=stdout,
-                stderr=worker.stderr,
-                test_output=tests.output,
-                diff_ref=diff_ref,
-                commit_sha=commit_sha,
-                changed_files=changed_files,
-            )
         except Exception as exc:
+            failure = exc
+        finally:
+            if session is not None:
+                for teardown in (self.runtime.terminate, self.runtime.cleanup):
+                    try:
+                        teardown(session)
+                    except Exception as exc:
+                        failure = (
+                            exc
+                            if failure is None
+                            else RuntimeError(
+                                f"{failure}; runtime cleanup failed: {exc}"
+                            )
+                        )
+
+        if failure is not None:
             return self._error_result(
                 request,
                 handle,
-                exc,
+                failure,
                 worker=worker,
                 tests=tests,
                 worktree=worktree,
@@ -201,6 +219,46 @@ class LocalExecutor:
                 commit_sha=commit_sha,
                 changed_files=changed_files,
             )
+        if worker is None or tests is None:
+            return self._error_result(
+                request,
+                handle,
+                RuntimeError("runtime completed without worker and test results"),
+                worker=worker,
+                tests=tests,
+                worktree=worktree,
+                diff_ref=diff_ref,
+                commit_sha=commit_sha,
+                changed_files=changed_files,
+            )
+
+        blocked = bool(worktree and (worktree / "BLOCKED.md").is_file())
+        if worker.timed_out or tests.timed_out:
+            state = "timed_out"
+        elif worker.returncode != 0 or not tests.passed or blocked:
+            state = "failed"
+        else:
+            state = "succeeded"
+        stdout = worker.stdout
+        if worker.tokens_used is not None:
+            stdout = f"{stdout.rstrip()}\nTOKENS_USED: {worker.tokens_used}".strip()
+        return ExecutionResult(
+            execution_id=handle.execution_id,
+            state=state,
+            worker_exit_code=worker.returncode,
+            test_exit_code=tests.returncode,
+            worker_timed_out=worker.timed_out,
+            test_timed_out=tests.timed_out,
+            worker_duration_s=worker.duration_s,
+            tests_passed=tests.passed,
+            blocked_marker=blocked,
+            stdout=stdout,
+            stderr=worker.stderr,
+            test_output=tests.output,
+            diff_ref=diff_ref,
+            commit_sha=commit_sha,
+            changed_files=changed_files,
+        )
 
     def _error_result(
         self,
@@ -225,7 +283,9 @@ class LocalExecutor:
                     pass
             if changed_files is None:
                 try:
-                    changed_files = tuple(self.worktrees.changed_files(request.task_id))
+                    changed_files = tuple(
+                        self.worktrees.changed_files(request.task_id, request.base_sha)
+                    )
                 except RuntimeError:
                     pass
         return ExecutionResult(

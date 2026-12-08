@@ -391,3 +391,49 @@ def test_non_mapping_section_rejected(tmp_path: Path, section: str) -> None:
     config_file.write_text(f"{section}: just-a-string\n", encoding="utf-8")
     with pytest.raises(ValueError, match=section):
         load_config(config_file)
+
+
+def test_docker_runtime_config_loads_and_process_remains_default(
+    tmp_path: Path,
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "execution:\n"
+        "  runtime: docker\n"
+        "  docker:\n"
+        "    image: codefury-worker:test\n"
+        "    cpu_limit: 1.5\n"
+        "    memory_limit_mb: 768\n"
+        "    network: none\n",
+        encoding="utf-8",
+    )
+    config = load_config(config_file)
+    assert config.execution.runtime == "docker"
+    assert config.execution.docker.image == "codefury-worker:test"
+    assert config.execution.docker.cpu_limit == 1.5
+    assert config.execution.docker.memory_limit_mb == 768
+    assert config.execution.docker.network == "none"
+    assert load_config(Path("does-not-exist.yaml")).execution.runtime == "process"
+
+
+@pytest.mark.parametrize(
+    ("config_text", "message"),
+    [
+        ("runtime: containerd", "execution.runtime"),
+        ("docker:\n    cpu_limit: 0", "cpu_limit"),
+        ("docker:\n    memory_limit_mb: 4", "memory_limit_mb"),
+        ("docker:\n    memory_limit_mb: 1024.5", "memory_limit_mb"),
+        ("docker:\n    network: bad network", "network"),
+        ("docker:\n    network: host", "network"),
+        ("docker: []", "execution.docker"),
+    ],
+)
+def test_invalid_runtime_configuration_is_rejected(
+    tmp_path: Path, config_text: str, message: str
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "execution:\n  " + config_text.replace("\n", "\n  ") + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match=message):
+        load_config(config_file)

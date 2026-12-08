@@ -12,6 +12,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from local_executor_support import FakeRunner, make_request
+from orchestrator.execution.base_git_bundle import has_git_commit
 from orchestrator.execution.local_executor import LocalExecutor
 from orchestrator.execution.remote_executor import RemoteExecutor
 from orchestrator.execution.runner import RunnerResult
@@ -162,6 +163,67 @@ def test_endpoints_return_status_result_and_bundle(
 
     executor.shutdown()
     assert runner.calls == 1
+
+
+def test_remote_executor_synchronizes_a_base_missing_from_the_service(
+    git_repo: Path, tmp_path: Path, python_bin: str
+) -> None:
+    integration_repo = tmp_path / "integration-repo"
+    clone = subprocess.run(
+        ["git", "clone", "--no-hardlinks", str(git_repo), str(integration_repo)],
+        capture_output=True,
+        text=True,
+        shell=False,
+    )
+    assert clone.returncode == 0, clone.stderr
+    (integration_repo / "merged.txt").write_text("new base\n", encoding="utf-8")
+    _git(["add", "merged.txt"], cwd=integration_repo)
+    _git(["commit", "-m", "manager merge"], cwd=integration_repo)
+    base_sha = _git(["rev-parse", "HEAD"], cwd=integration_repo).strip()
+
+    service_runner = FakeRunner()
+    service_executor, service_worktrees = make_service(git_repo, service_runner)
+    app_client = TestClient(create_app(service_executor, service_worktrees))
+    orchestrator_worktrees = WorktreeManager(
+        integration_repo, tmp_path / "orchestrator-workspaces"
+    )
+    remote = RemoteExecutor(
+        base_url="http://127.0.0.1:8765",
+        worktrees=orchestrator_worktrees,
+        repo_id="trusted-repo",
+        worker_timeout_s=service_runner.timeout,
+        poll_interval_s=0.01,
+        client=app_client,
+    )
+    request = make_request(
+        orchestrator_worktrees,
+        base_sha=base_sha,
+        test_command=(python_bin, "-c", "pass"),
+    )
+
+    try:
+        result = remote.wait(remote.submit(request))
+        assert result.state == "succeeded"
+        assert has_git_commit(git_repo, base_sha)
+        assert (
+            _git(
+                ["rev-parse", f"refs/orchestrator/bases/{base_sha}"], cwd=git_repo
+            ).strip()
+            == base_sha
+        )
+        assert (
+            _git(["show", "HEAD:merged.txt"], cwd=integration_repo).strip()
+            == "new base"
+        )
+        assert result.commit_sha is not None
+        assert (
+            _git(["show", f"{result.commit_sha}:output.txt"], cwd=integration_repo)
+            == "do the work"
+        )
+    finally:
+        remote.shutdown()
+        app_client.close()
+        service_executor.shutdown()
 
 
 def test_duplicate_submission_reuses_execution_and_rejects_changed_request(
