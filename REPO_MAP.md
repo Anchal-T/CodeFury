@@ -60,7 +60,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/cli_runner.py` — built-in agent-CLI harness adapter: cross-platform worker subprocess wrapper (injectable worker_command, {prompt} injection, psutil tree-kill on timeout, token attribution from output); ZCodeRunner kept as alias.
 - `orchestrator/orchestrator/execution/merge_errors.py` — MergeConflictError and git conflict-output parsing (split from worktree_manager.py).
 - `orchestrator/orchestrator/execution/build_executor.py` — selects LocalExecutor, RemoteExecutor, or DistributedExecutor from config and resolves the assignment DB against the config directory.
-- `orchestrator/orchestrator/execution/worktree_manager.py` — manages pinned worktrees, resolves Git object stores for read-only container access, commits changes, verifies merge tips, and reports conflicts.
+- `orchestrator/orchestrator/execution/worktree_manager.py` — manages pinned worktrees with collision-resistant sanitized task names, resolves Git object stores for read-only container access, commits changes, verifies merge tips, and reports conflicts.
 - `orchestrator/orchestrator/execution/tests_runner.py` — runs test commands inside worktrees (list-form, shell=False) and returns pass, timeout, output, and exit-code data.
 - `orchestrator/orchestrator/execution/serialization.py` — converts the existing ExecutionRequest and ExecutionResult contracts to/from JSON.
 - `orchestrator/orchestrator/execution/runtime.py` — WorkerRuntime protocol, reconciliation result, and shared worker/test/bundle metadata.

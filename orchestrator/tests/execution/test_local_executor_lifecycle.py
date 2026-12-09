@@ -119,7 +119,7 @@ def test_queued_cancel_prevents_launch_and_running_cancel_returns_false(
     assert not worktrees.worktree_path("second").exists()
 
 
-def test_workspace_collision_and_unowned_leftover_are_rejected(
+def test_sanitized_task_ids_use_distinct_workspaces_and_unowned_leftover_is_rejected(
     git_repo: Path, python_bin: str
 ) -> None:
     worktrees = WorktreeManager(git_repo, git_repo / "workspaces")
@@ -131,11 +131,15 @@ def test_workspace_collision_and_unowned_leftover_are_rejected(
         handle = executor.submit(request)
         assert executor.wait(handle).state == "succeeded"
         executor.resolve_review("a:b", 1)
-        colliding = make_request(
+        second_request = make_request(
             worktrees, task_id="a?b", test_command=(python_bin, "-c", "pass")
         )
-        with pytest.raises(ExecutionConflictError, match="collides"):
-            executor.submit(colliding)
+        second_handle = executor.submit(second_request)
+        assert executor.wait(second_handle).state == "succeeded"
+        assert worktrees.worktree_path("a:b").is_dir()
+        assert worktrees.worktree_path("a?b").is_dir()
+        assert worktrees.worktree_path("a:b") != worktrees.worktree_path("a?b")
+        assert worktrees.branch_name("a:b") != worktrees.branch_name("a?b")
 
     orphan_worktrees = WorktreeManager(git_repo, git_repo / "orphan-workspaces")
     orphan_worktrees.create("orphan")
