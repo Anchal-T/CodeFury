@@ -12,7 +12,12 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 from orchestrator.contracts import Report, Task
-from orchestrator.execution.executor import ExecutionRequest, ExecutionResult, Executor
+from orchestrator.execution.executor import (
+    ExecutionOutcomeUnknownError,
+    ExecutionRequest,
+    ExecutionResult,
+    Executor,
+)
 from orchestrator.execution.runner import tokens_from_output
 from orchestrator.execution.tests_runner import TEST_TIMEOUT_S
 from orchestrator.governance.budget import BudgetTracker
@@ -150,6 +155,8 @@ def _run_worker_attempt(
             memory=memory,
             critic=critic,
         )
+    except ExecutionOutcomeUnknownError:
+        raise
     except Exception as exc:
         report = Report(
             task_id=task.id,

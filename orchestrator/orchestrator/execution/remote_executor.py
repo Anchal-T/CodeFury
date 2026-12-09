@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock
-from typing import Self
+from typing import Any, Self
 from urllib.parse import urlsplit
 
 import httpx
@@ -17,6 +18,7 @@ from orchestrator.execution.executor import (
     ExecutionConflictError,
     ExecutionHandle,
     ExecutionNotFoundError,
+    ExecutionOutcomeUnknownError,
     ExecutionRequest,
     ExecutionRequestError,
     ExecutionResult,
@@ -54,6 +56,8 @@ class RemoteExecutor:
         request_timeout_s: float = 10.0,
         poll_interval_s: float = 0.25,
         max_request_attempts: int = 3,
+        connection_recovery_deadline_s: float = 60.0,
+        max_backoff_s: float = 5.0,
         client: httpx.Client | None = None,
     ) -> None:
         parsed_url = urlsplit(base_url)
@@ -63,8 +67,17 @@ class RemoteExecutor:
             "::1",
         }:
             raise ValueError("RemoteExecutor is restricted to an HTTP localhost URL")
-        if request_timeout_s <= 0 or poll_interval_s <= 0:
-            raise ValueError("remote timeouts and polling interval must be positive")
+        if (
+            not math.isfinite(request_timeout_s)
+            or not math.isfinite(poll_interval_s)
+            or not math.isfinite(connection_recovery_deadline_s)
+            or not math.isfinite(max_backoff_s)
+            or request_timeout_s <= 0
+            or poll_interval_s <= 0
+            or connection_recovery_deadline_s <= 0
+            or max_backoff_s <= 0
+        ):
+            raise ValueError("remote timeouts and backoff settings must be positive")
         if max_request_attempts < 1:
             raise ValueError("max_request_attempts must be >= 1")
         self.base_url = base_url.rstrip("/")
@@ -73,6 +86,8 @@ class RemoteExecutor:
         self.worker_timeout_s = worker_timeout_s
         self.poll_interval_s = poll_interval_s
         self.max_request_attempts = max_request_attempts
+        self.connection_recovery_deadline_s = connection_recovery_deadline_s
+        self.max_backoff_s = max_backoff_s
         self._client = client or httpx.Client(
             base_url=self.base_url, timeout=request_timeout_s
         )
@@ -92,18 +107,32 @@ class RemoteExecutor:
     def submit(self, request: ExecutionRequest) -> ExecutionHandle:
         normalized = self._normalize_request(request)
         self._ensure_base(normalized.base_sha)
-        response = self._request(
-            "POST", "/executions", json=execution_request_to_json(normalized)
-        )
+        try:
+            response = self._request(
+                "POST", "/executions", json=execution_request_to_json(normalized)
+            )
+        except RemoteTransportError as exc:
+            raise ExecutionOutcomeUnknownError(
+                None,
+                "Worker Service submission may have been accepted, but its handle "
+                "could not be recovered; retry only this exact request after reconnecting",
+                request=normalized,
+            ) from exc
         try:
             execution_id = response.json()["execution_id"]
         except (ValueError, KeyError, TypeError) as exc:
-            raise RemoteExecutionError(
-                "Worker Service returned an invalid handle"
+            raise ExecutionOutcomeUnknownError(
+                None,
+                "Worker Service may have accepted the submission but returned an "
+                "invalid handle; retain the request and do not start another attempt",
+                request=normalized,
             ) from exc
         if not isinstance(execution_id, str) or not execution_id:
-            raise RemoteExecutionError(
-                "Worker Service returned an invalid execution ID"
+            raise ExecutionOutcomeUnknownError(
+                None,
+                "Worker Service may have accepted the submission but returned an "
+                "invalid execution ID; retain the request and do not start another attempt",
+                request=normalized,
             )
         handle = ExecutionHandle(execution_id=execution_id)
         with self._lock:
@@ -133,22 +162,69 @@ class RemoteExecutor:
                 f"execution {handle.execution_id} was not submitted by this RemoteExecutor"
             )
 
+        outage_started: float | None = None
+        backoff_s = min(self.poll_interval_s, self.max_backoff_s)
+
+        def reconnect(exc: RemoteTransportError) -> None:
+            nonlocal outage_started, backoff_s
+            now = time.monotonic()
+            if outage_started is None:
+                outage_started = now
+                backoff_s = min(self.poll_interval_s, self.max_backoff_s)
+            remaining = self.connection_recovery_deadline_s - (now - outage_started)
+            if remaining <= 0:
+                raise ExecutionOutcomeUnknownError(
+                    handle,
+                    "Worker Service connection recovery deadline expired; "
+                    f"execution outcome is unknown for {handle.execution_id}",
+                    request=request,
+                ) from exc
+            time.sleep(min(backoff_s, remaining))
+            backoff_s = min(
+                max(backoff_s * 2, self.poll_interval_s), self.max_backoff_s
+            )
+
         while True:
             try:
                 state = self.status(handle)
-                if state not in _TERMINAL_STATES:
-                    time.sleep(self.poll_interval_s)
-                    continue
-                result = self._get_result(handle)
-                self._import_reviewed_commit(request, result)
-                return result
-            except RemoteTransportError:
-                # Keep polling the same execution. In particular, never resubmit
-                # after a lost connection: POST is idempotent at the service.
+                result = self._get_result(handle) if state in _TERMINAL_STATES else None
+            except ExecutionNotFoundError as exc:
+                raise ExecutionOutcomeUnknownError(
+                    handle,
+                    f"Worker Service no longer recognizes accepted execution "
+                    f"{handle.execution_id}; retain this handle and do not resubmit",
+                    request=request,
+                ) from exc
+            except RemoteTransportError as exc:
+                reconnect(exc)
+                continue
+
+            if result is None:
+                outage_started = None
+                backoff_s = min(self.poll_interval_s, self.max_backoff_s)
                 time.sleep(self.poll_interval_s)
+                continue
+            try:
+                self._import_reviewed_commit(request, result)
+            except RemoteTransportError as exc:
+                reconnect(exc)
+                continue
+            return result
 
     def cancel(self, handle: ExecutionHandle) -> bool:
-        response = self._request("POST", f"/executions/{handle.execution_id}/cancel")
+        try:
+            response = self._request(
+                "POST", f"/executions/{handle.execution_id}/cancel"
+            )
+        except RemoteTransportError as exc:
+            with self._lock:
+                request = self._requests.get(handle.execution_id)
+            raise ExecutionOutcomeUnknownError(
+                handle,
+                "Worker Service could not confirm cancellation; retain this handle "
+                "and reconcile its outcome before retrying",
+                request=request,
+            ) from exc
         try:
             return bool(response.json()["cancelled"])
         except (ValueError, KeyError, TypeError) as exc:
@@ -287,7 +363,7 @@ class RemoteExecutor:
         last_error: Exception | None = None
         for attempt in range(self.max_request_attempts):
             try:
-                kwargs: dict[str, object] = {}
+                kwargs: dict[str, Any] = {}
                 if json is not None:
                     kwargs["json"] = json
                 if content is not None:

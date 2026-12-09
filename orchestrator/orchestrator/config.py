@@ -168,6 +168,7 @@ def load_config(path: Path | None = None) -> Config:
             workspaces=Path(paths_raw.get("workspaces", PathsConfig.workspaces)),
             domains=Path(paths_raw.get("domains", PathsConfig.domains)),
             db=Path(paths_raw.get("db", PathsConfig.db)),
+            execution_db=Path(paths_raw.get("execution_db", PathsConfig.execution_db)),
             logs=Path(paths_raw.get("logs", PathsConfig.logs)),
         ),
         execution=ExecutionConfig(
@@ -179,6 +180,10 @@ def load_config(path: Path | None = None) -> Config:
             remote_poll_interval_s=_positive_float(
                 exec_raw, "remote_poll_interval_s", 0.25
             ),
+            remote_recovery_deadline_s=_positive_float(
+                exec_raw, "remote_recovery_deadline_s", 60.0
+            ),
+            remote_max_backoff_s=_positive_float(exec_raw, "remote_max_backoff_s", 5.0),
             runtime=_runtime_kind(exec_raw.get("runtime", "process")),
             docker=DockerRuntimeConfig(
                 image=str(docker_raw.get("image", "codefury-worker:dev")),

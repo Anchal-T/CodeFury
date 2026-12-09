@@ -101,6 +101,36 @@ def import_execution_bundle(
         _run_git(["update-ref", "-d", incoming_ref], cwd=repo_root)
 
 
+def verify_execution_bundle(
+    repo_root: Path, bundle: bytes, *, base_sha: str, expected_sha: str
+) -> None:
+    """Verify durable bundle bytes contain the expected commit and base."""
+    normalized_base = _validate_sha(base_sha, "base_sha")
+    normalized_tip = _validate_sha(expected_sha, "expected_sha")
+    if not has_git_commit(repo_root, normalized_base):
+        raise GitBundleError(f"bundle base commit is unavailable: {normalized_base}")
+    with tempfile.TemporaryDirectory(prefix="codefury-bundle-verify-") as temp_dir:
+        bundle_path = Path(temp_dir) / "execution.bundle"
+        bundle_path.write_bytes(bundle)
+        _require_git(
+            ["bundle", "verify", str(bundle_path)],
+            cwd=repo_root,
+            action="verify durable execution bundle",
+        )
+        heads = _require_git(
+            ["bundle", "list-heads", str(bundle_path)],
+            cwd=repo_root,
+            action="list durable execution bundle heads",
+        ).splitlines()
+    head_shas = {line.split()[0].lower() for line in heads if line.split()}
+    if normalized_tip.lower() not in head_shas:
+        raise GitBundleError(
+            f"durable bundle does not contain expected commit {normalized_tip}"
+        )
+    if not _is_ancestor(repo_root, normalized_base, normalized_tip):
+        raise GitBundleError("durable bundle commit is not based on the requested base")
+
+
 def create_git_bundle(
     repo_root: Path, branch: str, base_sha: str, expected_sha: str
 ) -> bytes | None:

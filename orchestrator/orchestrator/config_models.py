@@ -33,6 +33,8 @@ class ExecutionConfig:
     remote_url: str = "http://127.0.0.1:8765"
     remote_request_timeout_s: float = 10.0
     remote_poll_interval_s: float = 0.25
+    remote_recovery_deadline_s: float = 60.0
+    remote_max_backoff_s: float = 5.0
     #: Environment for the service-side worker and tests: process or Docker.
     runtime: RuntimeKind = "process"
     docker: DockerRuntimeConfig = field(default_factory=DockerRuntimeConfig)
@@ -52,6 +54,7 @@ class PathsConfig:
     workspaces: Path = Path("./workspaces")
     domains: Path = Path("./domains")
     db: Path = Path("./data/orchestrator.db")
+    execution_db: Path = Path("./data/worker-executions.db")
     logs: Path = Path("./logs")
 
 

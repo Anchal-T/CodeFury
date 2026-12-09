@@ -7,6 +7,7 @@ import logging
 import re
 import subprocess
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ from orchestrator.execution.docker_container import (
 )
 from orchestrator.execution.executor import ExecutionRequest
 from orchestrator.execution.runner import Runner, RunnerResult
-from orchestrator.execution.runtime import RuntimeResult
+from orchestrator.execution.runtime import RuntimeReconciliation, RuntimeResult
 from orchestrator.execution.tests_runner import TestResult
 
 logger = logging.getLogger(__name__)
@@ -45,10 +46,30 @@ class DockerRuntime:
         )
 
     def prepare(
-        self, request: ExecutionRequest, *, repo_root: Path, worktree: Path
+        self,
+        request: ExecutionRequest,
+        *,
+        repo_root: Path,
+        worktree: Path,
+        execution_id: str | None = None,
+        service_id: str | None = None,
+        on_container_created: Callable[[str, str], None] | None = None,
+        on_cleanup_failed: Callable[[], None] | None = None,
     ) -> object:
         del worktree
-        return self._containers.prepare(request, repo_root=repo_root)
+        return self._containers.prepare(
+            request,
+            repo_root=repo_root,
+            execution_id=execution_id,
+            service_id=service_id,
+            on_container_created=on_container_created,
+            on_cleanup_failed=on_cleanup_failed,
+        )
+
+    def reconcile(
+        self, executions: Sequence[object], *, service_id: str
+    ) -> RuntimeReconciliation:
+        return self._containers.reconcile(executions, service_id=service_id)
 
     def run(
         self, session: object, request: ExecutionRequest, *, runner: Runner

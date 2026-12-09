@@ -8,6 +8,9 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Self
 
+from orchestrator.execution.artifacts import ArtifactStore
+from orchestrator.execution.durable_lifecycle import DurableExecutionLifecycle
+from orchestrator.execution.execution_store import ExecutionStore
 from orchestrator.execution.executor import (
     ExecutionHandle,
     ExecutionRequest,
@@ -38,6 +41,7 @@ class LocalExecutor:
         worker_timeout_s: float | None = None,
         max_workers: int = 3,
         runtime: WorkerRuntime | None = None,
+        execution_store: ExecutionStore | None = None,
     ) -> None:
         if max_workers < 1:
             raise ValueError("max_workers must be >= 1")
@@ -52,11 +56,26 @@ class LocalExecutor:
         )
         if not math.isfinite(self.worker_timeout_s) or self.worker_timeout_s <= 0:
             raise ValueError("worker_timeout_s must be a positive finite number")
+        self._durable_lifecycle: DurableExecutionLifecycle | None = None
+        if execution_store is not None:
+            self._durable_lifecycle = DurableExecutionLifecycle(
+                store=execution_store,
+                artifacts=ArtifactStore(execution_store.artifact_root),
+                runtime=self.runtime,
+                worktrees=worktrees,
+            )
+            self._durable_lifecycle.recover()
         self._registry = ExecutionRegistry(
             repo_id=self.repo_id,
             worktrees=worktrees,
             run=self._execute,
             max_workers=max_workers,
+            store=execution_store,
+            finalize=(
+                self._durable_lifecycle.finalize
+                if self._durable_lifecycle is not None
+                else None
+            ),
         )
 
     def __enter__(self) -> Self:
@@ -70,6 +89,24 @@ class LocalExecutor:
 
     def status(self, handle: ExecutionHandle) -> ExecutionState:
         return self._registry.status(handle)
+
+    def request_for(self, handle: ExecutionHandle) -> ExecutionRequest:
+        return self._registry.request(handle)
+
+    def durable_artifacts(
+        self, handle: ExecutionHandle
+    ) -> tuple[ExecutionResult, bytes | None] | None:
+        if self._durable_lifecycle is None:
+            return None
+        stored = self._durable_lifecycle.store.get(handle.execution_id)
+        if stored is None or stored.state not in {
+            "succeeded",
+            "failed",
+            "timed_out",
+            "cancelled",
+        }:
+            raise RuntimeError("execution artifacts are not complete")
+        return self._durable_lifecycle.artifacts.read(handle.execution_id)
 
     def wait(self, handle: ExecutionHandle) -> ExecutionResult:
         return self._registry.wait(handle)
@@ -160,9 +197,24 @@ class LocalExecutor:
                 allow_reuse=allow_reuse,
             )
             diff_ref = self.worktrees.branch_name(request.task_id)
-            session = self.runtime.prepare(
-                request, repo_root=self._repo_root, worktree=worktree
-            )
+            lifecycle = self._durable_lifecycle
+            if lifecycle is None:
+                session = self.runtime.prepare(
+                    request, repo_root=self._repo_root, worktree=worktree
+                )
+            else:
+                execution_id = handle.execution_id
+                session = self.runtime.prepare(
+                    request,
+                    repo_root=self._repo_root,
+                    worktree=worktree,
+                    execution_id=execution_id,
+                    service_id=lifecycle.store.service_id,
+                    on_container_created=lambda container_id, name: (
+                        lifecycle.container_created(execution_id, container_id, name)
+                    ),
+                    on_cleanup_failed=lambda: lifecycle.cleanup_failed(execution_id),
+                )
             runtime_result = self.runtime.run(session, request, runner=self.runner)
             worker = runtime_result.worker
             tests = runtime_result.tests
@@ -195,10 +247,13 @@ class LocalExecutor:
             failure = exc
         finally:
             if session is not None:
+                cleanup_succeeded = True
                 for teardown in (self.runtime.terminate, self.runtime.cleanup):
                     try:
                         teardown(session)
                     except Exception as exc:
+                        if teardown == self.runtime.cleanup:
+                            cleanup_succeeded = False
                         failure = (
                             exc
                             if failure is None
@@ -206,6 +261,11 @@ class LocalExecutor:
                                 f"{failure}; runtime cleanup failed: {exc}"
                             )
                         )
+                if self._durable_lifecycle is not None:
+                    if cleanup_succeeded:
+                        self._durable_lifecycle.cleanup_succeeded(handle.execution_id)
+                    else:
+                        self._durable_lifecycle.cleanup_failed(handle.execution_id)
 
         if failure is not None:
             return self._error_result(

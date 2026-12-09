@@ -34,6 +34,22 @@ class ExecutionHandle:
     execution_id: str
 
 
+class ExecutionOutcomeUnknownError(RuntimeError):
+    """A remote request may have been accepted; never treat it as a failed report."""
+
+    def __init__(
+        self,
+        handle: ExecutionHandle | None,
+        message: str,
+        *,
+        request: ExecutionRequest | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.handle = handle
+        self.execution_id = handle.execution_id if handle is not None else None
+        self.request = request
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionResult:
     execution_id: str

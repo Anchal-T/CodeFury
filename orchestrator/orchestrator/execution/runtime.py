@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -9,6 +10,12 @@ from typing import Protocol
 from orchestrator.execution.executor import ExecutionRequest
 from orchestrator.execution.runner import Runner, RunnerResult
 from orchestrator.execution.tests_runner import TestResult
+
+
+@dataclass(frozen=True)
+class RuntimeReconciliation:
+    cleaned_execution_ids: frozenset[str]
+    cleanup_errors: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -26,8 +33,20 @@ class WorkerRuntime(Protocol):
     """Own the environment from preparation through cleanup for one execution."""
 
     def prepare(
-        self, request: ExecutionRequest, *, repo_root: Path, worktree: Path
+        self,
+        request: ExecutionRequest,
+        *,
+        repo_root: Path,
+        worktree: Path,
+        execution_id: str | None = None,
+        service_id: str | None = None,
+        on_container_created: Callable[[str, str], None] | None = None,
+        on_cleanup_failed: Callable[[], None] | None = None,
     ) -> object: ...
+
+    def reconcile(
+        self, executions: Sequence[object], *, service_id: str
+    ) -> RuntimeReconciliation: ...
 
     def run(
         self, session: object, request: ExecutionRequest, *, runner: Runner

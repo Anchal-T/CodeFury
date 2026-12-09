@@ -1,63 +1,69 @@
 concurrency:
-  max_workers: 3          # tune to your laptop's free RAM
+    max_workers: 3 # tune to your laptop's free RAM
 
 budgets:
-  # Per-level token caps enforced at dispatch; null disables a level's cap.
-  # Phase 8 measured baseline (fake_worker attributes 1000/task): a full
-  # two-domain epic burned 2k tokens, all at level 0 — levels 1-3 stay idle
-  # until they make real LLM calls. Keep the defaults as headroom and tune
-  # against YOUR burn via scripts/token_report.py after a real run.
-  worker_tokens: 50000
-  manager_tokens: 150000
-  domain_lead_tokens: 300000
-  architect_tokens: 500000
+    # Per-level token caps enforced at dispatch; null disables a level's cap.
+    # Phase 8 measured baseline (fake_worker attributes 1000/task): a full
+    # two-domain epic burned 2k tokens, all at level 0 — levels 1-3 stay idle
+    # until they make real LLM calls. Keep the defaults as headroom and tune
+    # against YOUR burn via scripts/token_report.py after a real run.
+    worker_tokens: 50000
+    manager_tokens: 150000
+    domain_lead_tokens: 300000
+    architect_tokens: 500000
 
 retries:
-  max_worker_retries: 2
-  max_manager_escalations: 1
-  max_reconcile_attempts: 1  # Domain Lead reconciliation dispatches per conflict
+    max_worker_retries: 2
+    max_manager_escalations: 1
+    max_reconcile_attempts: 1 # Domain Lead reconciliation dispatches per conflict
 
 critic:
-  # Deterministic report critic (Phase 11): heuristics over each worker's
-  # diff (test-file tampering, forbidden paths, churn sanity, BLOCKED.md
-  # inconsistencies). Warnings ride on the Report; strict=true makes the
-  # manager promote them to blockers, routing into retry-with-feedback.
-  enabled: true
-  strict: false
-  max_changed_files: 20
-  forbidden_globs: ['.env*', '*secret*', 'config.yaml']
+    # Deterministic report critic (Phase 11): heuristics over each worker's
+    # diff (test-file tampering, forbidden paths, churn sanity, BLOCKED.md
+    # inconsistencies). Warnings ride on the Report; strict=true makes the
+    # manager promote them to blockers, routing into retry-with-feedback.
+    enabled: true
+    strict: false
+    max_changed_files: 20
+    forbidden_globs: [".env*", "*secret*", "config.yaml"]
 
 execution:
-  # Dispatch with LocalExecutor by default; use `remote` for the local-only
-  # Worker Service started with `python -m orchestrator.execution.worker_service`.
-  executor: local
-  remote_url: http://127.0.0.1:8765
-  remote_request_timeout_s: 10
-  remote_poll_interval_s: 0.25
-  # Select the service-side execution environment. Process mode preserves
-  # local execution; Worker Services may opt into Docker.
-  runtime: process
-  docker:
-    image: codefury-worker:dev
-    cpu_limit: 2
-    memory_limit_mb: 1024
-    network: none
-  # Harness agnostic (Phase 9): `harness` picks the runner backend (cli is
-  # the built-in adapter) and `worker_command` is its injectable argv.
-  # Config here, or the WORKER_CMD env var (legacy ZCODE_CMD still works).
-  # A "{prompt}" placeholder is substituted in place; without it the prompt
-  # is appended as the last argument. Any prompt-taking agent CLI works:
-  #   worker_command: [claude, -p, "{prompt}"]
-  #   worker_command: [codex, exec, "{prompt}"]
-  #   worker_command: [python, scripts/fake_worker.py]   # offline stand-in
-  harness: cli
-  worker_command: [zcode]
-  # test_command defaults to [<running interpreter>, -m, pytest, -q] so it
-  # works on both Linux and Windows; set it here only to override.
-  worker_timeout_s: 1800
+    # Dispatch with LocalExecutor by default; use `remote` for the local-only
+    # Worker Service started with `python -m orchestrator.execution.worker_service`.
+    executor: local
+    remote_url: http://127.0.0.1:8765
+    remote_request_timeout_s: 10
+    remote_poll_interval_s: 0.25
+    # A wait resumes the same execution handle while reconnecting; after this
+    # outage window it raises an explicit unknown-outcome error, never resubmits.
+    remote_recovery_deadline_s: 60
+    remote_max_backoff_s: 5
+    # Select the service-side execution environment. Process mode preserves
+    # local execution; Worker Services may opt into Docker.
+    runtime: process
+    docker:
+        image: codefury-worker:dev
+        cpu_limit: 2
+        memory_limit_mb: 1024
+        network: none
+    # Harness agnostic (Phase 9): `harness` picks the runner backend (cli is
+    # the built-in adapter) and `worker_command` is its injectable argv.
+    # Config here, or the WORKER_CMD env var (legacy ZCODE_CMD still works).
+    # A "{prompt}" placeholder is substituted in place; without it the prompt
+    # is appended as the last argument. Any prompt-taking agent CLI works:
+    #   worker_command: [claude, -p, "{prompt}"]
+    #   worker_command: [codex, exec, "{prompt}"]
+    #   worker_command: [python, scripts/fake_worker.py]   # offline stand-in
+    harness: cli
+    worker_command: [zcode]
+    # test_command defaults to [<running interpreter>, -m, pytest, -q] so it
+    # works on both Linux and Windows; set it here only to override.
+    worker_timeout_s: 1800
 
 paths:
-  workspaces: ./workspaces
-  domains: ./domains
-  db: ./data/orchestrator.db
-  logs: ./logs
+    workspaces: ./workspaces
+    domains: ./domains
+    db: ./data/orchestrator.db
+    # Worker Service only: durable execution DB; artifacts use a sibling directory.
+    execution_db: ./data/worker-executions.db
+    logs: ./logs
