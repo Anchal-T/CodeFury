@@ -13,6 +13,11 @@ import pytest
 from fastapi.testclient import TestClient
 from local_executor_support import FakeRunner, make_request
 from orchestrator.execution.base_git_bundle import has_git_commit
+from orchestrator.execution.execution_store import ExecutionStore
+from orchestrator.execution.executor import (
+    ExecutionConflictError,
+    ExecutionNotFoundError,
+)
 from orchestrator.execution.local_executor import LocalExecutor
 from orchestrator.execution.remote_executor import RemoteExecutor
 from orchestrator.execution.runner import RunnerResult
@@ -323,6 +328,82 @@ def test_duplicate_submission_reuses_execution_and_rejects_changed_request(
 
     executor.shutdown()
     assert runner.calls == 1
+
+
+def test_review_identity_missing_execution_and_idempotent_decision(
+    git_repo: Path, tmp_path: Path, python_bin: str
+) -> None:
+    runner = FakeRunner()
+    worktrees = WorktreeManager(git_repo, tmp_path / "service-workspaces")
+    store = ExecutionStore(tmp_path / "worker.db")
+    executor = LocalExecutor(
+        worktrees=worktrees,
+        runner=runner,
+        repo_id="trusted-repo",
+        worker_timeout_s=runner.timeout,
+        execution_store=store,
+    )
+    service_id = store.service_id
+    request = replace(
+        make_request(
+            worktrees, test_command=(python_bin, "-c", "pass"), test_timeout_s=5.0
+        ),
+        repo_id="trusted-repo",
+    )
+    try:
+        with TestClient(
+            create_app(executor, worktrees, service_id=service_id)
+        ) as client:
+            remote = RemoteExecutor(
+                base_url="http://127.0.0.1:8765",
+                worktrees=worktrees,
+                repo_id="trusted-repo",
+                worker_timeout_s=runner.timeout,
+                client=client,
+            )
+            accepted = client.post(
+                "/executions", json=execution_request_to_json(request)
+            )
+            assert accepted.status_code == 202
+            execution_id = accepted.json()["execution_id"]
+            assert wait_for_terminal(client, execution_id)["state"] == "succeeded"
+
+            with pytest.raises(ExecutionConflictError, match="identity"):
+                remote.resolve_review(
+                    request.task_id,
+                    request.attempt,
+                    retry=True,
+                    expected_service_id="stale-service-id",
+                )
+            assert store.review_decision("trusted-repo", request.task_id, 1) is None
+
+            missing_header = client.post(
+                "/reviews",
+                json={"task_id": request.task_id, "attempt": 1, "retry": True},
+            )
+            assert missing_header.status_code == 409
+            with pytest.raises(ExecutionNotFoundError, match="not found"):
+                remote.resolve_review(
+                    "missing-task", 1, retry=True, expected_service_id=service_id
+                )
+
+            remote.resolve_review(
+                request.task_id,
+                request.attempt,
+                retry=True,
+                expected_service_id=service_id,
+            )
+            remote.resolve_review(
+                request.task_id,
+                request.attempt,
+                retry=True,
+                expected_service_id=service_id,
+            )
+            assert store.review_decision("trusted-repo", request.task_id, 1) is True
+            remote.shutdown()
+    finally:
+        executor.shutdown()
+        store.close()
 
 
 def test_lost_submit_response_retries_same_idempotent_request(

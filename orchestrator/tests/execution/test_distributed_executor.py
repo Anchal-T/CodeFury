@@ -14,6 +14,7 @@ from orchestrator.execution.distributed_executor import DistributedExecutor
 from orchestrator.execution.executor import (
     ExecutionConflictError,
     ExecutionHandle,
+    ExecutionNotFoundError,
     ExecutionOutcomeUnknownError,
     ExecutionRequest,
     ExecutionRequestError,
@@ -76,11 +77,15 @@ class MutableRegistry:
 class FakeRemote:
     def __init__(self, node_id: str) -> None:
         self.node_id = node_id
+        self.service_id = f"service-{node_id}"
         self.calls: list[tuple] = []
         self.submitted: list[ExecutionRequest] = []
         self.expected_service_ids: list[str | None] = []
+        self.expected_review_service_ids: list[str] = []
+        self.review_decisions: dict[tuple[str, int], bool] = {}
         self.fail_submit: Exception | None = None
         self.fail_review: Exception | None = None
+        self.fail_review_after_apply: Exception | None = None
         self.states: dict[str, str] = {}
         self.results: dict[str, ExecutionResult] = {}
         self.retry_contexts: list[
@@ -124,10 +129,30 @@ class FakeRemote:
         )
         return True
 
-    def resolve_review(self, task_id: str, attempt: int, retry: bool = False) -> None:
+    def resolve_review(
+        self,
+        task_id: str,
+        attempt: int,
+        retry: bool = False,
+        *,
+        expected_service_id: str,
+    ) -> None:
         self.calls.append(("review", task_id, attempt, retry))
+        self.expected_review_service_ids.append(expected_service_id)
+        if expected_service_id != self.service_id:
+            raise ExecutionConflictError("Worker Service identity changed")
         if self.fail_review is not None:
             raise self.fail_review
+        key = (task_id, attempt)
+        previous = self.review_decisions.get(key)
+        if previous is not None and previous != retry:
+            raise ExecutionConflictError(
+                "review decision conflicts with persisted decision"
+            )
+        self.review_decisions[key] = retry
+        if self.fail_review_after_apply is not None:
+            error, self.fail_review_after_apply = self.fail_review_after_apply, None
+            raise error
 
     def reattach(
         self,
@@ -1011,4 +1036,71 @@ def test_pending_review_is_delivered_on_later_submission_when_service_returns(
             ("submit", request.task_id, 2)
         )
         assert review_index < retry_submit_index
+        executor.shutdown()
+
+
+@pytest.mark.parametrize("delivery_failure", ["stale_identity", "missing_execution"])
+def test_review_delivery_failures_leave_outbox_pending(
+    tmp_path: Path, delivery_failure: str
+) -> None:
+    remotes = {node.node_id: FakeRemote(node.node_id) for node in _NODE_CONFIGS}
+    with AssignmentStore(tmp_path / "assignments.db") as store:
+        executor = _executor(tmp_path, remotes=remotes, store=store)
+        request = _request(f"review-{delivery_failure}")
+        handle = executor.submit(request)
+        assignment = _stored(store, handle.execution_id)
+        remote = remotes[assignment.node_id]
+        assert assignment.remote_execution_id is not None
+        remote.results[assignment.remote_execution_id] = _result(
+            assignment.remote_execution_id,
+            state="failed",
+            commit_sha="e" * 40,
+        )
+        assert executor.wait(handle).state == "failed"
+
+        if delivery_failure == "stale_identity":
+            # Health still reports the pinned service; the service changes before
+            # the POST, so only the request precondition can close this race.
+            remote.service_id = "replacement-service"
+        else:
+            remote.fail_review = ExecutionNotFoundError("execution not found")
+
+        executor.resolve_review(request.task_id, request.attempt, retry=True)
+
+        assert store.pending_review("repo-test", request.task_id, 1) is not None
+        assert remote.expected_review_service_ids == [assignment.service_id]
+        assert remote.review_decisions == {}
+        executor.shutdown()
+
+
+def test_review_delivery_acknowledges_already_applied_decision_after_lost_response(
+    tmp_path: Path,
+) -> None:
+    remotes = {node.node_id: FakeRemote(node.node_id) for node in _NODE_CONFIGS}
+    with AssignmentStore(tmp_path / "assignments.db") as store:
+        executor = _executor(tmp_path, remotes=remotes, store=store)
+        request = _request("review-already-applied")
+        handle = executor.submit(request)
+        assignment = _stored(store, handle.execution_id)
+        remote = remotes[assignment.node_id]
+        assert assignment.remote_execution_id is not None
+        remote.results[assignment.remote_execution_id] = _result(
+            assignment.remote_execution_id,
+            state="failed",
+            commit_sha="f" * 40,
+        )
+        assert executor.wait(handle).state == "failed"
+        remote.fail_review_after_apply = RuntimeError("review response was lost")
+
+        executor.resolve_review(request.task_id, request.attempt, retry=True)
+        assert store.pending_review("repo-test", request.task_id, 1) is not None
+        assert remote.review_decisions[(request.task_id, request.attempt)] is True
+
+        executor.resolve_review(request.task_id, request.attempt, retry=True)
+
+        assert store.pending_review("repo-test", request.task_id, 1) is None
+        assert remote.expected_review_service_ids == [
+            assignment.service_id,
+            assignment.service_id,
+        ]
         executor.shutdown()

@@ -447,7 +447,12 @@ class DistributedExecutor:
         ):
             return False
         try:
-            remote.resolve_review(review.task_id, review.attempt, review.retry)
+            remote.resolve_review(
+                review.task_id,
+                review.attempt,
+                review.retry,
+                expected_service_id=review.service_id,
+            )
         except Exception as exc:
             logger.info(
                 "Review delivery remains pending for %s/%s attempt %d: %s",

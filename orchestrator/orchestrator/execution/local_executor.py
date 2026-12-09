@@ -127,8 +127,17 @@ class LocalExecutor:
     def cancel(self, handle: ExecutionHandle) -> bool:
         return self._registry.cancel(handle)
 
-    def resolve_review(self, task_id: str, attempt: int, retry: bool = False) -> None:
-        self._registry.resolve_review(task_id, attempt, retry)
+    def resolve_review(
+        self,
+        task_id: str,
+        attempt: int,
+        retry: bool = False,
+        *,
+        require_existing: bool = False,
+    ) -> None:
+        self._registry.resolve_review(
+            task_id, attempt, retry, require_existing=require_existing
+        )
 
     def shutdown(self) -> None:
         self._registry.shutdown()

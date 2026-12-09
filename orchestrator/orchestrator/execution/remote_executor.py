@@ -286,11 +286,31 @@ class RemoteExecutor:
                 "Worker Service returned an invalid cancel result"
             ) from exc
 
-    def resolve_review(self, task_id: str, attempt: int, retry: bool = False) -> None:
+    def resolve_review(
+        self,
+        task_id: str,
+        attempt: int,
+        retry: bool = False,
+        *,
+        expected_service_id: str | None = None,
+    ) -> None:
+        if expected_service_id is None:
+            health = self._request("GET", "/health")
+            try:
+                expected_service_id = health.json()["service_id"]
+            except (ValueError, KeyError, TypeError) as exc:
+                raise RemoteExecutionError(
+                    "Worker Service returned an invalid health identity"
+                ) from exc
+        if not isinstance(expected_service_id, str) or not expected_service_id.strip():
+            raise RemoteExecutionError(
+                "Worker Service returned an invalid health identity"
+            )
         self._request(
             "POST",
             "/reviews",
             json={"task_id": task_id, "attempt": attempt, "retry": retry},
+            headers={"X-CodeFury-Service-ID": expected_service_id},
         )
         with self._lock:
             if retry:

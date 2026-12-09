@@ -114,6 +114,29 @@ class _WorkerService:
         except ExecutionNotFoundError as exc:
             raise HTTPException(status_code=404, detail="execution not found") from exc
 
+    def resolve_review(
+        self,
+        payload: ReviewRequest,
+        *,
+        expected_service_id: str | None = None,
+    ) -> None:
+        if expected_service_id != self.service_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Worker Service identity does not match the expected service",
+            )
+        try:
+            self.executor.resolve_review(
+                payload.task_id,
+                payload.attempt,
+                payload.retry,
+                require_existing=True,
+            )
+        except ExecutionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     def result_for(self, execution_id: str):
         handle = ExecutionHandle(execution_id)
         try:
@@ -263,11 +286,13 @@ def create_app(
         return {"cancelled": cancelled}
 
     @app.post("/reviews", status_code=204)
-    def resolve_review(payload: ReviewRequest) -> Response:
-        try:
-            executor.resolve_review(payload.task_id, payload.attempt, payload.retry)
-        except RuntimeError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    def resolve_review(
+        payload: ReviewRequest,
+        expected_service_id: str | None = Header(
+            default=None, alias="X-CodeFury-Service-ID"
+        ),
+    ) -> Response:
+        service.resolve_review(payload, expected_service_id=expected_service_id)
         return Response(status_code=204)
 
     return app
