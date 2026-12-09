@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import subprocess
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -12,6 +13,8 @@ from typing import Any, cast
 import pytest
 from local_executor_support import _git, make_request
 from orchestrator.config_models import DockerNetwork, DockerRuntimeConfig
+from orchestrator.execution import docker_container
+from orchestrator.execution import docker_runtime as docker_runtime_module
 from orchestrator.execution.docker_runtime import (
     DockerRuntime,
     DockerRuntimeError,
@@ -22,6 +25,7 @@ from orchestrator.execution.git_object_store import (
     git_object_format,
     git_object_store_paths,
 )
+from orchestrator.execution.runner import RunnerResult
 from orchestrator.execution.worktree_manager import WorktreeManager
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -92,7 +96,11 @@ def test_docker_container_is_limited_and_removed(
         stdout = "container-id\n" if args[0] == "create" else "true\n"
         return subprocess.CompletedProcess(["docker", *args], 0, stdout, "")
 
-    monkeypatch.setattr(runtime._containers, "run_command", fake_docker)
+    monkeypatch.setattr(
+        docker_container,
+        "run_docker",
+        lambda _binary, args, **kwargs: fake_docker(args, **kwargs),
+    )
     session = runtime.prepare(request, repo_root=repo, worktree=tmp_path / "unused")
     assert isinstance(session, _DockerSession)
     runtime.terminate(session)
@@ -167,7 +175,11 @@ def test_docker_checkout_uses_sha256_object_format(
         stdout = "container-id\n" if args[0] == "create" else "true\n"
         return subprocess.CompletedProcess(["docker", *args], 0, stdout, "")
 
-    monkeypatch.setattr(runtime._containers, "run_command", fake_docker)
+    monkeypatch.setattr(
+        docker_container,
+        "run_docker",
+        lambda _binary, args, **kwargs: fake_docker(args, **kwargs),
+    )
     session = runtime.prepare(
         make_request(worktrees), repo_root=repo, worktree=tmp_path / "unused"
     )
@@ -220,7 +232,11 @@ def test_create_timeout_removes_container_by_name(
             ["docker", *args], 1, "", "no such container"
         )
 
-    monkeypatch.setattr(runtime._containers, "run_command", fake_docker)
+    monkeypatch.setattr(
+        docker_container,
+        "run_docker",
+        lambda _binary, args, **kwargs: fake_docker(args, **kwargs),
+    )
     with pytest.raises(subprocess.TimeoutExpired):
         runtime.prepare(make_request(worktrees), repo_root=repo, worktree=repo)
 
@@ -263,6 +279,71 @@ def test_docker_runtime_clamps_requested_resources(tmp_path: Path, git_init) -> 
     )
     assert runtime._containers._cpu_limit_for(request) == 0.5
     assert runtime._containers._memory_limit_bytes(request) == 128 * 1024 * 1024
+
+
+def test_docker_runtime_propagates_blocked_marker_from_result(
+    tmp_path: Path,
+    git_init,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path, git_init)
+    worktrees = WorktreeManager(repo, tmp_path / "workspaces")
+    request = make_request(worktrees)
+    runtime = _runtime()
+    temp_dir = tempfile.TemporaryDirectory(prefix="docker-result-")
+    session = _DockerSession("container-id", Path(temp_dir.name), temp_dir)
+    payload = {
+        "worker": {
+            "returncode": 0,
+            "stdout": "worker ok",
+            "stderr": "",
+            "timed_out": False,
+            "duration_s": 0.1,
+        },
+        "tests": {
+            "passed": True,
+            "output": "",
+            "timed_out": False,
+            "returncode": 0,
+        },
+        "transfer_sha": None,
+        "blocked_marker": True,
+    }
+
+    class CommandRunner:
+        def build_args(self, prompt: str) -> list[str]:
+            return ["fake-worker", prompt]
+
+        def run(self, prompt: str, cwd: Path) -> RunnerResult:
+            del prompt, cwd
+            raise NotImplementedError
+
+    def fake_run_docker(
+        _binary: str,
+        args: list[str],
+        *,
+        timeout: float = 60.0,
+        check: bool = True,
+        input_text: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del timeout, check, input_text
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def fake_collect(
+        _binary: str, _container_id: str, _source: str, destination: Path
+    ) -> None:
+        destination.write_text(json.dumps(payload), encoding="utf-8")
+
+    monkeypatch.setattr(docker_runtime_module, "run_docker", fake_run_docker)
+    monkeypatch.setattr(
+        docker_runtime_module, "collect_container_artifact", fake_collect
+    )
+    try:
+        result = runtime.run(session, request, runner=CommandRunner())
+    finally:
+        temp_dir.cleanup()
+
+    assert result.blocked_marker is True
 
 
 @pytest.mark.parametrize("cpu_limit", [float("nan"), float("inf")])
@@ -308,8 +389,48 @@ def test_worker_supervisor_runs_tests_after_worker_timeout_and_bundles_changes(
     result = json.loads(module.RESULT_PATH.read_text(encoding="utf-8"))
     assert result["worker"]["timed_out"] is True
     assert result["tests"]["passed"] is True
+    assert result["blocked_marker"] is False
     assert result["transfer_sha"]
     assert module.BUNDLE_PATH.is_file()
+
+
+def test_worker_supervisor_reports_ignored_blocked_marker(
+    tmp_path: Path, git_init, python_bin: str
+) -> None:
+    workspace = _repo(tmp_path, git_init)
+    (workspace / ".gitignore").write_text("*.md\n", encoding="utf-8")
+    _git(["add", ".gitignore"], cwd=workspace)
+    _git(["commit", "-m", "ignore markdown files"], cwd=workspace)
+    base_sha = _git(["rev-parse", "HEAD"], cwd=workspace)
+    module = _load_runtime_script()
+    module.WORKSPACE = workspace
+    module.RESULT_PATH = tmp_path / "result.json"
+    module.BUNDLE_PATH = tmp_path / "result.bundle"
+    config_path = tmp_path / "request.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "base_sha": base_sha,
+                "worker_args": [
+                    python_bin,
+                    "-c",
+                    "from pathlib import Path; Path('BLOCKED.md').write_text('needs help')",
+                ],
+                "test_command": [python_bin, "-c", "pass"],
+                "worker_timeout_s": 5.0,
+                "test_timeout_s": 5.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert module.run(config_path) == 0
+    result = json.loads(module.RESULT_PATH.read_text(encoding="utf-8"))
+
+    assert result["blocked_marker"] is True
+    assert result["transfer_sha"] is None
+    assert not module.BUNDLE_PATH.exists()
+    assert _git(["check-ignore", "BLOCKED.md"], cwd=workspace) == "BLOCKED.md"
 
 
 def test_worker_supervisor_keeps_test_failure_and_changed_files(

@@ -126,8 +126,14 @@ def run(config_path: Path) -> int:
         0,
         PYTEST_NO_TESTS_EXIT_CODE,
     )
+    blocked_marker = (WORKSPACE / "BLOCKED.md").is_file()
     transfer_sha = _create_result_bundle(config["base_sha"])
-    result = {"worker": worker, "tests": tests, "transfer_sha": transfer_sha}
+    result = {
+        "worker": worker,
+        "tests": tests,
+        "transfer_sha": transfer_sha,
+        "blocked_marker": blocked_marker,
+    }
     RESULT_PATH.write_text(json.dumps(result), encoding="utf-8")
     return 0
 

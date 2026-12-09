@@ -11,9 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from orchestrator.config_models import DockerRuntimeConfig
+from orchestrator.execution.docker_cli import (
+    DockerRuntimeError,
+    collect_container_artifact,
+    run_docker,
+)
 from orchestrator.execution.docker_container import (
     DockerContainerManager,
-    DockerRuntimeError,
     _DockerSession,
 )
 from orchestrator.execution.executor import ExecutionRequest
@@ -35,6 +39,7 @@ class DockerRuntime:
     def __init__(
         self, *, docker_config: DockerRuntimeConfig, docker_binary: str = "docker"
     ) -> None:
+        self.docker_binary = docker_binary
         self._containers = DockerContainerManager(
             docker_config, docker_binary=docker_binary
         )
@@ -64,7 +69,8 @@ class DockerRuntime:
                 "test_timeout_s": request.test_timeout_s,
             }
         )
-        self._containers.run_command(
+        run_docker(
+            self.docker_binary,
             [
                 "exec",
                 "-i",
@@ -80,7 +86,8 @@ class DockerRuntime:
         deadline = request.worker_timeout_s + request.test_timeout_s + 120.0
         started = time.monotonic()
         try:
-            self._containers.run_command(
+            run_docker(
+                self.docker_binary,
                 [
                     "exec",
                     session.container_id,
@@ -103,14 +110,20 @@ class DockerRuntime:
             )
 
         result_path = session.artifact_dir / "result.json"
-        self._containers.collect_artifact(
-            session.container_id, "/tmp/codefury-result.json", result_path
+        collect_container_artifact(
+            self.docker_binary,
+            session.container_id,
+            "/tmp/codefury-result.json",
+            result_path,
         )
         try:
             payload = json.loads(result_path.read_text(encoding="utf-8"))
             worker = self._worker_result(payload["worker"])
             tests = self._test_result(payload["tests"])
             transfer_sha = payload["transfer_sha"]
+            blocked_marker = payload["blocked_marker"]
+            if not isinstance(blocked_marker, bool):
+                raise TypeError("blocked_marker must be a boolean")
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise DockerRuntimeError(f"invalid container result: {exc}") from exc
 
@@ -121,14 +134,18 @@ class DockerRuntime:
             ):
                 raise DockerRuntimeError("container returned an invalid transfer SHA")
             bundle_path = session.artifact_dir / "result.bundle"
-            self._containers.collect_artifact(
-                session.container_id, "/tmp/codefury-result.bundle", bundle_path
+            collect_container_artifact(
+                self.docker_binary,
+                session.container_id,
+                "/tmp/codefury-result.bundle",
+                bundle_path,
             )
         return RuntimeResult(
             worker=worker,
             tests=tests,
             bundle_path=bundle_path,
             transfer_sha=transfer_sha,
+            blocked_marker=blocked_marker,
         )
 
     def terminate(self, session: object) -> None:
@@ -149,7 +166,7 @@ class DockerRuntime:
     @staticmethod
     def _worker_result(payload: Any) -> RunnerResult:
         if not isinstance(payload, dict):
-            raise ValueError("worker result must be an object")
+            raise TypeError("worker result must be an object")
         return RunnerResult(
             returncode=int(payload["returncode"]),
             stdout=str(payload["stdout"]),
@@ -161,7 +178,7 @@ class DockerRuntime:
     @staticmethod
     def _test_result(payload: Any) -> TestResult:
         if not isinstance(payload, dict):
-            raise ValueError("test result must be an object")
+            raise TypeError("test result must be an object")
         return TestResult(
             passed=bool(payload["passed"]),
             output=str(payload["output"]),

@@ -218,6 +218,11 @@ class LocalExecutor:
                 diff_ref=diff_ref,
                 commit_sha=commit_sha,
                 changed_files=changed_files,
+                blocked_marker=(
+                    runtime_result.blocked_marker
+                    if runtime_result is not None
+                    else False
+                ),
             )
         if worker is None or tests is None:
             return self._error_result(
@@ -230,9 +235,16 @@ class LocalExecutor:
                 diff_ref=diff_ref,
                 commit_sha=commit_sha,
                 changed_files=changed_files,
+                blocked_marker=(
+                    runtime_result.blocked_marker
+                    if runtime_result is not None
+                    else False
+                ),
             )
 
-        blocked = bool(worktree and (worktree / "BLOCKED.md").is_file())
+        blocked = (
+            runtime_result is not None and runtime_result.blocked_marker
+        ) or bool(worktree and (worktree / "BLOCKED.md").is_file())
         if worker.timed_out or tests.timed_out:
             state = "timed_out"
         elif worker.returncode != 0 or not tests.passed or blocked:
@@ -272,6 +284,7 @@ class LocalExecutor:
         diff_ref: str | None = None,
         commit_sha: str | None = None,
         changed_files: tuple[str, ...] | None = None,
+        blocked_marker: bool = False,
     ) -> ExecutionResult:
         if worktree is not None:
             if diff_ref is None:
@@ -297,7 +310,8 @@ class LocalExecutor:
             test_timed_out=tests.timed_out if tests is not None else False,
             worker_duration_s=worker.duration_s if worker is not None else None,
             tests_passed=tests.passed if tests is not None else False,
-            blocked_marker=bool(worktree and (worktree / "BLOCKED.md").is_file()),
+            blocked_marker=blocked_marker
+            or bool(worktree and (worktree / "BLOCKED.md").is_file()),
             stdout=worker.stdout if worker is not None else "",
             stderr=worker.stderr if worker is not None else "",
             test_output=tests.output if tests is not None else "",

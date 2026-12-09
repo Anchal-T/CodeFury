@@ -19,6 +19,7 @@ class RuntimeResult:
     tests: TestResult
     bundle_path: Path | None = None
     transfer_sha: str | None = None
+    blocked_marker: bool = False
 
 
 class WorkerRuntime(Protocol):

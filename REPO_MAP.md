@@ -63,10 +63,11 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/worktree_manager.py` — manages pinned worktrees, resolves Git object stores for read-only container access, commits changes, verifies merge tips, and reports conflicts.
 - `orchestrator/orchestrator/execution/tests_runner.py` — runs test commands inside worktrees (list-form, shell=False) and returns pass, timeout, output, and exit-code data.
 - `orchestrator/orchestrator/execution/serialization.py` — converts the existing ExecutionRequest and ExecutionResult contracts to/from JSON.
-- `orchestrator/orchestrator/execution/runtime.py` — WorkerRuntime protocol and runtime execution result shared by process and container backends.
+- `orchestrator/orchestrator/execution/runtime.py` — WorkerRuntime protocol and shared result metadata for worker, tests, bundles, and blocked markers.
 - `orchestrator/orchestrator/execution/process_runtime.py` — preserves existing host-process worker and test execution behavior.
 - `orchestrator/orchestrator/execution/docker_runtime.py` — prepares constrained disposable Docker workers, mounts Git objects read-only, and collects results.
-- `orchestrator/orchestrator/execution/docker_container.py` — Docker CLI lifecycle, resource limits, artifact I/O, and cleanup for one worker container.
+- `orchestrator/orchestrator/execution/docker_container.py` — prepares private Git checkouts, applies container resource/security settings, and terminates/cleans one worker container.
+- `orchestrator/orchestrator/execution/docker_cli.py` — runs Docker CLI commands and transfers container artifacts with timeout and error handling.
 - `orchestrator/orchestrator/execution/git_object_store.py` — resolves repository-local Git object format and host object stores for compatible private checkouts and read-only container mounts.
 - `orchestrator/orchestrator/execution/runtime_factory.py` — constructs the process or Docker runtime from execution configuration.
 - `docker/worker.Dockerfile` — worker image with Git, pytest, non-root user, fake worker, and container supervisor.
@@ -90,7 +91,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_worker_service.py` — API/base-commit synchronization, terminal-result idempotency, duplicate submissions, and lost-response retry tests.
 - `orchestrator/tests/execution/test_remote_executor_e2e.py` — separate Worker Service process executes a Manager task, transfers its commit bundle, and merges only passing work.
 - `orchestrator/tests/execution/test_git_bundle.py` — incoming base synchronization and trusted container-result bundle verification tests.
-- `orchestrator/tests/execution/test_docker_runtime.py` — Docker limit/lifecycle and in-container worker/test supervisor tests.
+- `orchestrator/tests/execution/test_docker_runtime.py` — Docker limits/lifecycle, object formats, blocked-marker propagation, and in-container supervisor tests.
+- `orchestrator/tests/execution/test_docker_cli.py` — Docker CLI invocation, error handling, and artifact-transfer tests.
 - `orchestrator/tests/execution/test_docker_e2e.py` — slow Manager-to-Worker-Service Docker test covering three isolated workers, SHA-1/SHA-256 result transfer, merge, and cleanup.
 - `orchestrator/tests/eval/test_source.py` — snapshot loading, read-only enforcement (byte-identical source), id/limit selection with unknown-id naming.
 - `orchestrator/tests/eval/test_replay.py` — EvalRunner tests: replay + persistence, default worktree cleanup, keep flag, eval branch namespacing, failure-capture, unowned leftover preservation.

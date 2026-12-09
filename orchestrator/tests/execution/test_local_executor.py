@@ -6,8 +6,11 @@ from pathlib import Path
 
 import pytest
 from local_executor_support import FakeRunner, _git, make_request
+from orchestrator.execution.executor import ExecutionRequest
 from orchestrator.execution.local_executor import LocalExecutor
-from orchestrator.execution.runner import RunnerResult
+from orchestrator.execution.runner import Runner, RunnerResult
+from orchestrator.execution.runtime import RuntimeResult
+from orchestrator.execution.tests_runner import TestResult as RuntimeTestResult
 from orchestrator.execution.worktree_manager import WorktreeManager
 
 
@@ -133,6 +136,57 @@ def test_timeout_takes_precedence_and_blocked_marker_fails(
     assert blocked.blocked_marker
 
 
+@pytest.mark.parametrize("fail_import", [False, True])
+def test_runtime_blocked_marker_is_reported_without_host_file(
+    git_repo: Path, tmp_path: Path, fail_import: bool
+) -> None:
+    worktrees = WorktreeManager(git_repo, git_repo / "blocked-runtime-workspaces")
+    result_bundle = tmp_path / "missing-result.bundle" if fail_import else None
+    runtime_result = RuntimeResult(
+        worker=RunnerResult(0, "worker ok", "", False, 0.1),
+        tests=RuntimeTestResult(passed=True, output="", timed_out=False, returncode=0),
+        bundle_path=result_bundle,
+        transfer_sha="0" * 40 if fail_import else None,
+        blocked_marker=True,
+    )
+
+    class BlockedRuntime:
+        def prepare(
+            self, request: ExecutionRequest, *, repo_root: Path, worktree: Path
+        ) -> object:
+            del request, repo_root, worktree
+            return object()
+
+        def run(
+            self, session: object, request: ExecutionRequest, *, runner: Runner
+        ) -> RuntimeResult:
+            del session, request, runner
+            return runtime_result
+
+        def terminate(self, session: object) -> None:
+            del session
+
+        def cleanup(self, session: object) -> None:
+            del session
+
+    request = make_request(worktrees, test_command=("python", "-c", "pass"))
+    with LocalExecutor(
+        worktrees=worktrees,
+        runner=FakeRunner(),
+        runtime=BlockedRuntime(),
+    ) as executor:
+        result = executor.wait(executor.submit(request))
+
+    assert result.blocked_marker is True
+    assert not (worktrees.worktree_path(request.task_id) / "BLOCKED.md").exists()
+    if fail_import:
+        assert result.state == "failed"
+        assert result.error is not None
+        assert "container result bundle is missing" in result.error
+    else:
+        assert result.state == "failed"
+
+
 def test_runner_exception_becomes_terminal_failure(
     git_repo: Path, python_bin: str
 ) -> None:
@@ -147,5 +201,6 @@ def test_runner_exception_becomes_terminal_failure(
     ) as executor:
         result = executor.wait(executor.submit(request))
     assert result.state == "failed"
+    assert result.error is not None
     assert "runner unavailable" in result.error
     assert result.test_exit_code is None

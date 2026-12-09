@@ -1,17 +1,17 @@
-"""Docker container creation, resource limits, artifact I/O, and cleanup."""
+"""Docker container preparation and disposal for one worker execution."""
 
 from __future__ import annotations
 
 import logging
 import math
 import os
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
 from orchestrator.config_models import DockerRuntimeConfig
+from orchestrator.execution.docker_cli import DockerRuntimeError, run_docker
 from orchestrator.execution.executor import ExecutionRequest
 from orchestrator.execution.git_object_store import (
     git_object_format,
@@ -22,10 +22,6 @@ logger = logging.getLogger(__name__)
 
 _WORKER_UID = 10001
 _WORKSPACE = "/workspace"
-
-
-class DockerRuntimeError(RuntimeError):
-    """Raised when Docker cannot prepare or collect an execution container."""
 
 
 @dataclass
@@ -107,14 +103,15 @@ class DockerContainerManager:
                     "import time; time.sleep(10**8)",
                 ]
             )
-            created = self.run_command(args)
+            created = run_docker(self.docker_binary, args)
             container_id = created.stdout.strip()
             if not container_id:
                 raise DockerRuntimeError("Docker returned an empty container ID")
             session = _DockerSession(container_id, artifact_dir, temp_dir)
-            self.run_command(["start", container_id])
+            run_docker(self.docker_binary, ["start", container_id])
             session.started = True
-            self.run_command(
+            run_docker(
+                self.docker_binary,
                 [
                     "exec",
                     container_id,
@@ -123,22 +120,24 @@ class DockerContainerManager:
                     "--quiet",
                     f"--object-format={object_format}",
                     _WORKSPACE,
-                ]
+                ],
             )
-            self.run_command(
+            run_docker(
+                self.docker_binary,
                 [
                     "exec",
                     container_id,
                     "mkdir",
                     "-p",
                     f"{_WORKSPACE}/.git/objects/info",
-                ]
+                ],
             )
             alternates = "".join(
                 f"/codefury/cache/objects/{index}\n"
                 for index, _ in enumerate(object_stores)
             )
-            self.run_command(
+            run_docker(
+                self.docker_binary,
                 [
                     "exec",
                     "-i",
@@ -151,7 +150,8 @@ class DockerContainerManager:
                 ],
                 input_text=alternates,
             )
-            self.run_command(
+            run_docker(
+                self.docker_binary,
                 [
                     "exec",
                     container_id,
@@ -161,9 +161,10 @@ class DockerContainerManager:
                     "checkout",
                     "--detach",
                     request.base_sha,
-                ]
+                ],
             )
-            self.run_command(
+            run_docker(
+                self.docker_binary,
                 [
                     "exec",
                     container_id,
@@ -173,9 +174,10 @@ class DockerContainerManager:
                     "config",
                     "user.name",
                     "CodeFury Worker",
-                ]
+                ],
             )
-            self.run_command(
+            run_docker(
+                self.docker_binary,
                 [
                     "exec",
                     container_id,
@@ -185,7 +187,7 @@ class DockerContainerManager:
                     "config",
                     "user.email",
                     "worker@codefury.invalid",
-                ]
+                ],
             )
             return session
         except Exception:
@@ -196,7 +198,8 @@ class DockerContainerManager:
                     logger.exception("failed to clean up partially prepared container")
             else:
                 try:
-                    self.run_command(
+                    run_docker(
+                        self.docker_binary,
                         ["rm", "--force", container_id or container_name],
                         check=False,
                         timeout=30.0,
@@ -209,20 +212,26 @@ class DockerContainerManager:
     def terminate(self, session: object) -> None:
         if not isinstance(session, _DockerSession) or not session.started:
             return
-        inspected = self.run_command(
-            ["inspect", "--format", "{{.State.Running}}", session.container_id]
+        inspected = run_docker(
+            self.docker_binary,
+            ["inspect", "--format", "{{.State.Running}}", session.container_id],
         )
         if inspected.stdout.strip().lower() == "true":
-            self.run_command(
-                ["stop", "--time", "2", session.container_id], timeout=15.0
+            run_docker(
+                self.docker_binary,
+                ["stop", "--time", "2", session.container_id],
+                timeout=15.0,
             )
 
     def cleanup(self, session: object) -> None:
         if not isinstance(session, _DockerSession) or session.cleaned:
             return
         try:
-            removed = self.run_command(
-                ["rm", "--force", session.container_id], check=False, timeout=30.0
+            removed = run_docker(
+                self.docker_binary,
+                ["rm", "--force", session.container_id],
+                check=False,
+                timeout=30.0,
             )
             if (
                 removed.returncode != 0
@@ -235,77 +244,6 @@ class DockerContainerManager:
         finally:
             session.temp_dir.cleanup()
             session.cleaned = True
-
-    def collect_artifact(
-        self, container_id: str, source_path: str, destination: Path
-    ) -> None:
-        try:
-            with destination.open("wb") as output:
-                result = subprocess.run(
-                    [self.docker_binary, "exec", container_id, "cat", source_path],
-                    stdout=output,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                    timeout=300.0,
-                )
-        except FileNotFoundError as exc:
-            raise DockerRuntimeError(
-                f"Docker CLI not found: {self.docker_binary!r}"
-            ) from exc
-        except subprocess.TimeoutExpired as exc:
-            destination.unlink(missing_ok=True)
-            raise DockerRuntimeError(
-                f"timed out collecting {source_path} from container {container_id}"
-            ) from exc
-        except OSError as exc:
-            destination.unlink(missing_ok=True)
-            raise DockerRuntimeError(
-                f"could not collect container artifact: {exc}"
-            ) from exc
-        if result.returncode != 0:
-            destination.unlink(missing_ok=True)
-            detail = result.stderr.strip()
-            raise DockerRuntimeError(
-                f"could not collect {source_path} from container {container_id}: {detail}"
-            )
-
-    def run_command(
-        self,
-        args: list[str],
-        *,
-        timeout: float = 60.0,
-        check: bool = True,
-        input_text: str | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        try:
-            result = subprocess.run(
-                [self.docker_binary, *args],
-                shell=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                input=input_text,
-                check=False,
-                timeout=timeout,
-            )
-        except FileNotFoundError as exc:
-            raise DockerRuntimeError(
-                f"Docker CLI not found: {self.docker_binary!r}"
-            ) from exc
-        except subprocess.TimeoutExpired:
-            raise
-        except OSError as exc:
-            raise DockerRuntimeError(f"could not run Docker CLI: {exc}") from exc
-        if check and result.returncode != 0:
-            detail = result.stderr.strip() or result.stdout.strip()
-            raise DockerRuntimeError(
-                f"docker {' '.join(args[:3])} failed ({result.returncode}): {detail}"
-            )
-        return result
 
     def _cpu_limit_for(self, request: ExecutionRequest) -> float:
         limit = self.config.cpu_limit
