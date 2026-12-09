@@ -79,7 +79,7 @@ class _WorkerService:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if request.repo_id != self.executor.repo_id:
             raise HTTPException(status_code=422, detail="unknown repository ID")
-        if not self.base_present(request.base_sha):
+        if not self.base_present(request.base_sha, expected_service_id=self.service_id):
             raise HTTPException(
                 status_code=409,
                 detail=f"base commit {request.base_sha} is not synchronized",
@@ -94,19 +94,36 @@ class _WorkerService:
             self._requests[handle.execution_id] = request
         return handle
 
-    def base_present(self, base_sha: str) -> bool:
+    def base_present(
+        self, base_sha: str, *, expected_service_id: str | None = None
+    ) -> bool:
         try:
             with self._base_lock:
+                self._require_service_identity(expected_service_id)
                 return has_git_commit(self.worktrees.repo_root, base_sha)
         except GitBundleError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    def import_base(self, base_sha: str, bundle: bytes) -> None:
+    def import_base(
+        self,
+        base_sha: str,
+        bundle: bytes,
+        *,
+        expected_service_id: str | None = None,
+    ) -> None:
         try:
             with self._base_lock:
+                self._require_service_identity(expected_service_id)
                 import_base_git_bundle(self.worktrees.repo_root, bundle, base_sha)
         except GitBundleError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    def _require_service_identity(self, expected_service_id: str | None) -> None:
+        if expected_service_id != self.service_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Worker Service identity does not match the expected service",
+            )
 
     def request_for(self, execution_id: str):
         try:
@@ -228,13 +245,29 @@ def create_app(
         }
 
     @app.get("/bases/{base_sha}")
-    def base_status(base_sha: str) -> dict[str, bool]:
-        return {"present": service.base_present(base_sha)}
+    def base_status(
+        base_sha: str,
+        expected_service_id: str | None = Header(
+            default=None, alias="X-CodeFury-Service-ID"
+        ),
+    ) -> dict[str, bool]:
+        return {
+            "present": service.base_present(
+                base_sha, expected_service_id=expected_service_id
+            )
+        }
 
     @app.put("/bases/{base_sha}", status_code=204)
-    async def upload_base(base_sha: str, request: Request) -> Response:
+    async def upload_base(
+        base_sha: str,
+        request: Request,
+        expected_service_id: str | None = Header(
+            default=None, alias="X-CodeFury-Service-ID"
+        ),
+    ) -> Response:
+        service._require_service_identity(expected_service_id)
         bundle = await request.body()
-        service.import_base(base_sha, bundle)
+        service.import_base(base_sha, bundle, expected_service_id=expected_service_id)
         return Response(status_code=204)
 
     @app.post("/executions", status_code=202)

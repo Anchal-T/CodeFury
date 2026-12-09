@@ -37,6 +37,10 @@ class RecoveringClient:
 
     def request(self, method: str, path: str, **_kwargs) -> httpx.Response:
         request = httpx.Request(method, f"http://127.0.0.1{path}")
+        if method == "GET" and path == "/health":
+            return httpx.Response(
+                200, json={"service_id": "stable-service-id"}, request=request
+            )
         if self.unavailable and path.startswith("/executions/"):
             raise httpx.ConnectError("service temporarily unavailable", request=request)
         if (
@@ -182,6 +186,10 @@ def test_lost_submit_response_is_unknown_and_carries_exact_request(
 
         def request(self, method: str, path: str, **kwargs) -> httpx.Response:
             request = httpx.Request(method, f"http://127.0.0.1{path}")
+            if method == "GET" and path == "/health":
+                return httpx.Response(
+                    200, json={"service_id": "stable-service-id"}, request=request
+                )
             if method == "GET" and path.startswith("/bases/"):
                 return httpx.Response(200, json={"present": True}, request=request)
             if method == "POST" and path == "/executions":

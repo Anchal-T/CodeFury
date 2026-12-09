@@ -254,7 +254,25 @@ def test_remote_executor_synchronizes_a_base_missing_from_the_service(
 
     service_runner = FakeRunner()
     service_executor, service_worktrees = make_service(git_repo, service_runner)
-    app_client = TestClient(create_app(service_executor, service_worktrees))
+    expected_service_id = "worker-service-for-base-sync"
+    app_client = TestClient(
+        create_app(
+            service_executor,
+            service_worktrees,
+            service_id=expected_service_id,
+        )
+    )
+
+    class RecordingClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, str | None]] = []
+
+        def request(self, method: str, url: str, **kwargs):
+            headers = kwargs.get("headers") or {}
+            self.calls.append((method, url, headers.get("X-CodeFury-Service-ID")))
+            return app_client.request(method, url, **kwargs)
+
+    remote_client = RecordingClient()
     orchestrator_worktrees = WorktreeManager(
         integration_repo, tmp_path / "orchestrator-workspaces"
     )
@@ -264,7 +282,7 @@ def test_remote_executor_synchronizes_a_base_missing_from_the_service(
         repo_id="trusted-repo",
         worker_timeout_s=service_runner.timeout,
         poll_interval_s=0.01,
-        client=app_client,
+        client=remote_client,  # type: ignore[arg-type]
     )
     request = make_request(
         orchestrator_worktrees,
@@ -275,6 +293,13 @@ def test_remote_executor_synchronizes_a_base_missing_from_the_service(
     try:
         result = remote.wait(remote.submit(request))
         assert result.state == "succeeded"
+        assert remote_client.calls[:5] == [
+            ("GET", "/health", None),
+            ("GET", f"/bases/{base_sha}", expected_service_id),
+            ("PUT", f"/bases/{base_sha}", expected_service_id),
+            ("GET", f"/bases/{base_sha}", expected_service_id),
+            ("POST", "/executions", expected_service_id),
+        ]
         assert has_git_commit(git_repo, base_sha)
         assert (
             _git(
@@ -295,6 +320,115 @@ def test_remote_executor_synchronizes_a_base_missing_from_the_service(
         remote.shutdown()
         app_client.close()
         service_executor.shutdown()
+
+
+@pytest.mark.parametrize("rotate_after", ["health", "base_presence"])
+def test_remote_executor_rejects_service_identity_change_during_base_sync(
+    git_repo: Path,
+    tmp_path: Path,
+    python_bin: str,
+    rotate_after: str,
+) -> None:
+    integration_repo = tmp_path / "integration-repo"
+    clone = subprocess.run(
+        ["git", "clone", "--no-hardlinks", str(git_repo), str(integration_repo)],
+        capture_output=True,
+        text=True,
+        shell=False,
+    )
+    assert clone.returncode == 0, clone.stderr
+    (integration_repo / "base-change.txt").write_text("new base\n", encoding="utf-8")
+    _git(["add", "base-change.txt"], cwd=integration_repo)
+    _git(["commit", "-m", "manager merge"], cwd=integration_repo)
+    base_sha = _git(["rev-parse", "HEAD"], cwd=integration_repo).strip()
+
+    runner = FakeRunner()
+    service_executor, service_worktrees = make_service(git_repo, runner)
+    app = create_app(
+        service_executor,
+        service_worktrees,
+        service_id="service-before-rotation",
+    )
+    app_client = TestClient(app)
+    service = app.state.worker_service
+
+    class RotatingClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, str | None]] = []
+
+        def request(self, method: str, url: str, **kwargs):
+            headers = kwargs.get("headers") or {}
+            self.calls.append((method, url, headers.get("X-CodeFury-Service-ID")))
+            response = app_client.request(method, url, **kwargs)
+            if (rotate_after == "health" and method == "GET" and url == "/health") or (
+                rotate_after == "base_presence"
+                and method == "GET"
+                and url.startswith("/bases/")
+            ):
+                service.service_id = "service-after-rotation"
+            return response
+
+    remote_client = RotatingClient()
+    orchestrator_worktrees = WorktreeManager(
+        integration_repo, tmp_path / "orchestrator-workspaces"
+    )
+    remote = RemoteExecutor(
+        base_url="http://127.0.0.1:8765",
+        worktrees=orchestrator_worktrees,
+        repo_id="trusted-repo",
+        worker_timeout_s=runner.timeout,
+        client=remote_client,  # type: ignore[arg-type]
+    )
+    request = make_request(
+        orchestrator_worktrees,
+        base_sha=base_sha,
+        test_command=(python_bin, "-c", "pass"),
+    )
+
+    expected_calls = [
+        ("GET", "/health", None),
+        ("GET", f"/bases/{base_sha}", "service-before-rotation"),
+    ]
+    if rotate_after == "base_presence":
+        expected_calls.append(("PUT", f"/bases/{base_sha}", "service-before-rotation"))
+
+    try:
+        with pytest.raises(ExecutionConflictError, match="identity"):
+            remote.submit(request)
+        assert remote_client.calls == expected_calls
+        assert not has_git_commit(git_repo, base_sha)
+        assert runner.calls == 0
+    finally:
+        remote.shutdown()
+        app_client.close()
+        service_executor.shutdown()
+
+
+def test_base_endpoints_require_current_service_identity_before_git_work(
+    git_repo: Path,
+) -> None:
+    runner = FakeRunner()
+    executor, worktrees = make_service(git_repo, runner)
+    base_sha = "0" * 40
+
+    try:
+        with TestClient(
+            create_app(executor, worktrees, service_id="current-service-id")
+        ) as client:
+            for headers in ({}, {"X-CodeFury-Service-ID": "stale-service-id"}):
+                status = client.get(f"/bases/{base_sha}", headers=headers)
+                upload = client.put(
+                    f"/bases/{base_sha}",
+                    content=b"not a git bundle",
+                    headers=headers,
+                )
+                assert status.status_code == 409
+                assert "identity" in status.json()["detail"]
+                assert upload.status_code == 409
+                assert "identity" in upload.json()["detail"]
+        assert runner.calls == 0
+    finally:
+        executor.shutdown()
 
 
 def test_duplicate_submission_reuses_execution_and_rejects_changed_request(

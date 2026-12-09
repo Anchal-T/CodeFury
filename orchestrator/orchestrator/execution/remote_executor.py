@@ -112,16 +112,14 @@ class RemoteExecutor:
         expected_service_id: str | None = None,
     ) -> ExecutionHandle:
         normalized = self._normalize_request(request)
-        if expected_service_id is not None and (
+        if expected_service_id is None:
+            expected_service_id = self._discover_service_id()
+        elif (
             not isinstance(expected_service_id, str) or not expected_service_id.strip()
         ):
             raise ExecutionRequestError("expected_service_id must be a nonempty string")
-        self._ensure_base(normalized.base_sha)
-        headers = (
-            {"X-CodeFury-Service-ID": expected_service_id}
-            if expected_service_id is not None
-            else None
-        )
+        self._ensure_base(normalized.base_sha, expected_service_id)
+        headers = {"X-CodeFury-Service-ID": expected_service_id}
         try:
             response = self._request(
                 "POST",
@@ -295,13 +293,7 @@ class RemoteExecutor:
         expected_service_id: str | None = None,
     ) -> None:
         if expected_service_id is None:
-            health = self._request("GET", "/health")
-            try:
-                expected_service_id = health.json()["service_id"]
-            except (ValueError, KeyError, TypeError) as exc:
-                raise RemoteExecutionError(
-                    "Worker Service returned an invalid health identity"
-                ) from exc
+            expected_service_id = self._discover_service_id()
         if not isinstance(expected_service_id, str) or not expected_service_id.strip():
             raise RemoteExecutionError(
                 "Worker Service returned an invalid health identity"
@@ -322,6 +314,20 @@ class RemoteExecutor:
         if self._owns_client:
             self._client.close()
 
+    def _discover_service_id(self) -> str:
+        health = self._request("GET", "/health")
+        try:
+            service_id = health.json()["service_id"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RemoteExecutionError(
+                "Worker Service returned an invalid health identity"
+            ) from exc
+        if not isinstance(service_id, str) or not service_id.strip():
+            raise RemoteExecutionError(
+                "Worker Service returned an invalid health identity"
+            )
+        return service_id
+
     def _normalize_request(self, request: ExecutionRequest) -> ExecutionRequest:
         if not isinstance(request, ExecutionRequest):
             raise ExecutionRequestError("request must be an ExecutionRequest")
@@ -340,11 +346,12 @@ class RemoteExecutor:
                 )
         return replace(request, repo_id=self.repo_id)
 
-    def _ensure_base(self, base_sha: str) -> None:
+    def _ensure_base(self, base_sha: str, expected_service_id: str) -> None:
         """Synchronize an exact base commit before submitting execution work."""
         with self._base_sync_lock:
             path = f"/bases/{base_sha}"
-            response = self._request("GET", path)
+            headers = {"X-CodeFury-Service-ID": expected_service_id}
+            response = self._request("GET", path, headers=headers)
             present = self._base_presence(response)
             if not present:
                 bundle = create_base_git_bundle(self.worktrees.repo_root, base_sha)
@@ -353,8 +360,9 @@ class RemoteExecutor:
                     path,
                     content=bundle,
                     content_type="application/vnd.git.bundle",
+                    headers=headers,
                 )
-                response = self._request("GET", path)
+                response = self._request("GET", path, headers=headers)
                 if not self._base_presence(response):
                     raise RemoteExecutionError(
                         f"Worker Service did not retain synchronized base {base_sha}"

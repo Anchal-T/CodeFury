@@ -671,12 +671,18 @@ def test_base_bundle_sync_uses_only_the_selected_remote_executor(
     worktrees = WorktreeManager(repo, tmp_path / "workspaces")
     request = replace(_request("selected-base-sync"), base_sha=worktrees.head_sha())
     seen: dict[str, list[str]] = {node.node_id: [] for node in _NODE_CONFIGS[:2]}
+    service_ids: dict[str, list[str | None]] = {
+        node.node_id: [] for node in _NODE_CONFIGS[:2]
+    }
     base_present = {node.node_id: False for node in _NODE_CONFIGS[:2]}
     uploaded_bundles: dict[str, bytes] = {}
 
     def remote(node: WorkerNodeConfig) -> RemoteExecutor:
         def handle(http_request: httpx.Request) -> httpx.Response:
             seen[node.node_id].append(f"{http_request.method} {http_request.url.path}")
+            service_ids[node.node_id].append(
+                http_request.headers.get("X-CodeFury-Service-ID")
+            )
             if http_request.method == "GET" and http_request.url.path.startswith(
                 "/bases/"
             ):
@@ -741,6 +747,7 @@ def test_base_bundle_sync_uses_only_the_selected_remote_executor(
             f"GET /bases/{request.base_sha}",
             "POST /executions",
         ]
+        assert service_ids["worker-b"] == ["service-worker-b"] * 4
         assert base_present["worker-b"] is True
         assert uploaded_bundles["worker-b"]
         assert "worker-a" not in uploaded_bundles
