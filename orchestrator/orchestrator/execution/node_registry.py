@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import Lock
 from urllib.parse import urlsplit
@@ -14,6 +15,8 @@ from orchestrator.config_models import (
     WorkerNodeConfig,
     canonical_worker_endpoint_key,
 )
+
+_MAX_CONCURRENT_PROBES = 8
 
 
 @dataclass(frozen=True)
@@ -65,8 +68,16 @@ class NodeRegistry:
         self._lock = Lock()
 
     def probe(self) -> list[WorkerNodeStatus]:
-        """Probe all configured nodes in config order."""
-        return [self.probe_node(node.node_id) for node in self._nodes]
+        """Probe configured nodes concurrently and return results in config order."""
+        if len(self._nodes) < 2:
+            return [self.probe_node(node.node_id) for node in self._nodes]
+
+        with ThreadPoolExecutor(
+            max_workers=min(len(self._nodes), _MAX_CONCURRENT_PROBES)
+        ) as executor:
+            return list(
+                executor.map(self.probe_node, (node.node_id for node in self._nodes))
+            )
 
     def probe_node(self, node_id: str) -> WorkerNodeStatus:
         """Probe one configured node without scanning the rest of the fleet."""
