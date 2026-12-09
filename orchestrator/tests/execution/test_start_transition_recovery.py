@@ -115,7 +115,9 @@ def test_worker_service_returns_503_for_persistently_queued_start_failure(
     try:
         with TestClient(create_app(executor, executor.worktrees)) as client:
             accepted = client.post(
-                "/executions", json=execution_request_to_json(request)
+                "/executions",
+                json=execution_request_to_json(request),
+                headers={"X-CodeFury-Service-ID": executor.service_id},
             )
             assert accepted.status_code == 202
             execution_id = accepted.json()["execution_id"]

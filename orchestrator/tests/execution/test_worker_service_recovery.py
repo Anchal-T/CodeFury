@@ -81,7 +81,11 @@ def test_completed_result_and_bundle_survive_service_restart(
     }
     with TestClient(create_app(first_executor, worktrees)) as client:
         assert client.get("/health").json() == health
-        accepted = client.post("/executions", json=execution_request_to_json(request))
+        accepted = client.post(
+            "/executions",
+            json=execution_request_to_json(request),
+            headers={"X-CodeFury-Service-ID": first_store.service_id},
+        )
         assert accepted.status_code == 202
         execution_id = accepted.json()["execution_id"]
         for _ in range(500):

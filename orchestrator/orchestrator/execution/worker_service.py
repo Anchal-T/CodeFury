@@ -68,7 +68,7 @@ class _WorkerService:
         *,
         expected_service_id: str | None = None,
     ) -> ExecutionHandle:
-        if expected_service_id is not None and expected_service_id != self.service_id:
+        if expected_service_id != self.service_id:
             raise HTTPException(
                 status_code=409,
                 detail="Worker Service identity does not match the expected service",

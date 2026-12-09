@@ -208,7 +208,9 @@ def test_execution_finalizer_failure_is_unknown_and_worker_http_returns_503(
     try:
         with TestClient(create_app(executor, worktrees)) as client:
             accepted = client.post(
-                "/executions", json=execution_request_to_json(request)
+                "/executions",
+                json=execution_request_to_json(request),
+                headers={"X-CodeFury-Service-ID": executor.service_id},
             )
             assert accepted.status_code == 202
             handle = ExecutionHandle(accepted.json()["execution_id"])

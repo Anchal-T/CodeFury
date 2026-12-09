@@ -58,6 +58,11 @@ def make_service(
     return executor, worktrees
 
 
+def _service_headers(client: TestClient) -> dict[str, str]:
+    service_id = client.get("/health").json()["service_id"]
+    return {"X-CodeFury-Service-ID": service_id}
+
+
 def wait_for_terminal(client: TestClient, execution_id: str) -> dict[str, str]:
     for _ in range(500):
         response = client.get(f"/executions/{execution_id}")
@@ -132,7 +137,9 @@ def test_status_reports_queued_running_and_succeeded(
                 "active_executions": 0,
             }
             first = client.post(
-                "/executions", json=execution_request_to_json(first_request)
+                "/executions",
+                json=execution_request_to_json(first_request),
+                headers=_service_headers(client),
             )
             first_id = first.json()["execution_id"]
             assert started.wait(timeout=5)
@@ -140,7 +147,9 @@ def test_status_reports_queued_running_and_succeeded(
             assert client.get("/health").json()["active_executions"] == 1
 
             second = client.post(
-                "/executions", json=execution_request_to_json(second_request)
+                "/executions",
+                json=execution_request_to_json(second_request),
+                headers=_service_headers(client),
             )
             second_id = second.json()["execution_id"]
             assert client.get(f"/executions/{second_id}").json()["state"] == "queued"
@@ -191,7 +200,11 @@ def test_endpoints_return_status_result_and_bundle(
             "capacity_slots": 3,
             "active_executions": 0,
         }
-        accepted = client.post("/executions", json=execution_request_to_json(request))
+        accepted = client.post(
+            "/executions",
+            json=execution_request_to_json(request),
+            headers=_service_headers(client),
+        )
         assert accepted.status_code == 202
         execution_id = accepted.json()["execution_id"]
         assert accepted.json()["state"] in {"queued", "running", "succeeded"}
@@ -228,8 +241,13 @@ def test_service_identity_precondition_rejects_before_execution_submit(
                 json=execution_request_to_json(request),
                 headers={"X-CodeFury-Service-ID": "stale-service-id"},
             )
+            missing_identity = client.post(
+                "/executions", json=execution_request_to_json(request)
+            )
         assert response.status_code == 409
         assert "identity" in response.json()["detail"]
+        assert missing_identity.status_code == 409
+        assert "identity" in missing_identity.json()["detail"]
         assert executor.active_executions == 0
         assert runner.calls == 0
     finally:
@@ -445,12 +463,24 @@ def test_duplicate_submission_reuses_execution_and_rejects_changed_request(
     app = create_app(executor, worktrees)
 
     with TestClient(app) as client:
-        first = client.post("/executions", json=execution_request_to_json(request))
-        second = client.post("/executions", json=execution_request_to_json(request))
+        first = client.post(
+            "/executions",
+            json=execution_request_to_json(request),
+            headers=_service_headers(client),
+        )
+        second = client.post(
+            "/executions",
+            json=execution_request_to_json(request),
+            headers=_service_headers(client),
+        )
         changed = replace(
             request, test_command=(python_bin, "-c", "raise SystemExit(1)")
         )
-        conflict = client.post("/executions", json=execution_request_to_json(changed))
+        conflict = client.post(
+            "/executions",
+            json=execution_request_to_json(changed),
+            headers=_service_headers(client),
+        )
         assert first.status_code == second.status_code == 202
         assert first.json()["execution_id"] == second.json()["execution_id"]
         assert conflict.status_code == 409
@@ -496,7 +526,9 @@ def test_review_identity_missing_execution_and_idempotent_decision(
                 client=client,
             )
             accepted = client.post(
-                "/executions", json=execution_request_to_json(request)
+                "/executions",
+                json=execution_request_to_json(request),
+                headers={"X-CodeFury-Service-ID": service_id},
             )
             assert accepted.status_code == 202
             execution_id = accepted.json()["execution_id"]
