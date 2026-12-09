@@ -53,6 +53,7 @@ def test_explicit_values_load_from_fixture(tmp_path: Path) -> None:
         "paths:\n"
         "  db: ./custom.db\n"
         "  execution_db: ./worker-executions.db\n"
+        "  assignment_db: ./worker-assignments.db\n"
         "  workspaces: ./ws\n"
         "retries:\n"
         "  max_worker_retries: 1\n",
@@ -63,6 +64,7 @@ def test_explicit_values_load_from_fixture(tmp_path: Path) -> None:
     assert config.execution.worker_timeout_s == 60.0
     assert config.paths.db == Path("./custom.db")
     assert config.paths.execution_db == Path("./worker-executions.db")
+    assert config.paths.assignment_db == Path("./worker-assignments.db")
     assert config.paths.workspaces == Path("./ws")
     assert config.retries.max_worker_retries == 1
 
@@ -74,6 +76,7 @@ def test_missing_file_falls_back_to_defaults() -> None:
     assert config.execution.test_command == DEFAULT_TEST_COMMAND
     assert config.paths.db == Path("./data/orchestrator.db")
     assert config.paths.execution_db == Path("./data/worker-executions.db")
+    assert config.paths.assignment_db == Path("./data/worker-assignments.db")
     assert config.paths.logs == Path("./logs")
     assert config.budgets.worker_tokens == 50000
     assert config.budgets.manager_tokens == 150000
@@ -506,6 +509,11 @@ def test_node_health_timeout_must_be_positive_finite(
             "nodes:\n    - id: worker-a\n      url: http://127.0.0.1:8000\n"
             "    - id: worker-a\n      url: http://127.0.0.1:8001",
             "duplicate node ID",
+        ),
+        (
+            "nodes:\n    - id: worker-a\n      url: http://localhost:8000\n"
+            "    - id: worker-b\n      url: http://127.0.0.1:8000/",
+            "duplicate endpoint",
         ),
     ],
 )

@@ -359,6 +359,42 @@ def test_review_authorization_is_immutable_and_carries_previous_commit_sha(
             store.reserve_or_get(_request(attempt=3), [_node("worker-a")], "process")
 
 
+def test_review_outbox_is_durable_idempotent_and_acknowledged(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "assignments.db"
+    store = AssignmentStore(path)
+    assignment = store.reserve_or_get(_request(), [_node("worker-a")], "process")
+    store.set_state(assignment.execution_id, "succeeded", _result())
+
+    store.resolve_review("repo-1", "task-1", 1, retry=True)
+    pending = store.pending_review("repo-1", "task-1", 1)
+    assert pending is not None
+    assert (pending.retry, pending.node_id, pending.service_id) == (
+        True,
+        "worker-a",
+        "service-worker-a",
+    )
+    store.resolve_review("repo-1", "task-1", 1, retry=True)
+    assert store.pending_reviews() == [pending]
+    with pytest.raises(RuntimeError, match="conflicts"):
+        store.resolve_review("repo-1", "task-1", 1, retry=False)
+    store.close()
+
+    with AssignmentStore(path) as reopened:
+        assert reopened.pending_review("repo-1", "task-1", 1) == pending
+        assert reopened.mark_review_delivered("repo-1", "task-1", 1) is True
+        assert reopened.mark_review_delivered("repo-1", "task-1", 1) is False
+        assert reopened.pending_reviews() == []
+        # Replaying the already durable decision must not recreate a delivered item.
+        reopened.resolve_review("repo-1", "task-1", 1, retry=True)
+        assert reopened.pending_reviews() == []
+        assert reopened.retry_context("repo-1", "task-1", 2) == (
+            True,
+            "b" * 40,
+        )
+
+
 def test_no_retry_review_blocks_next_attempt_but_keeps_terminal_sha(
     tmp_path: Path,
 ) -> None:

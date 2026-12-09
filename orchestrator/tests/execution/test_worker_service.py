@@ -207,6 +207,30 @@ def test_endpoints_return_status_result_and_bundle(
     assert runner.calls == 1
 
 
+def test_service_identity_precondition_rejects_before_execution_submit(
+    git_repo: Path,
+) -> None:
+    runner = FakeRunner()
+    executor, worktrees = make_service(git_repo, runner)
+    request = replace(make_request(worktrees), repo_id="trusted-repo")
+
+    try:
+        with TestClient(
+            create_app(executor, worktrees, service_id="current-service-id")
+        ) as client:
+            response = client.post(
+                "/executions",
+                json=execution_request_to_json(request),
+                headers={"X-CodeFury-Service-ID": "stale-service-id"},
+            )
+        assert response.status_code == 409
+        assert "identity" in response.json()["detail"]
+        assert executor.active_executions == 0
+        assert runner.calls == 0
+    finally:
+        executor.shutdown()
+
+
 def test_remote_executor_synchronizes_a_base_missing_from_the_service(
     git_repo: Path, tmp_path: Path, python_bin: str
 ) -> None:

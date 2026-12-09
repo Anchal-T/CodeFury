@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
@@ -62,7 +62,17 @@ class _WorkerService:
         self._requests: dict[str, Any] = {}
         self._bundles: dict[str, bytes] = {}
 
-    def submit(self, payload: dict[str, Any]) -> ExecutionHandle:
+    def submit(
+        self,
+        payload: dict[str, Any],
+        *,
+        expected_service_id: str | None = None,
+    ) -> ExecutionHandle:
+        if expected_service_id is not None and expected_service_id != self.service_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Worker Service identity does not match the expected service",
+            )
         try:
             request = execution_request_from_json(payload)
         except (KeyError, TypeError, ValueError) as exc:
@@ -205,8 +215,13 @@ def create_app(
         return Response(status_code=204)
 
     @app.post("/executions", status_code=202)
-    def submit_execution(payload: dict[str, Any]) -> dict[str, str]:
-        handle = service.submit(payload)
+    def submit_execution(
+        payload: dict[str, Any],
+        expected_service_id: str | None = Header(
+            default=None, alias="X-CodeFury-Service-ID"
+        ),
+    ) -> dict[str, str]:
+        handle = service.submit(payload, expected_service_id=expected_service_id)
         try:
             state = executor.status(handle)
         except ExecutionOutcomeUnknownError:

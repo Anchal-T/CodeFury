@@ -6,6 +6,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 DEFAULT_WORKER_COMMAND = ["zcode"]
 DEFAULT_HARNESS = "cli"
@@ -30,6 +31,21 @@ class DockerRuntimeConfig:
 class WorkerNodeConfig:
     node_id: str
     base_url: str
+
+
+def canonical_worker_endpoint_key(base_url: str) -> tuple[str, str, int]:
+    """Return the canonical origin key for a loopback Worker Service URL."""
+    parsed = urlsplit(base_url)
+    hostname = parsed.hostname
+    if hostname is None:
+        raise ValueError("worker node URL must include a hostname")
+    hostname = hostname.lower()
+    if hostname == "localhost":
+        hostname = "127.0.0.1"
+    port = parsed.port
+    if port is None:
+        port = 80 if parsed.scheme.lower() == "http" else 443
+    return parsed.scheme.lower(), hostname, port
 
 
 @dataclass
@@ -63,6 +79,7 @@ class PathsConfig:
     domains: Path = Path("./domains")
     db: Path = Path("./data/orchestrator.db")
     execution_db: Path = Path("./data/worker-executions.db")
+    assignment_db: Path = Path("./data/worker-assignments.db")
     logs: Path = Path("./logs")
 
 

@@ -83,6 +83,15 @@ def test_non_json_response_is_offline() -> None:
     assert status.online is False
 
 
+def test_registry_rejects_duplicate_canonical_worker_endpoints() -> None:
+    nodes = [
+        WorkerNodeConfig("worker-a", "http://localhost:8765"),
+        WorkerNodeConfig("worker-b", "http://127.0.0.1:8765/"),
+    ]
+    with pytest.raises(ValueError, match="share the same endpoint"):
+        NodeRegistry(nodes)
+
+
 def test_registry_rejects_other_ipv4_loopback_addresses() -> None:
     node = WorkerNodeConfig("worker-a", "http://127.0.0.2:8765")
     with pytest.raises(ValueError, match="loopback host"):
@@ -98,6 +107,26 @@ def test_unexpected_probe_errors_are_not_silenced() -> None:
     with _client(handler) as client:
         with pytest.raises(RuntimeError, match="unexpected test failure"):
             NodeRegistry([node], client=client).probe()
+
+
+def test_probe_node_checks_only_the_requested_worker() -> None:
+    nodes = [
+        WorkerNodeConfig("worker-a", "http://127.0.0.1:8765"),
+        WorkerNodeConfig("worker-b", "http://127.0.0.1:8766"),
+    ]
+    probed_ports: list[int | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        probed_ports.append(request.url.port)
+        return httpx.Response(200, json=_healthy_payload())
+
+    with _client(handler) as client:
+        registry = NodeRegistry(nodes, client=client)
+        status = registry.probe_node("worker-b")
+
+    assert status.node_id == "worker-b"
+    assert status.online is True
+    assert probed_ports == [8766]
 
 
 def test_service_id_must_remain_stable_between_probes() -> None:

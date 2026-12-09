@@ -31,7 +31,12 @@ from orchestrator.execution.serialization import (
     execution_result_to_json,
 )
 
-__all__ = ["AssignmentStore", "NoCapacityError", "StoredAssignment"]
+__all__ = [
+    "AssignmentStore",
+    "NoCapacityError",
+    "PendingReviewDelivery",
+    "StoredAssignment",
+]
 
 _NONTERMINAL_STATES = ("reserved", "unknown", "queued", "running")
 _ALLOWED_STATES = frozenset((*_NONTERMINAL_STATES, *TERMINAL_STATES))
@@ -52,6 +57,18 @@ class StoredAssignment:
     updated_at: str
     started_at: str | None
     completed_at: str | None
+
+
+@dataclass(frozen=True)
+class PendingReviewDelivery:
+    repo_id: str
+    task_id: str
+    attempt: int
+    retry: bool
+    node_id: str
+    base_url: str
+    service_id: str
+    created_at: str
 
 
 class AssignmentStore:
@@ -117,6 +134,17 @@ class AssignmentStore:
             BEGIN
                 SELECT RAISE(ABORT, 'assignment review decision is immutable');
             END;
+            CREATE TABLE IF NOT EXISTS pending_assignment_reviews (
+                repo_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                attempt INTEGER NOT NULL,
+                retry INTEGER NOT NULL CHECK (retry IN (0, 1)),
+                node_id TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                service_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(repo_id, task_id, attempt)
+            );
             """
         )
 
@@ -214,6 +242,55 @@ class AssignmentStore:
                 .fetchone()
             )
         return self._from_row(row) if row is not None else None
+
+    def get_existing(self, request: ExecutionRequest) -> StoredAssignment | None:
+        """Return a prior request assignment or reject changed inputs."""
+        _, request_hash = canonical_request(request)
+        assignment = self.get_for_request(
+            request.repo_id, request.task_id, request.attempt
+        )
+        if assignment is not None and assignment.request_hash != request_hash:
+            raise ExecutionConflictError(
+                "an assignment already exists for this repository, task, and "
+                "attempt with different inputs"
+            )
+        return assignment
+
+    def pending_review(
+        self, repo_id: str, task_id: str, attempt: int
+    ) -> PendingReviewDelivery | None:
+        with self._lock:
+            row = (
+                self._conn()
+                .execute(
+                    "SELECT * FROM pending_assignment_reviews "
+                    "WHERE repo_id=? AND task_id=? AND attempt=?",
+                    (repo_id, task_id, attempt),
+                )
+                .fetchone()
+            )
+        return _pending_review_from_row(row) if row is not None else None
+
+    def pending_reviews(self) -> list[PendingReviewDelivery]:
+        with self._lock:
+            rows = (
+                self._conn()
+                .execute(
+                    "SELECT * FROM pending_assignment_reviews "
+                    "ORDER BY created_at, repo_id, task_id, attempt"
+                )
+                .fetchall()
+            )
+        return [_pending_review_from_row(row) for row in rows]
+
+    def mark_review_delivered(self, repo_id: str, task_id: str, attempt: int) -> bool:
+        with self._transaction() as connection:
+            cursor = connection.execute(
+                "DELETE FROM pending_assignment_reviews "
+                "WHERE repo_id=? AND task_id=? AND attempt=?",
+                (repo_id, task_id, attempt),
+            )
+            return cursor.rowcount == 1
 
     def loads_by_node(self) -> dict[str, int]:
         with self._lock:
@@ -345,7 +422,8 @@ class AssignmentStore:
             raise TypeError("retry must be a boolean")
         with self._transaction() as connection:
             assignment = connection.execute(
-                "SELECT state, result_json FROM distributed_assignments "
+                "SELECT state, result_json, node_id, base_url, service_id "
+                "FROM distributed_assignments "
                 "WHERE repo_id=? AND task_id=? AND attempt=?",
                 (repo_id, task_id, attempt),
             ).fetchone()
@@ -374,6 +452,7 @@ class AssignmentStore:
                         "review decision conflicts with persisted decision"
                     )
                 return
+            now = self._utc_now()
             connection.execute(
                 "INSERT INTO assignment_reviews("
                 "repo_id, task_id, attempt, retry, previous_commit_sha, created_at) "
@@ -384,7 +463,22 @@ class AssignmentStore:
                     attempt,
                     int(retry),
                     previous_commit_sha,
-                    self._utc_now(),
+                    now,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO pending_assignment_reviews("
+                "repo_id, task_id, attempt, retry, node_id, base_url, service_id, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    repo_id,
+                    task_id,
+                    attempt,
+                    int(retry),
+                    assignment["node_id"],
+                    assignment["base_url"],
+                    assignment["service_id"],
+                    now,
                 ),
             )
 
@@ -477,6 +571,19 @@ class AssignmentStore:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+
+def _pending_review_from_row(row: sqlite3.Row) -> PendingReviewDelivery:
+    return PendingReviewDelivery(
+        repo_id=row["repo_id"],
+        task_id=row["task_id"],
+        attempt=row["attempt"],
+        retry=bool(row["retry"]),
+        node_id=row["node_id"],
+        base_url=row["base_url"],
+        service_id=row["service_id"],
+        created_at=row["created_at"],
+    )
 
 
 def _json_dumps(payload: dict) -> str:

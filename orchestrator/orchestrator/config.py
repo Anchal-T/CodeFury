@@ -36,6 +36,7 @@ from orchestrator.config_models import (
     RetryConfig,
     RuntimeKind,
     WorkerNodeConfig,
+    canonical_worker_endpoint_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -108,6 +109,7 @@ def _worker_nodes(value: object) -> list[WorkerNodeConfig]:
 
     nodes: list[WorkerNodeConfig] = []
     node_ids: set[str] = set()
+    endpoint_ids: dict[tuple[str, str, int], str] = {}
     for index, raw in enumerate(value):
         if not isinstance(raw, dict):
             raise ValueError(f"execution.nodes[{index}] must be a mapping")
@@ -122,8 +124,15 @@ def _worker_nodes(value: object) -> list[WorkerNodeConfig]:
         if node_id in node_ids:
             raise ValueError(f"execution.nodes contains duplicate node ID {node_id!r}")
         _validate_worker_node_url(url, node_id)
+        endpoint_key = canonical_worker_endpoint_key(url)
+        if endpoint_key in endpoint_ids:
+            raise ValueError(
+                "execution.nodes contains duplicate endpoint for node IDs "
+                f"{endpoint_ids[endpoint_key]!r} and {node_id!r}"
+            )
         nodes.append(WorkerNodeConfig(node_id=node_id, base_url=url.rstrip("/")))
         node_ids.add(node_id)
+        endpoint_ids[endpoint_key] = node_id
     return nodes
 
 
@@ -230,6 +239,9 @@ def load_config(path: Path | None = None) -> Config:
             domains=Path(paths_raw.get("domains", PathsConfig.domains)),
             db=Path(paths_raw.get("db", PathsConfig.db)),
             execution_db=Path(paths_raw.get("execution_db", PathsConfig.execution_db)),
+            assignment_db=Path(
+                paths_raw.get("assignment_db", PathsConfig.assignment_db)
+            ),
             logs=Path(paths_raw.get("logs", PathsConfig.logs)),
         ),
         execution=ExecutionConfig(

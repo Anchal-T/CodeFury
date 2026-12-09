@@ -26,13 +26,13 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/eval/source.py` — read-only (SQLite mode=ro) snapshot of a past run: level-0 tasks + latest reports; task selection with id/limit filters.
 - `orchestrator/orchestrator/eval/replay.py` — EvalRunner: re-dispatches tasks through the Executor-backed pipeline into namespaced worktrees; no merging; releases review reservations and removes only the worktrees it created (an unowned leftover is kept and surfaced as a blocker); per-task ReplayResult.
 - `orchestrator/orchestrator/eval/compare.py` — old-vs-new comparison: per-task pass/token table, aggregate pass rates and token burn, console render + JSON export.
-- `orchestrator/orchestrator/main.py` — CLI entrypoint (run/manage/lead/status/logs/recall/reindex/eval); builds the configured local or remote Executor for run/manage/lead and passes it into graph workers.
+- `orchestrator/orchestrator/main.py` — CLI entrypoint (run/manage/lead/status/logs/recall/reindex/eval); builds the configured local, remote, or distributed Executor for run/manage/lead with config-relative paths.
 - `orchestrator/orchestrator/cli_status.py` — read-only CLI helpers: task-tree renderer (orphan-safe, token display) and JSONL tailing (newest-run pick, last-N print, partial-line-safe follow loop).
 - `orchestrator/tests/test_cli_status.py` — tree rendering, newest-file selection, tail printing, follow-loop partial-line holdback tests.
 - `orchestrator/orchestrator/cli_epic.py` — Phase 4 epic CLI commands (start/approve): epic planning, duplicate-id rejection, approved-leads resume with one shared configured Executor, pending_approval gate.
 - `orchestrator/orchestrator/__main__.py` — enables `python -m orchestrator`.
-- `orchestrator/orchestrator/config.py` — config loader and validation for durable DB paths, remote recovery/backoff, local/remote/distributed Executors, static loopback worker nodes, process/Docker runtime, harness, resource limits, retries, and budgets.
-- `orchestrator/orchestrator/config_models.py` — typed configuration for durable execution storage, remote reconnect settings, static worker nodes, runtimes, and execution limits.
+- `orchestrator/orchestrator/config.py` — config loader and validation for durable DB paths, remote recovery/backoff, local/remote/distributed Executors, static loopback worker nodes with duplicate endpoint rejection, process/Docker runtime, harness, resource limits, retries, and budgets.
+- `orchestrator/orchestrator/config_models.py` — typed configuration for durable execution/assignment storage, remote reconnect settings, static worker nodes, canonical endpoint keys, runtimes, and execution limits.
 - `orchestrator/orchestrator/prompts.py` — builds the worker prompt from a Task contract, prepending the latest Tier-1 knowledge section and (on retries, Phase 10) the previous-attempt feedback block.
 - `orchestrator/orchestrator/contracts.py` — Task/Report pydantic models (incl. pending_approval status), the only objects crossing levels; Report includes reviewed commit SHA and critic warnings.
 - `orchestrator/orchestrator/logging_setup.py` — thread-safe JSONL RunLogger; setup_logging opens logs/run_<UTC ts>.jsonl per invocation.
@@ -59,7 +59,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/runner.py` — harness contract layer (Phase 9): Runner protocol, RunnerResult (incl. runner-reported tokens_used), agent-CLI TOKENS_USED convention, and the config→runner factory with an extensible harness registry.
 - `orchestrator/orchestrator/execution/cli_runner.py` — built-in agent-CLI harness adapter: cross-platform worker subprocess wrapper (injectable worker_command, {prompt} injection, psutil tree-kill on timeout, token attribution from output); ZCodeRunner kept as alias.
 - `orchestrator/orchestrator/execution/merge_errors.py` — MergeConflictError and git conflict-output parsing (split from worktree_manager.py).
-- `orchestrator/orchestrator/execution/build_executor.py` — selects LocalExecutor or RemoteExecutor and builds the configured service runtime for local execution.
+- `orchestrator/orchestrator/execution/build_executor.py` — selects LocalExecutor, RemoteExecutor, or DistributedExecutor from config and resolves the assignment DB against the config directory.
 - `orchestrator/orchestrator/execution/worktree_manager.py` — manages pinned worktrees, resolves Git object stores for read-only container access, commits changes, verifies merge tips, and reports conflicts.
 - `orchestrator/orchestrator/execution/tests_runner.py` — runs test commands inside worktrees (list-form, shell=False) and returns pass, timeout, output, and exit-code data.
 - `orchestrator/orchestrator/execution/serialization.py` — converts the existing ExecutionRequest and ExecutionResult contracts to/from JSON.
@@ -75,11 +75,12 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/base_git_bundle.py` — creates and verifies self-contained Git bundles to synchronize exact base commits to the Worker Service.
 - `orchestrator/orchestrator/execution/git_bundle.py` — creates and verifies container-result and reviewed-worker bundles, including trusted service commits.
 - `orchestrator/orchestrator/execution/git_bundle_utils.py` — shared Git bundle errors, revision validation, ancestry checks, and subprocess helpers.
-- `orchestrator/orchestrator/execution/remote_executor.py` — HTTP Executor client with base synchronization, bounded reconnect polling, explicit unknown outcomes, and verified result import.
-- `orchestrator/orchestrator/execution/worker_service.py` — FastAPI base-sync/execution endpoints and compatible health metadata for durable Worker Service identity, runtime, capacity, and active work.
-- `orchestrator/orchestrator/execution/node_registry.py` — static loopback Worker Node registry with validated health, stable service identity, runtime capabilities, and capacity snapshots.
+- `orchestrator/orchestrator/execution/remote_executor.py` — HTTP Executor client with base synchronization, expected service-identity POST preconditions, bounded reconnect polling, explicit unknown outcomes, in-memory handle reattachment, and verified result import.
+- `orchestrator/orchestrator/execution/distributed_executor.py` — durable coordinator routing that pins operations to one loopback Worker Service, syncs reviewed commit tips as retry bases, enforces expected service identity on submit, lets known handles use bounded reconnects, retains capacity through terminal-result storage, and retries Manager review delivery through an outbox.
+- `orchestrator/orchestrator/execution/worker_service.py` — FastAPI base-sync/execution endpoints, submit-time expected service-identity checks, and health metadata for durable identity, runtime, capacity, and active work.
+- `orchestrator/orchestrator/execution/node_registry.py` — static loopback Worker Node registry with duplicate canonical endpoint rejection, validated health, stable service identity, runtime capabilities, and capacity snapshots.
 - `orchestrator/orchestrator/execution/scheduler.py` — deterministic lowest-relative-utilization selection with runtime, capacity, live-load, and durable-reservation filters.
-- `orchestrator/orchestrator/execution/assignment_store.py` — SQLite-backed coordinator assignments, atomic capacity reservations, immutable remote handles, terminal results, and Manager retry context.
+- `orchestrator/orchestrator/execution/assignment_store.py` — SQLite-backed coordinator assignments, atomic capacity reservations, immutable remote handles/results/review decisions, pending review-delivery outbox, and Manager retry context.
 - `orchestrator/orchestrator/execution/execution_store.py` — exclusive single-service SQLite store facade with WAL, stable service identity, transaction handling, and lifecycle operations.
 - `orchestrator/orchestrator/execution/execution_store_models.py` — stored execution/reservation models and canonical immutable request hashing.
 - `orchestrator/orchestrator/execution/execution_store_schema.py` — SQLite schema creation and lightweight execution timestamp migration.
@@ -100,18 +101,20 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_local_executor_lifecycle.py` — local executor lifecycle tests: idempotency, cancellation, workspace collisions, review-authorized retries, invalid requests.
 - `orchestrator/tests/execution/local_executor_support.py` — shared FakeRunner, git helper, and request builder for the LocalExecutor tests.
 - `orchestrator/tests/execution/test_merge_errors.py` — conflicted-file parsing and MergeConflictError shape.
-- `orchestrator/tests/execution/test_build_executor.py` — local/remote executor factory wiring from config.
+- `orchestrator/tests/execution/test_build_executor.py` — local/remote/distributed executor factory wiring and config-relative assignment DB resolution.
 - `orchestrator/tests/execution/test_serialization.py` — JSON round-trips for ExecutionRequest and ExecutionResult.
-- `orchestrator/tests/execution/test_worker_service.py` — API/base-commit synchronization, terminal-result idempotency, duplicate submissions, lost-response retry, and health/capacity reporting tests.
+- `orchestrator/tests/execution/test_worker_service.py` — API/base-commit synchronization, submit-time service-identity preconditions, terminal-result idempotency, duplicate submissions, lost-response retry, and health/capacity reporting tests.
 - `orchestrator/tests/execution/test_worker_service_recovery.py` — service-restart retrieval of persisted execution results, Git bundles, and stable health identity.
-- `orchestrator/tests/execution/test_node_registry.py` — static node health discovery, malformed/offline node handling, loopback validation, and service identity checks.
+- `orchestrator/tests/execution/test_node_registry.py` — static node health discovery, targeted probes, duplicate canonical endpoint rejection, malformed/offline handling, loopback validation, and service identity checks.
 - `orchestrator/tests/execution/test_scheduler.py` — runtime/capacity filtering, utilization ordering, and deterministic tie-break tests.
-- `orchestrator/tests/execution/test_assignment_store.py` — durable assignment identity/results, concurrent slot reservations, unknown blocking, safe unsubmitted release, and immutable retry-review tests.
+- `orchestrator/tests/execution/test_assignment_store.py` — durable assignment identity/results, concurrent slot reservations, unknown blocking, safe unsubmitted release, immutable retry-review decisions, and durable outbox acknowledgment tests.
 - `orchestrator/tests/execution/test_execution_store.py` — SQLite concurrent idempotence/hash conflicts, stable service ID, exclusive ownership, and persisted review authorization.
 - `orchestrator/tests/execution/test_durable_lifecycle.py` — queued resume, interrupted-running failure, FINALIZING promotion/validation, and cleanup-pending reservation tests.
 - `orchestrator/tests/execution/test_execution_unknown_outcome.py` — cancellation transition races, execution/cancellation finalizer failures, same-handle unknown outcomes, and Worker Service HTTP 503 coverage.
 - `orchestrator/tests/execution/test_start_transition_recovery.py` — transient/persistent/unreadable durable start-write failures, safe same-handle recovery, and no resubmission when durable state is running.
-- `orchestrator/tests/execution/test_remote_executor_recovery.py` — unknown-outcome handle retention and same-handle reconnect without resubmission.
+- `orchestrator/tests/execution/test_remote_executor_recovery.py` — unknown-outcome handle retention, transient-then-conflict POST safety, same-handle reconnect, and no-HTTP reattachment of request/retry context.
+- `orchestrator/tests/execution/test_distributed_executor.py` — node distribution/capacity, duplicate endpoint rejection, pinned recovery and submit-time identity checks, durable effective retry bases across restart, selected-node base-bundle upload/verification, review outbox behavior, and terminal-result handling.
+- `orchestrator/tests/execution/test_distributed_executor_e2e.py` — slow three-service/six-task loopback fan-out plus a two-service retry that syncs a failed attempt's commit and merges the successful retry.
 - `orchestrator/tests/execution/test_docker_recovery.py` — exact service-label cleanup and unrelated/mismatched container preservation tests.
 - `orchestrator/tests/execution/test_remote_executor_e2e.py` — separate Worker Service process executes a Manager task, transfers its commit bundle, and merges only passing work.
 - `orchestrator/tests/execution/test_git_bundle.py` — incoming base synchronization and trusted container-result bundle verification tests.
@@ -139,7 +142,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/domains/infra/repo_map.md` — infra domain knowledge (Domain Lead-maintained).
 - `orchestrator/tests/test_scaffold.py` — smoke test: all stub modules import.
 - `orchestrator/tests/test_contracts.py` — Task/Report contract tests: domain field, conflict-blocker convention.
-- `orchestrator/tests/test_config.py` — config loading: defaults, durable execution DB path, remote recovery/backoff settings, static distributed nodes, env override, budgets, and validation.
+- `orchestrator/tests/test_config.py` — config loading: defaults, durable execution DB path, remote recovery/backoff settings, static distributed nodes and duplicate endpoints, env override, budgets, and validation.
 - `orchestrator/tests/test_prompts.py` — worker prompt content tests.
 - `orchestrator/tests/test_main.py` — manage/lead/start/approve CLI tests, checkpoint resume, and safe refusal to overwrite an unowned worktree after a hard process stop.
 - `orchestrator/tests/graph/test_architect.py` — architect tests: epic planning gate, finalization, PROJECT_STATE appends, approved-leads resume.
