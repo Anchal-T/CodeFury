@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -11,6 +12,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from orchestrator.execution.base_git_bundle import create_base_git_bundle
 from orchestrator.execution.executor import (
     ExecutionConflictError,
     ExecutionHandle,
@@ -28,6 +30,7 @@ from orchestrator.execution.serialization import (
 from orchestrator.execution.worktree_manager import WorktreeManager
 
 _TERMINAL_STATES = {"succeeded", "failed", "timed_out", "cancelled"}
+_FULL_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 
 
 class RemoteExecutionError(RuntimeError):
@@ -75,6 +78,7 @@ class RemoteExecutor:
         )
         self._owns_client = client is None
         self._lock = Lock()
+        self._base_sync_lock = Lock()
         self._requests: dict[str, ExecutionRequest] = {}
         self._last_imported_tips: dict[str, str] = {}
         self._authorized_retries: dict[str, int] = {}
@@ -87,6 +91,7 @@ class RemoteExecutor:
 
     def submit(self, request: ExecutionRequest) -> ExecutionHandle:
         normalized = self._normalize_request(request)
+        self._ensure_base(normalized.base_sha)
         response = self._request(
             "POST", "/executions", json=execution_request_to_json(normalized)
         )
@@ -170,6 +175,8 @@ class RemoteExecutor:
     def _normalize_request(self, request: ExecutionRequest) -> ExecutionRequest:
         if not isinstance(request, ExecutionRequest):
             raise ExecutionRequestError("request must be an ExecutionRequest")
+        if not _FULL_SHA_RE.fullmatch(request.base_sha):
+            raise ExecutionRequestError("base_sha must be a full Git commit ID")
         if request.repo_id != self.repo_id:
             try:
                 request_root = Path(request.repo_id).expanduser().resolve(strict=True)
@@ -182,6 +189,39 @@ class RemoteExecutor:
                     f"unknown repository ID: {request.repo_id!r}"
                 )
         return replace(request, repo_id=self.repo_id)
+
+    def _ensure_base(self, base_sha: str) -> None:
+        """Synchronize an exact base commit before submitting execution work."""
+        with self._base_sync_lock:
+            path = f"/bases/{base_sha}"
+            response = self._request("GET", path)
+            present = self._base_presence(response)
+            if not present:
+                bundle = create_base_git_bundle(self.worktrees.repo_root, base_sha)
+                self._request(
+                    "PUT",
+                    path,
+                    content=bundle,
+                    content_type="application/vnd.git.bundle",
+                )
+                response = self._request("GET", path)
+                if not self._base_presence(response):
+                    raise RemoteExecutionError(
+                        f"Worker Service did not retain synchronized base {base_sha}"
+                    )
+
+    @staticmethod
+    def _base_presence(response: httpx.Response) -> bool:
+        try:
+            payload = response.json()
+            present = payload["present"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RemoteExecutionError(
+                "Worker Service returned an invalid base status"
+            ) from exc
+        if not isinstance(present, bool):
+            raise RemoteExecutionError("Worker Service returned an invalid base status")
+        return present
 
     def _get_result(self, handle: ExecutionHandle) -> ExecutionResult:
         response = self._request("GET", f"/executions/{handle.execution_id}/result")
@@ -236,12 +276,25 @@ class RemoteExecutor:
                 self._authorized_retries.pop(request.task_id, None)
 
     def _request(
-        self, method: str, path: str, *, json: dict | None = None
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict | None = None,
+        content: bytes | None = None,
+        content_type: str | None = None,
     ) -> httpx.Response:
         last_error: Exception | None = None
         for attempt in range(self.max_request_attempts):
             try:
-                response = self._client.request(method, path, json=json)
+                kwargs: dict[str, object] = {}
+                if json is not None:
+                    kwargs["json"] = json
+                if content is not None:
+                    kwargs["content"] = content
+                if content_type is not None:
+                    kwargs["headers"] = {"Content-Type": content_type}
+                response = self._client.request(method, path, **kwargs)
             except httpx.RequestError as exc:
                 last_error = exc
                 if attempt + 1 < self.max_request_attempts:

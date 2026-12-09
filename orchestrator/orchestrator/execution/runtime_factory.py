@@ -1,0 +1,22 @@
+"""Construct the configured execution runtime without changing Executor wiring."""
+
+from __future__ import annotations
+
+from orchestrator.config import ExecutionConfig
+from orchestrator.execution.docker_runtime import DockerRuntime
+from orchestrator.execution.process_runtime import ProcessRuntime
+from orchestrator.execution.runner import Runner
+
+
+def build_runtime(
+    execution: ExecutionConfig, *, runner: Runner
+) -> ProcessRuntime | DockerRuntime:
+    if execution.runtime == "process":
+        return ProcessRuntime()
+    if execution.runtime == "docker":
+        if not callable(getattr(runner, "build_args", None)):
+            raise ValueError(
+                "execution.runtime=docker requires a runner with build_args()"
+            )
+        return DockerRuntime(docker_config=execution.docker)
+    raise ValueError(f"unknown execution.runtime {execution.runtime!r}")

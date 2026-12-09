@@ -2,16 +2,103 @@
 
 from __future__ import annotations
 
-import subprocess
 import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-from orchestrator.execution.worktree_manager import GIT_TIMEOUT_S
+from orchestrator.execution.base_git_bundle import has_git_commit
+from orchestrator.execution.git_bundle_utils import (
+    GitBundleError,
+    _is_ancestor,
+    _require_git,
+    _run_git,
+    _validate_sha,
+)
 
 
-class GitBundleError(RuntimeError):
-    """Raised when a worker commit bundle cannot be safely verified/imported."""
+def import_execution_bundle(
+    repo_root: Path,
+    bundle_path: Path,
+    *,
+    base_sha: str,
+    expected_transfer_sha: str,
+    commit_message: str,
+) -> str:
+    """Verify one container transfer commit and create a trusted service commit."""
+    normalized_base = _validate_sha(base_sha, "base_sha")
+    normalized_tip = _validate_sha(expected_transfer_sha, "transfer_sha")
+    if not has_git_commit(repo_root, normalized_base):
+        raise GitBundleError(
+            f"requested base commit is not available: {normalized_base}"
+        )
+    if not bundle_path.is_file():
+        raise GitBundleError("container result bundle is missing")
+
+    incoming_ref = f"refs/orchestrator/incoming/result-{uuid4().hex}"
+    try:
+        _require_git(
+            [
+                "fetch",
+                "--no-tags",
+                str(bundle_path),
+                f"refs/codefury/transfer:{incoming_ref}",
+            ],
+            cwd=repo_root,
+            action="fetch container result bundle",
+        )
+        fetched_sha = _require_git(
+            ["rev-parse", "--verify", incoming_ref],
+            cwd=repo_root,
+            action="resolve container transfer commit",
+        ).strip()
+        if fetched_sha.lower() != normalized_tip:
+            raise GitBundleError(
+                f"container transfer mismatch: expected {normalized_tip}, got {fetched_sha}"
+            )
+        parents = _require_git(
+            ["rev-list", "--parents", "-n", "1", fetched_sha],
+            cwd=repo_root,
+            action="inspect container transfer parents",
+        ).split()
+        if len(parents) != 2 or parents[1].lower() != normalized_base:
+            raise GitBundleError(
+                "container transfer must be a single commit based directly on the requested SHA"
+            )
+        if not has_git_commit(repo_root, fetched_sha):
+            raise GitBundleError(
+                "container result bundle is missing required Git objects"
+            )
+
+        tree_sha = _require_git(
+            ["rev-parse", "--verify", f"{fetched_sha}^{{tree}}"],
+            cwd=repo_root,
+            action="resolve container result tree",
+        ).strip()
+        base_tree = _require_git(
+            ["rev-parse", "--verify", f"{normalized_base}^{{tree}}"],
+            cwd=repo_root,
+            action="resolve base tree",
+        ).strip()
+        if tree_sha.lower() == base_tree.lower():
+            return normalized_base
+        return _require_git(
+            [
+                "-c",
+                "user.name=CodeFury Worker Service",
+                "-c",
+                "user.email=worker-service@codefury.invalid",
+                "commit-tree",
+                tree_sha,
+                "-p",
+                normalized_base,
+                "-m",
+                commit_message,
+            ],
+            cwd=repo_root,
+            action="create trusted worker commit",
+        ).strip()
+    finally:
+        _run_git(["update-ref", "-d", incoming_ref], cwd=repo_root)
 
 
 def create_git_bundle(
@@ -138,33 +225,3 @@ def _set_reviewed_ref(
     _require_git(
         ["update-ref", ref, expected_sha], cwd=repo_root, action="create worker ref"
     )
-
-
-def _is_ancestor(repo_root: Path, ancestor: str, commit: str) -> bool:
-    proc = _run_git(["merge-base", "--is-ancestor", ancestor, commit], cwd=repo_root)
-    if proc.returncode not in (0, 1):
-        raise GitBundleError(
-            f"could not verify worker commit ancestry: {proc.stderr.strip()}"
-        )
-    return proc.returncode == 0
-
-
-def _require_git(args: list[str], *, cwd: Path, action: str) -> str:
-    proc = _run_git(args, cwd=cwd)
-    if proc.returncode != 0:
-        raise GitBundleError(f"git {action} failed: {proc.stderr.strip()}")
-    return proc.stdout
-
-
-def _run_git(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
-    try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=str(cwd),
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_S,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise GitBundleError(f"git {' '.join(args)} failed: {exc}") from exc

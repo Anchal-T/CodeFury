@@ -34,6 +34,14 @@ execution:
   remote_url: http://127.0.0.1:8765
   remote_request_timeout_s: 10
   remote_poll_interval_s: 0.25
+  # Select the service-side execution environment. Process mode preserves
+  # local execution; Worker Services may opt into Docker.
+  runtime: process
+  docker:
+    image: codefury-worker:dev
+    cpu_limit: 2
+    memory_limit_mb: 1024
+    network: none
   # Harness agnostic (Phase 9): `harness` picks the runner backend (cli is
   # the built-in adapter) and `worker_command` is its injectable argv.
   # Config here, or the WORKER_CMD env var (legacy ZCODE_CMD still works).

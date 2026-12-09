@@ -33,7 +33,7 @@ def _git(args: list[str], cwd: Path) -> str:
         ["git", *args], cwd=str(cwd), capture_output=True, text=True, shell=False
     )
     assert proc.returncode == 0, proc.stderr
-    return proc.stdout
+    return proc.stdout.strip()
 
 
 def make_request(

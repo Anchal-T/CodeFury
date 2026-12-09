@@ -1,0 +1,7 @@
+**
+!docker/
+!docker/worker.Dockerfile
+!docker/worker_runtime.py
+!orchestrator/
+!orchestrator/scripts/
+!orchestrator/scripts/fake_worker.py

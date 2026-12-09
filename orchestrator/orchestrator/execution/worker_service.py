@@ -7,11 +7,15 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
 from orchestrator.config import load_config
+from orchestrator.execution.base_git_bundle import (
+    has_git_commit,
+    import_base_git_bundle,
+)
 from orchestrator.execution.executor import (
     ExecutionConflictError,
     ExecutionHandle,
@@ -21,6 +25,7 @@ from orchestrator.execution.executor import (
 from orchestrator.execution.git_bundle import GitBundleError, create_git_bundle
 from orchestrator.execution.local_executor import LocalExecutor
 from orchestrator.execution.runner import build_runner
+from orchestrator.execution.runtime_factory import build_runtime
 from orchestrator.execution.serialization import (
     execution_request_from_json,
     execution_result_to_json,
@@ -39,6 +44,7 @@ class _WorkerService:
         self.executor = executor
         self.worktrees = worktrees
         self._lock = Lock()
+        self._base_lock = Lock()
         self._requests: dict[str, Any] = {}
         self._bundles: dict[str, bytes] = {}
 
@@ -49,6 +55,11 @@ class _WorkerService:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if request.repo_id != self.executor.repo_id:
             raise HTTPException(status_code=422, detail="unknown repository ID")
+        if not self.base_present(request.base_sha):
+            raise HTTPException(
+                status_code=409,
+                detail=f"base commit {request.base_sha} is not synchronized",
+            )
         try:
             handle = self.executor.submit(request)
         except ExecutionRequestError as exc:
@@ -58,6 +69,20 @@ class _WorkerService:
         with self._lock:
             self._requests[handle.execution_id] = request
         return handle
+
+    def base_present(self, base_sha: str) -> bool:
+        try:
+            with self._base_lock:
+                return has_git_commit(self.worktrees.repo_root, base_sha)
+        except GitBundleError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def import_base(self, base_sha: str, bundle: bytes) -> None:
+        try:
+            with self._base_lock:
+                import_base_git_bundle(self.worktrees.repo_root, bundle, base_sha)
+        except GitBundleError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     def request_for(self, execution_id: str):
         with self._lock:
@@ -114,6 +139,16 @@ def create_app(executor: LocalExecutor, worktrees: WorktreeManager) -> FastAPI:
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/bases/{base_sha}")
+    def base_status(base_sha: str) -> dict[str, bool]:
+        return {"present": service.base_present(base_sha)}
+
+    @app.put("/bases/{base_sha}", status_code=204)
+    async def upload_base(base_sha: str, request: Request) -> Response:
+        bundle = await request.body()
+        service.import_base(base_sha, bundle)
+        return Response(status_code=204)
 
     @app.post("/executions", status_code=202)
     def submit_execution(payload: dict[str, Any]) -> dict[str, str]:
@@ -178,9 +213,11 @@ def main() -> None:
     config = load_config(args.config)
     config_base = args.config.resolve().parent
     worktrees = WorktreeManager(repo_root, config_base / config.paths.workspaces)
+    runner = build_runner(config.execution)
     executor = LocalExecutor(
         worktrees=worktrees,
-        runner=build_runner(config.execution),
+        runner=runner,
+        runtime=build_runtime(config.execution, runner=runner),
         repo_id=args.repo_id,
         worker_timeout_s=config.execution.worker_timeout_s,
         max_workers=config.concurrency.max_workers,

@@ -15,7 +15,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from orchestrator.execution.merge_errors import MergeConflictError, parse_conflicted_files
+from orchestrator.execution.merge_errors import (
+    MergeConflictError,
+    parse_conflicted_files,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -132,18 +135,26 @@ class WorktreeManager:
                 branch = None
         return registered
 
-    def changed_files(self, worker_id: str) -> list[str]:
-        """Files the worker branch changed relative to where it was cut.
+    def changed_files(self, worker_id: str, base_sha: str | None = None) -> list[str]:
+        """Files the worker branch changed relative to its pinned base.
 
-        Anchored at the merge-base, so merges by other workers after this
-        branch was cut never pollute the diff. Empty when the branch has no
-        commits of its own (nothing was committed).
+        When no base is supplied, the merge-base with the current integration
+        HEAD preserves the original local-executor behavior.
         """
         branch = self.branch_name(worker_id)
-        base = self._require(
-            self._git(["merge-base", "HEAD", branch], cwd=self.repo_root),
-            "merge-base",
-        ).strip()
+        if base_sha is None:
+            base = self._require(
+                self._git(["merge-base", "HEAD", branch], cwd=self.repo_root),
+                "merge-base",
+            ).strip()
+        else:
+            self._require(
+                self._git(
+                    ["cat-file", "-e", f"{base_sha}^{{commit}}"], cwd=self.repo_root
+                ),
+                f"resolve commit {base_sha}",
+            )
+            base = base_sha
         if not base:
             return []
         output = self._require(
@@ -241,6 +252,32 @@ class WorktreeManager:
         branch = self.branch_name(worker_id)
         if self._git(["branch", "--list", branch], cwd=self.repo_root).stdout.strip():
             self._git(["branch", "-D", branch], cwd=self.repo_root)
+
+    def reset_to_commit(self, worker_id: str, base_sha: str, commit_sha: str) -> None:
+        """Materialize a verified commit in the reserved worktree and advance its branch."""
+        path = self.worktree_path(worker_id)
+        current = self._require(
+            self._git(["rev-parse", "HEAD"], cwd=path), "rev-parse HEAD"
+        ).strip()
+        if current.lower() != base_sha.lower():
+            raise RuntimeError(
+                f"worker worktree moved from requested base {base_sha} to {current}"
+            )
+        self._require(
+            self._git(
+                ["cat-file", "-e", f"{commit_sha}^{{commit}}"], cwd=self.repo_root
+            ),
+            f"resolve commit {commit_sha}",
+        )
+        self._require(
+            self._git(["reset", "--hard", commit_sha], cwd=path),
+            f"reset worktree to {commit_sha}",
+        )
+        actual = self.branch_tip(worker_id)
+        if actual.lower() != commit_sha.lower():
+            raise RuntimeError(
+                f"worker branch moved unexpectedly: expected {commit_sha}, got {actual}"
+            )
 
     def commit(self, worker_id: str, message: str) -> bool:
         """Stage and commit all changes in the worker's worktree.
