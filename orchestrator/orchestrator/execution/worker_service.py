@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -42,9 +43,20 @@ class ReviewRequest(BaseModel):
 
 
 class _WorkerService:
-    def __init__(self, executor: LocalExecutor, worktrees: WorktreeManager) -> None:
+    def __init__(
+        self,
+        executor: LocalExecutor,
+        worktrees: WorktreeManager,
+        *,
+        service_id: str,
+        supported_runtimes: Sequence[str],
+        capacity_slots: int,
+    ) -> None:
         self.executor = executor
         self.worktrees = worktrees
+        self.service_id = service_id
+        self.supported_runtimes = tuple(supported_runtimes)
+        self.capacity_slots = capacity_slots
         self._lock = Lock()
         self._base_lock = Lock()
         self._requests: dict[str, Any] = {}
@@ -146,15 +158,41 @@ class _WorkerService:
         return bundle
 
 
-def create_app(executor: LocalExecutor, worktrees: WorktreeManager) -> FastAPI:
+def create_app(
+    executor: LocalExecutor,
+    worktrees: WorktreeManager,
+    *,
+    service_id: str | None = None,
+    supported_runtimes: Sequence[str] | None = None,
+    capacity_slots: int | None = None,
+) -> FastAPI:
     """Build the Worker Service app around a service-owned LocalExecutor."""
-    service = _WorkerService(executor, worktrees)
+    runtime_name = type(executor.runtime).__name__.removesuffix("Runtime").lower()
+    service = _WorkerService(
+        executor,
+        worktrees,
+        service_id=service_id if service_id is not None else executor.service_id,
+        supported_runtimes=(
+            supported_runtimes
+            if supported_runtimes is not None
+            else (runtime_name or "process",)
+        ),
+        capacity_slots=(
+            capacity_slots if capacity_slots is not None else executor.max_workers
+        ),
+    )
     app = FastAPI(title="CodeFury Worker Service", version="0.1.0")
     app.state.worker_service = service
 
     @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "service_id": service.service_id,
+            "supported_runtimes": list(service.supported_runtimes),
+            "capacity_slots": service.capacity_slots,
+            "active_executions": executor.active_executions,
+        }
 
     @app.get("/bases/{base_sha}")
     def base_status(base_sha: str) -> dict[str, bool]:
@@ -254,7 +292,13 @@ def main() -> None:
         )
         try:
             uvicorn.run(
-                create_app(executor, worktrees),
+                create_app(
+                    executor,
+                    worktrees,
+                    service_id=execution_store.service_id,
+                    supported_runtimes=[config.execution.runtime],
+                    capacity_slots=config.concurrency.max_workers,
+                ),
                 host="127.0.0.1",
                 port=args.port,
                 log_level="info",

@@ -152,6 +152,13 @@ class ExecutionRegistry:
             self._raise_if_outcome_unknown(record)
             return record.state
 
+    def active_count(self) -> int:
+        """Return accepted executions that have not reached a terminal state."""
+        with self._lock:
+            return sum(
+                record.state in {"queued", "running"} for record in self._by_id.values()
+            )
+
     def request(self, handle: ExecutionHandle) -> ExecutionRequest:
         with self._lock:
             return self._record_for(handle).request

@@ -68,11 +68,17 @@ def test_status_reports_queued_running_and_succeeded(
     git_repo: Path, tmp_path: Path, python_bin: str
 ) -> None:
     started = threading.Event()
-    release = threading.Event()
+    second_started = threading.Event()
+    release_first = threading.Event()
+    release_second = threading.Event()
 
-    def delayed_runner(_prompt: str, cwd: Path):
-        started.set()
-        assert release.wait(timeout=5)
+    def delayed_runner(prompt: str, cwd: Path):
+        if prompt == "first":
+            started.set()
+            assert release_first.wait(timeout=5)
+        else:
+            second_started.set()
+            assert release_second.wait(timeout=5)
         (cwd / "finished.txt").write_text("done\n", encoding="utf-8")
         return RunnerResult(0, "worker ok", "", False, 0.1)
 
@@ -87,36 +93,66 @@ def test_status_reports_queued_running_and_succeeded(
     )
     first_request = replace(
         make_request(
-            worktrees, task_id="first", test_command=(python_bin, "-c", "pass")
+            worktrees,
+            task_id="first",
+            prompt="first",
+            test_command=(python_bin, "-c", "pass"),
         ),
         repo_id="trusted-repo",
     )
     second_request = replace(
         make_request(
-            worktrees, task_id="second", test_command=(python_bin, "-c", "pass")
+            worktrees,
+            task_id="second",
+            prompt="second",
+            test_command=(python_bin, "-c", "pass"),
         ),
         repo_id="trusted-repo",
     )
 
-    with TestClient(create_app(executor, worktrees)) as client:
-        first = client.post(
-            "/executions", json=execution_request_to_json(first_request)
-        )
-        first_id = first.json()["execution_id"]
-        assert started.wait(timeout=5)
-        assert client.get(f"/executions/{first_id}").json()["state"] == "running"
+    app = create_app(
+        executor,
+        worktrees,
+        service_id="stable-worker-id",
+        supported_runtimes=["process"],
+        capacity_slots=1,
+    )
+    try:
+        with TestClient(app) as client:
+            assert client.get("/health").json() == {
+                "status": "ok",
+                "service_id": "stable-worker-id",
+                "supported_runtimes": ["process"],
+                "capacity_slots": 1,
+                "active_executions": 0,
+            }
+            first = client.post(
+                "/executions", json=execution_request_to_json(first_request)
+            )
+            first_id = first.json()["execution_id"]
+            assert started.wait(timeout=5)
+            assert client.get(f"/executions/{first_id}").json()["state"] == "running"
+            assert client.get("/health").json()["active_executions"] == 1
 
-        second = client.post(
-            "/executions", json=execution_request_to_json(second_request)
-        )
-        second_id = second.json()["execution_id"]
-        assert client.get(f"/executions/{second_id}").json()["state"] == "queued"
+            second = client.post(
+                "/executions", json=execution_request_to_json(second_request)
+            )
+            second_id = second.json()["execution_id"]
+            assert client.get(f"/executions/{second_id}").json()["state"] == "queued"
+            assert client.get("/health").json()["active_executions"] == 2
 
-        release.set()
-        assert wait_for_terminal(client, first_id)["state"] == "succeeded"
-        assert wait_for_terminal(client, second_id)["state"] == "succeeded"
+            release_first.set()
+            assert second_started.wait(timeout=5)
+            assert wait_for_terminal(client, first_id)["state"] == "succeeded"
+            assert client.get("/health").json()["active_executions"] == 1
 
-    executor.shutdown()
+            release_second.set()
+            assert wait_for_terminal(client, second_id)["state"] == "succeeded"
+            assert client.get("/health").json()["active_executions"] == 0
+    finally:
+        release_first.set()
+        release_second.set()
+        executor.shutdown()
     assert runner.calls == 2
 
 
@@ -143,7 +179,13 @@ def test_endpoints_return_status_result_and_bundle(
     )
 
     with TestClient(create_app(executor, worktrees)) as client:
-        assert client.get("/health").json() == {"status": "ok"}
+        assert client.get("/health").json() == {
+            "status": "ok",
+            "service_id": "trusted-repo",
+            "supported_runtimes": ["process"],
+            "capacity_slots": 3,
+            "active_executions": 0,
+        }
         accepted = client.post("/executions", json=execution_request_to_json(request))
         assert accepted.status_code == 202
         execution_id = accepted.json()["execution_id"]
