@@ -1,0 +1,162 @@
+"""Health discovery for statically configured loopback worker nodes."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from threading import Lock
+from urllib.parse import urlsplit
+
+import httpx
+
+from orchestrator.config_models import WorkerNodeConfig
+
+
+@dataclass(frozen=True)
+class WorkerNodeStatus:
+    node_id: str
+    base_url: str
+    online: bool
+    service_id: str | None
+    supported_runtimes: tuple[str, ...]
+    capacity_slots: int
+    active_executions: int
+
+
+class NodeRegistry:
+    """Probe each configured node and return its health or an offline status."""
+
+    def __init__(
+        self,
+        nodes: Sequence[WorkerNodeConfig],
+        timeout_s: float = 2.0,
+        *,
+        client: httpx.Client | None = None,
+    ) -> None:
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("node health timeout must be a positive finite number")
+        self._nodes = tuple(nodes)
+        if len({node.node_id for node in self._nodes}) != len(self._nodes):
+            raise ValueError("worker node IDs must be unique")
+        for node in self._nodes:
+            if not isinstance(node.node_id, str) or not node.node_id.strip():
+                raise ValueError("worker node IDs must be nonempty strings")
+            if not isinstance(node.base_url, str) or not node.base_url.strip():
+                raise ValueError(f"worker node {node.node_id!r} must have a base URL")
+            _validate_loopback_base_url(node.base_url, node.node_id)
+
+        self.timeout_s = float(timeout_s)
+        self._client = client or httpx.Client(timeout=self.timeout_s)
+        self._owns_client = client is None
+        self._service_ids: dict[str, str] = {}
+        self._lock = Lock()
+
+    def probe(self) -> list[WorkerNodeStatus]:
+        """Probe all configured nodes in config order."""
+        return [self._probe_node(node) for node in self._nodes]
+
+    def snapshot(self) -> list[WorkerNodeStatus]:
+        """Return a fresh health snapshot for every configured node."""
+        return self.probe()
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> NodeRegistry:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _probe_node(self, node: WorkerNodeConfig) -> WorkerNodeStatus:
+        try:
+            response = self._client.get(
+                f"{node.base_url.rstrip('/')}/health", timeout=self.timeout_s
+            )
+            response.raise_for_status()
+            health = _parse_health(response.json())
+            if health is None:
+                return _offline(node)
+
+            service_id, runtimes, capacity, active = health
+            with self._lock:
+                previous_service_id = self._service_ids.get(node.node_id)
+                if (
+                    previous_service_id is not None
+                    and previous_service_id != service_id
+                ):
+                    return _offline(node)
+                self._service_ids[node.node_id] = service_id
+            return WorkerNodeStatus(
+                node_id=node.node_id,
+                base_url=node.base_url,
+                online=True,
+                service_id=service_id,
+                supported_runtimes=runtimes,
+                capacity_slots=capacity,
+                active_executions=active,
+            )
+        except (httpx.HTTPError, ValueError):
+            # A failed probe must not prevent scheduling against other nodes.
+            return _offline(node)
+
+
+def _parse_health(
+    payload: object,
+) -> tuple[str, tuple[str, ...], int, int] | None:
+    if not isinstance(payload, dict) or payload.get("status") != "ok":
+        return None
+
+    service_id = payload.get("service_id")
+    runtimes = payload.get("supported_runtimes")
+    capacity = payload.get("capacity_slots")
+    active = payload.get("active_executions")
+    if not isinstance(service_id, str) or not service_id.strip():
+        return None
+    if not isinstance(runtimes, list) or any(
+        not isinstance(runtime, str) or not runtime.strip() for runtime in runtimes
+    ):
+        return None
+    if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity <= 0:
+        return None
+    if isinstance(active, bool) or not isinstance(active, int) or active < 0:
+        return None
+    return service_id, tuple(runtimes), capacity, active
+
+
+def _offline(node: WorkerNodeConfig) -> WorkerNodeStatus:
+    return WorkerNodeStatus(
+        node_id=node.node_id,
+        base_url=node.base_url,
+        online=False,
+        service_id=None,
+        supported_runtimes=(),
+        capacity_slots=0,
+        active_executions=0,
+    )
+
+
+def _validate_loopback_base_url(base_url: str, node_id: str) -> None:
+    try:
+        parsed = urlsplit(base_url)
+        hostname = parsed.hostname
+        parsed.port
+    except ValueError as err:
+        raise ValueError(
+            f"worker node {node_id!r} must use a loopback HTTP base URL"
+        ) from err
+
+    if parsed.scheme != "http" or hostname is None:
+        raise ValueError(f"worker node {node_id!r} must use a loopback HTTP base URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            f"worker node {node_id!r} base URL must not include credentials"
+        )
+    if hostname.lower() not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError(f"worker node {node_id!r} base URL must use a loopback host")
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise ValueError(
+            f"worker node {node_id!r} base URL must not include a path, query, or fragment"
+        )

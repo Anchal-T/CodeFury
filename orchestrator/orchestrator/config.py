@@ -35,6 +35,7 @@ from orchestrator.config_models import (
     PathsConfig,
     RetryConfig,
     RuntimeKind,
+    WorkerNodeConfig,
 )
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,60 @@ def _positive_float(
             f"{prefix}.{key} must be a positive finite number, got {raw!r}"
         )
     return value
+
+
+def _validate_worker_node_url(url: str, node_id: str) -> None:
+    """Require a root HTTP URL addressed strictly to a loopback host."""
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+        parsed.port
+    except ValueError as err:
+        raise ValueError(
+            f"execution.nodes URL for {node_id!r} must be a valid loopback HTTP URL"
+        ) from err
+
+    if parsed.scheme != "http" or hostname is None:
+        raise ValueError(
+            f"execution.nodes URL for {node_id!r} must be a loopback HTTP URL"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            f"execution.nodes URL for {node_id!r} must not include credentials"
+        )
+    if hostname.lower() not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError(
+            f"execution.nodes URL for {node_id!r} must use a loopback host"
+        )
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise ValueError(
+            f"execution.nodes URL for {node_id!r} must not include a path, query, or fragment"
+        )
+
+
+def _worker_nodes(value: object) -> list[WorkerNodeConfig]:
+    if not isinstance(value, list):
+        raise ValueError("execution.nodes must be a list")
+
+    nodes: list[WorkerNodeConfig] = []
+    node_ids: set[str] = set()
+    for index, raw in enumerate(value):
+        if not isinstance(raw, dict):
+            raise ValueError(f"execution.nodes[{index}] must be a mapping")
+        node_id = raw.get("id")
+        url = raw.get("url")
+        if not isinstance(node_id, str) or not node_id.strip():
+            raise ValueError(f"execution.nodes[{index}].id must be a nonempty string")
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError(f"execution.nodes[{index}].url must be a nonempty string")
+        node_id = node_id.strip()
+        url = url.strip()
+        if node_id in node_ids:
+            raise ValueError(f"execution.nodes contains duplicate node ID {node_id!r}")
+        _validate_worker_node_url(url, node_id)
+        nodes.append(WorkerNodeConfig(node_id=node_id, base_url=url.rstrip("/")))
+        node_ids.add(node_id)
+    return nodes
 
 
 def _runtime_kind(value: object) -> RuntimeKind:
@@ -153,6 +208,12 @@ def load_config(path: Path | None = None) -> Config:
 
     paths_raw = _section("paths")
     exec_raw = _section("execution")
+    health_timeout_raw = exec_raw.get("health_timeout_s", 2.0)
+    if isinstance(health_timeout_raw, bool):
+        raise ValueError(
+            f"execution.health_timeout_s must be a number, got {health_timeout_raw!r}"
+        )
+    health_timeout_s = _positive_float(exec_raw, "health_timeout_s", 2.0)
     docker_raw = exec_raw.get("docker")
     if docker_raw is not None and not isinstance(docker_raw, dict):
         raise ValueError("execution.docker must be a mapping")
@@ -174,6 +235,8 @@ def load_config(path: Path | None = None) -> Config:
         execution=ExecutionConfig(
             executor=str(exec_raw.get("executor", "local")).lower(),
             remote_url=str(exec_raw.get("remote_url", "http://127.0.0.1:8765")),
+            nodes=_worker_nodes(exec_raw.get("nodes", [])),
+            health_timeout_s=health_timeout_s,
             remote_request_timeout_s=_positive_float(
                 exec_raw, "remote_request_timeout_s", 10.0
             ),
@@ -255,10 +318,14 @@ def load_config(path: Path | None = None) -> Config:
     if config.execution.docker.memory_limit_mb < 6:
         raise ValueError("execution.docker.memory_limit_mb must be >= 6")
 
-    if config.execution.executor not in {"local", "remote"}:
+    if config.execution.executor not in {"local", "remote", "distributed"}:
         raise ValueError(
-            "execution.executor must be 'local' or 'remote', "
+            "execution.executor must be 'local', 'remote', or 'distributed', "
             f"got {config.execution.executor!r}"
+        )
+    if config.execution.executor == "distributed" and not config.execution.nodes:
+        raise ValueError(
+            "execution.nodes must contain at least one node for distributed execution"
         )
     if config.execution.executor == "remote":
         remote_url = urlsplit(config.execution.remote_url)

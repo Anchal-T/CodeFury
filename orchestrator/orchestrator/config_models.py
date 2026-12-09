@@ -27,10 +27,18 @@ class DockerRuntimeConfig:
 
 
 @dataclass
+class WorkerNodeConfig:
+    node_id: str
+    base_url: str
+
+
+@dataclass
 class ExecutionConfig:
-    #: Which adapter dispatches executions: local process pool or Worker Service.
+    #: Which adapter dispatches executions: local process pool, Worker Service, or nodes.
     executor: str = "local"
     remote_url: str = "http://127.0.0.1:8765"
+    nodes: list[WorkerNodeConfig] = field(default_factory=list)
+    health_timeout_s: float = 2.0
     remote_request_timeout_s: float = 10.0
     remote_poll_interval_s: float = 0.25
     remote_recovery_deadline_s: float = 60.0
