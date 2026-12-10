@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import shlex
 from pathlib import Path
 from typing import cast
@@ -32,7 +33,10 @@ from orchestrator.config_models import (
     DockerNetwork,
     DockerRuntimeConfig,
     ExecutionConfig,
+    KubernetesRuntimeConfig,
     PathsConfig,
+    parse_cpu_millicores,
+    parse_memory_bytes,
     RetryConfig,
     RuntimeKind,
     StorageBackend,
@@ -140,11 +144,98 @@ def _worker_nodes(value: object) -> list[WorkerNodeConfig]:
 
 def _runtime_kind(value: object) -> RuntimeKind:
     runtime = str(value).lower()
-    if runtime not in {"process", "docker"}:
+    if runtime not in {"process", "docker", "kubernetes"}:
         raise ValueError(
-            f"execution.runtime must be 'process' or 'docker', got {runtime!r}"
+            "execution.runtime must be 'process', 'docker', or 'kubernetes', "
+            f"got {runtime!r}"
         )
     return cast(RuntimeKind, runtime)
+
+
+_QUANTITY_RE = re.compile(
+    r"^(0|[1-9][0-9]*)(\.[0-9]+)?(n|u|m|k|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei)?$"
+)
+
+
+def _quantity(section: dict, key: str, default: str, *, prefix: str) -> str:
+    raw = section.get(key, default)
+    value = str(raw).strip()
+    if not _QUANTITY_RE.fullmatch(value) or float(
+        re.match(r"^[0-9]+(\.[0-9]+)?", value).group(0)  # type: ignore[union-attr]
+    ) <= 0:
+        raise ValueError(
+            f"{prefix}.{key} must be a positive Kubernetes quantity, got {raw!r}"
+        )
+    return value
+
+
+def _optional_str(section: dict, key: str, *, prefix: str) -> str | None:
+    raw = section.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{prefix}.{key} must be a nonempty string")
+    return raw.strip()
+
+
+def _kubernetes_config(section: dict, *, runtime: RuntimeKind) -> KubernetesRuntimeConfig:
+    prefix = "execution.kubernetes"
+    config = KubernetesRuntimeConfig(
+        context=_optional_str(section, "context", prefix=prefix),
+        namespace=_optional_str(section, "namespace", prefix=prefix),
+        image=str(section.get("image", "codefury-worker:dev")).strip()
+        or KubernetesRuntimeConfig.image,
+        storage_class=_optional_str(section, "storage_class", prefix=prefix),
+        workspace_size=_quantity(section, "workspace_size", "1Gi", prefix=prefix),
+        cpu_request=_quantity(section, "cpu_request", "250m", prefix=prefix),
+        cpu_limit=_quantity(section, "cpu_limit", "1", prefix=prefix),
+        memory_request=_quantity(section, "memory_request", "256Mi", prefix=prefix),
+        memory_limit=_quantity(section, "memory_limit", "1Gi", prefix=prefix),
+        ephemeral_storage=(
+            _quantity(section, "ephemeral_storage", "1Gi", prefix=prefix)
+            if "ephemeral_storage" in section
+            else None
+        ),
+        poll_interval_s=_positive_float(
+            section, "poll_interval_s", 1.0, prefix=prefix
+        ),
+        api_timeout_s=_positive_float(section, "api_timeout_s", 10.0, prefix=prefix),
+        termination_grace_s=_positive_int(
+            section, "termination_grace_s", 30, prefix=prefix
+        ),
+        pull_policy=str(section.get("pull_policy", "IfNotPresent")).strip()
+        or "IfNotPresent",
+        kubectl_bin=str(section.get("kubectl_bin", "kubectl")).strip() or "kubectl",
+    )
+    if parse_cpu_millicores(config.cpu_request) > parse_cpu_millicores(
+        config.cpu_limit
+    ):
+        raise ValueError(
+            "execution.kubernetes.cpu_request must not exceed cpu_limit"
+        )
+    if parse_memory_bytes(config.memory_request) > parse_memory_bytes(
+        config.memory_limit
+    ):
+        raise ValueError(
+            "execution.kubernetes.memory_request must not exceed memory_limit"
+        )
+    if runtime == "kubernetes":
+        if not config.context:
+            raise ValueError(
+                "execution.kubernetes.context is required when "
+                "execution.runtime is 'kubernetes' (explicit cluster targeting)"
+            )
+        if not config.namespace:
+            raise ValueError(
+                "execution.kubernetes.namespace is required when "
+                "execution.runtime is 'kubernetes'"
+            )
+        if not config.storage_class:
+            raise ValueError(
+                "execution.kubernetes.storage_class is required when "
+                "execution.runtime is 'kubernetes'"
+            )
+    return config
 
 
 def _docker_network(value: object) -> DockerNetwork:
@@ -256,6 +347,13 @@ def load_config(path: Path | None = None) -> Config:
             "storage.postgres_dsn, CODEFURY_DATABASE_URL, or DATABASE_URL"
         )
     storage_backend = cast(StorageBackend, storage_backend_raw)
+    runtime_kind = _runtime_kind(exec_raw.get("runtime", "process"))
+    kubernetes_raw = exec_raw.get("kubernetes")
+    if kubernetes_raw is not None and not isinstance(kubernetes_raw, dict):
+        raise ValueError("execution.kubernetes must be a mapping")
+    kubernetes_config = _kubernetes_config(
+        kubernetes_raw or {}, runtime=runtime_kind
+    )
 
     config = Config(
         storage=StorageConfig(
@@ -287,7 +385,8 @@ def load_config(path: Path | None = None) -> Config:
                 exec_raw, "remote_recovery_deadline_s", 60.0
             ),
             remote_max_backoff_s=_positive_float(exec_raw, "remote_max_backoff_s", 5.0),
-            runtime=_runtime_kind(exec_raw.get("runtime", "process")),
+            runtime=runtime_kind,
+            kubernetes=kubernetes_config,
             docker=DockerRuntimeConfig(
                 image=str(docker_raw.get("image", "codefury-worker:dev")),
                 cpu_limit=_positive_float(

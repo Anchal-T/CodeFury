@@ -93,6 +93,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/kubernetes_job.py` — Job/PVC ensure (create-or-verify-identity) and ownership-checked lifecycle over the kubectl client.
 - `orchestrator/orchestrator/execution/kubernetes_workspace.py` — per-execution PVC staging (bundle clone + exact-SHA verification via a deleted helper Pod) and output collection via a collector Pod.
 - `orchestrator/orchestrator/execution/kubernetes_artifacts.py` — collected result/bundle validation for Kubernetes Jobs.
+- `orchestrator/orchestrator/execution/kubernetes_runtime.py` — KubernetesRuntime WorkerRuntime implementation: deterministic Jobs, supervisor exec into the running pod, termination-guarded collection, verified cleanup.
+- `orchestrator/orchestrator/execution/kubernetes_recovery.py` — startup reconciliation of owned Jobs/helper Pods/PVCs against durable execution records.
 - `orchestrator/orchestrator/execution/worker_service.py` — FastAPI base-sync/execution endpoints, submit-time expected service-identity checks, and health metadata for durable identity, runtime, capacity, and active work.
 - `orchestrator/orchestrator/execution/node_registry.py` — static loopback Worker Node registry with duplicate canonical endpoint rejection, validated health, stable service identity, runtime capabilities, and capacity snapshots.
 - `orchestrator/orchestrator/execution/scheduler.py` — deterministic lowest-relative-utilization selection with runtime, capacity, live-load, and durable-reservation filters.
@@ -147,6 +149,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_kubernetes_job.py` — deterministic naming, Job/PVC manifest correctness, and ensure/reuse/ownership-conflict tests over an in-memory store.
 - `orchestrator/tests/execution/test_kubernetes_workspace.py` — workspace staging/collection tests over in-memory fakes: argv sequence, bundle fetch/checkout verification, StorageClass prevalidation, output clearing.
 - `orchestrator/tests/execution/test_kubernetes_artifacts.py` — collected result/bundle validation tests.
+- `orchestrator/tests/execution/test_kubernetes_runtime.py` — KubernetesRuntime unit tests over fakes: prepare callback, supervisor run/timeout, verified cleanup, reconcile/fencing, factory compatibility.
+- `orchestrator/tests/execution/test_kubernetes_config.py` — kubernetes configuration loading/validation tests (explicit context/namespace/storage class, quantity and request-vs-limit checks).
 - `orchestrator/tests/graph/test_dag_driver_outbox.py` — DependencyScheduleDriver over PostgreSQL dispatching through the outbox (dependent only after prerequisite merge, Manager review gates intact) and expired attempt-lease publication refusal.
 - `orchestrator/tests/execution/test_git_bundle.py` — incoming base synchronization and trusted container-result bundle verification tests.
 - `orchestrator/tests/execution/test_docker_runtime.py` — Docker limits/lifecycle, object formats, blocked-marker propagation, and in-container supervisor tests.

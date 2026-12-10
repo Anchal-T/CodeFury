@@ -284,6 +284,17 @@ class DockerContainerManager:
                         "process cleanup cannot be confirmed by Docker runtime"
                     )
                 continue
+            if runtime_kind == "kubernetes":
+                if isinstance(execution_id, str) and (
+                    state == "running"
+                    or cleanup_pending
+                    or getattr(execution, "container_id", None)
+                    or getattr(execution, "container_name", None)
+                ):
+                    errors[execution_id] = (
+                        "Kubernetes cleanup cannot be confirmed by Docker runtime"
+                    )
+                continue
             eligible.append(execution)
         docker_result = reconcile_service_containers(
             self.docker_binary, eligible, service_id=service_id
