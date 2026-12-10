@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 from local_executor_support import _git, make_request
 from orchestrator.execution.artifacts import ArtifactStore
+from orchestrator.execution import docker_container
+from orchestrator.execution.docker_container import DockerContainerManager
 from orchestrator.execution.execution_store import ExecutionStore
 from orchestrator.execution.execution_store_models import StoredExecution
 from orchestrator.execution.executor import ExecutionHandle, ExecutionResult
@@ -45,6 +47,7 @@ def _repo(tmp_path: Path, git_init) -> Path:
 def _insert_queued(
     store: ExecutionStore, request, worktrees: WorktreeManager, execution_id: str
 ) -> None:
+    store.bind_repository(request.repo_id, worktrees.repo_root)
     branch = worktrees.branch_name(request.task_id).casefold()
     path = str(worktrees.worktree_path(request.task_id).resolve()).casefold()
     store.insert_submission(
@@ -126,6 +129,7 @@ def test_interrupted_running_execution_fails_without_rerunning(
     db_path = tmp_path / "worker.db"
     initial = ExecutionStore(db_path)
     _insert_queued(initial, request, worktrees, "interrupted-id")
+    initial.set_runtime_kind("interrupted-id", "process")
     initial.mark_running("interrupted-id")
     initial.close()
 
@@ -144,6 +148,92 @@ def test_interrupted_running_execution_fails_without_rerunning(
     finally:
         executor.shutdown()
         store.close()
+
+
+def test_process_runtime_does_not_confirm_docker_cleanup() -> None:
+    from types import SimpleNamespace
+
+    record = SimpleNamespace(
+        execution_id="docker-execution",
+        runtime_kind="docker",
+        state="running",
+        cleanup_pending=False,
+        container_id=None,
+        container_name=None,
+    )
+    reconciliation = ProcessRuntime().reconcile([record], service_id="service")
+
+    assert reconciliation.cleaned_execution_ids == frozenset()
+    assert "docker-execution" in reconciliation.cleanup_errors
+
+
+def test_docker_recovery_cannot_confirm_process_or_ambiguous_cleanup(
+    monkeypatch,
+) -> None:
+    process = type(
+        "Record",
+        (),
+        {
+            "execution_id": "process-execution",
+            "runtime_kind": "process",
+            "state": "running",
+            "cleanup_pending": True,
+            "container_id": None,
+            "container_name": None,
+        },
+    )()
+    ambiguous = type(
+        "Record",
+        (),
+        {
+            "execution_id": "legacy-execution",
+            "runtime_kind": None,
+            "state": "running",
+            "cleanup_pending": False,
+            "container_id": None,
+            "container_name": None,
+        },
+    )()
+    docker_inputs: list[object] = []
+
+    def reconcile(_binary, records, *, service_id):
+        del service_id
+        docker_inputs.extend(records)
+        return RuntimeReconciliation(frozenset(), {})
+
+    monkeypatch.setattr(docker_container, "reconcile_service_containers", reconcile)
+    manager = object.__new__(DockerContainerManager)
+    manager.docker_binary = "docker"
+
+    result = manager.reconcile([process, ambiguous], service_id="service")
+
+    assert docker_inputs == [ambiguous]
+    assert result.cleaned_execution_ids == frozenset()
+    assert "process-execution" in result.cleanup_errors
+
+
+def test_old_execution_cleanup_does_not_clear_newer_reservation(
+    tmp_path: Path, git_init
+) -> None:
+    repo = _repo(tmp_path, git_init)
+    worktrees = WorktreeManager(repo, tmp_path / "workspaces")
+    request = make_request(worktrees)
+    store = ExecutionStore(tmp_path / "worker.db")
+    _insert_queued(store, request, worktrees, "old-execution")
+    store.set_cleanup_pending("old-execution", True)
+    with store._transaction() as conn:
+        conn.execute(
+            "UPDATE workspace_reservations SET active_execution_id=?, cleanup_pending=1 "
+            "WHERE repo_id=? AND task_id=?",
+            ("new-execution", request.repo_id, request.task_id),
+        )
+
+    store.clear_container("old-execution")
+
+    reservation = store.reservations()[0]
+    assert reservation.active_execution_id == "new-execution"
+    assert reservation.cleanup_pending is True
+    store.close()
 
 
 def test_valid_finalizing_artifacts_are_promoted_on_restart(
@@ -244,6 +334,8 @@ def test_failed_container_cleanup_keeps_review_reservation_locked(
         assert result.state == "failed"
         stored = store.get("cleanup-pending-id")
         assert stored is not None and stored.cleanup_pending is True
+        assert stored.container_id == "container-id"
+        assert stored.container_name == "container-name"
         with pytest.raises(RuntimeError, match="cleanup is still pending"):
             executor.resolve_review(request.task_id, request.attempt, retry=True)
         assert runner.calls == 0

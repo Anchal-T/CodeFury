@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from local_executor_support import _git, make_request
 from orchestrator.execution.execution_store import ExecutionStore
 from orchestrator.execution.executor import (
+    ExecutionConflictError,
     ExecutionHandle,
     ExecutionOutcomeUnknownError,
 )
@@ -231,6 +232,62 @@ def test_execution_finalizer_failure_is_unknown_and_worker_http_returns_503(
 
         stored = store.get(handle.execution_id)
         assert stored is not None and stored.state == "finalizing"
+    finally:
+        executor.shutdown()
+        store.close()
+
+
+def test_execution_run_exception_is_unknown_and_keeps_workspace_reserved(
+    tmp_path: Path,
+    git_init,
+    python_bin: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worktrees = _setup(tmp_path, git_init)
+    runner = _Runner()
+    store = ExecutionStore(tmp_path / "worker.db")
+    executor = _executor(worktrees, runner, store, repo_id="trusted-repo")
+    request = replace(
+        make_request(worktrees, test_command=(python_bin, "-c", "pass")),
+        repo_id="trusted-repo",
+    )
+
+    def fail_cleanup_succeeded(_execution_id: str) -> None:
+        raise OSError("injected cleanup persistence failure")
+
+    monkeypatch.setattr(
+        executor._durable_lifecycle, "cleanup_succeeded", fail_cleanup_succeeded
+    )
+    try:
+        with TestClient(create_app(executor, worktrees)) as client:
+            accepted = client.post(
+                "/executions",
+                json=execution_request_to_json(request),
+                headers={"X-CodeFury-Service-ID": executor.service_id},
+            )
+            assert accepted.status_code == 202
+            handle = ExecutionHandle(accepted.json()["execution_id"])
+            with pytest.raises(ExecutionOutcomeUnknownError) as raised:
+                executor.wait(handle)
+            assert raised.value.handle == handle
+            assert raised.value.request == request
+            with pytest.raises(ExecutionOutcomeUnknownError) as status_error:
+                executor.status(handle)
+            assert status_error.value.handle == handle
+
+            for response in (
+                client.get(f"/executions/{handle.execution_id}"),
+                client.get(f"/executions/{handle.execution_id}/result"),
+                client.get(f"/executions/{handle.execution_id}/bundle"),
+                client.post(f"/executions/{handle.execution_id}/cancel"),
+            ):
+                assert response.status_code == 503
+
+        with pytest.raises(RuntimeError, match="not complete"):
+            executor.resolve_review(request.task_id, request.attempt, retry=True)
+        retry = replace(request, attempt=request.attempt + 1)
+        with pytest.raises(ExecutionConflictError, match="workspace"):
+            executor.submit(retry)
     finally:
         executor.shutdown()
         store.close()

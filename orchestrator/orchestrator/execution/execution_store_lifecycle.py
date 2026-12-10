@@ -12,6 +12,14 @@ from orchestrator.execution.serialization import execution_result_to_json
 
 
 class ExecutionLifecycleOperations:
+    def set_runtime_kind(self: ExecutionStoreHost, execution_id: str, kind: str) -> None:
+        if kind not in {"process", "docker"}:
+            raise ValueError(f"unsupported runtime kind {kind!r}")
+        self._update(
+            "UPDATE executions SET runtime_kind=?, updated_at=? WHERE execution_id=?",
+            (kind, self._utc_now(), execution_id),
+        )
+
     def mark_running(self: ExecutionStoreHost, execution_id: str) -> None:
         self._transition(execution_id, "queued", "running")
 
@@ -54,7 +62,9 @@ class ExecutionLifecycleOperations:
         now = self._utc_now()
         self._update(
             "UPDATE executions SET state=?, result_json=?, artifact_path=?, "
-            "completed_at=?, updated_at=?, container_id=NULL, container_name=NULL "
+            "completed_at=?, updated_at=?, "
+            "container_id=CASE WHEN cleanup_pending=1 THEN container_id ELSE NULL END, "
+            "container_name=CASE WHEN cleanup_pending=1 THEN container_name ELSE NULL END "
             "WHERE execution_id=? AND state='finalizing'",
             (
                 result.state,
@@ -99,8 +109,8 @@ class ExecutionLifecycleOperations:
             )
             conn.execute(
                 "UPDATE workspace_reservations SET cleanup_pending=0 "
-                "WHERE repo_id=? AND task_id=?",
-                (row["repo_id"], row["task_id"]),
+                "WHERE repo_id=? AND task_id=? AND active_execution_id=?",
+                (row["repo_id"], row["task_id"], execution_id),
             )
 
     def set_cleanup_pending(
@@ -119,8 +129,8 @@ class ExecutionLifecycleOperations:
             )
             conn.execute(
                 "UPDATE workspace_reservations SET cleanup_pending=? "
-                "WHERE repo_id=? AND task_id=?",
-                (int(pending), row["repo_id"], row["task_id"]),
+                "WHERE repo_id=? AND task_id=? AND active_execution_id=?",
+                (int(pending), row["repo_id"], row["task_id"], execution_id),
             )
 
     def clear_reconciled_containers(

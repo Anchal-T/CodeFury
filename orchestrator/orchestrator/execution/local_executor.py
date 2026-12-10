@@ -59,6 +59,7 @@ class LocalExecutor:
             raise ValueError("worker_timeout_s must be a positive finite number")
         self._durable_lifecycle: DurableExecutionLifecycle | None = None
         if execution_store is not None:
+            execution_store.bind_repository(self.repo_id, self._repo_root)
             self._durable_lifecycle = DurableExecutionLifecycle(
                 store=execution_store,
                 artifacts=ArtifactStore(execution_store.artifact_root),
@@ -203,6 +204,10 @@ class LocalExecutor:
     def _execute(
         self, request: ExecutionRequest, handle: ExecutionHandle, allow_reuse: bool
     ) -> ExecutionResult:
+        lifecycle = self._durable_lifecycle
+        runtime_kind = getattr(self.runtime, "kind", None)
+        if lifecycle is not None and runtime_kind in {"process", "docker"}:
+            lifecycle.store.set_runtime_kind(handle.execution_id, runtime_kind)
         worktree: Path | None = None
         session: object | None = None
         worker: RunnerResult | None = None
@@ -219,7 +224,6 @@ class LocalExecutor:
                 allow_reuse=allow_reuse,
             )
             diff_ref = self.worktrees.branch_name(request.task_id)
-            lifecycle = self._durable_lifecycle
             if lifecycle is None:
                 session = self.runtime.prepare(
                     request, repo_root=self._repo_root, worktree=worktree

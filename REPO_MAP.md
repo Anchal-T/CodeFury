@@ -105,6 +105,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_serialization.py` — JSON round-trips for ExecutionRequest and ExecutionResult.
 - `orchestrator/tests/execution/test_worker_service.py` — API/base-commit synchronization, submit-time service-identity preconditions, terminal-result idempotency, duplicate submissions, lost-response retry, and health/capacity reporting tests.
 - `orchestrator/tests/execution/test_worker_service_recovery.py` — service-restart retrieval of persisted execution results, Git bundles, and stable health identity.
+- `orchestrator/tests/execution/test_execution_store_repository.py` — repository database binding, canonical path handling, and startup rejection before recovery.
+- `orchestrator/tests/execution/test_worker_service_crash.py` — kills the running Worker Service to verify process retry fencing and Docker ownership-based recovery.
 - `orchestrator/tests/execution/test_node_registry.py` — static node health discovery, targeted probes, duplicate canonical endpoint rejection, malformed/offline handling, loopback validation, and service identity checks.
 - `orchestrator/tests/execution/test_scheduler.py` — runtime/capacity filtering, utilization ordering, and deterministic tie-break tests.
 - `orchestrator/tests/execution/test_assignment_store.py` — durable assignment identity/results, concurrent slot reservations, unknown blocking, safe unsubmitted release, immutable retry-review decisions, and durable outbox acknowledgment tests.

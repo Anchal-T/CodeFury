@@ -44,6 +44,12 @@ for that key conflicts. A review decision is immutable and must explicitly
 authorize a retry. A file lock prevents a second Worker Service process from
 owning the same database.
 
+The database is bound to the configured repository ID and the canonical path
+of the Worker Service clone. Startup rejects a mismatch before recovery. A
+nonempty database created before repository binding has no verified clone path
+and is also rejected. Keep that database and its artifacts for reference and
+configure a new database path for new work.
+
 On startup, recovery completes before the service can report healthy:
 
 - A `queued` execution resumes with the same execution ID because no runtime
@@ -53,9 +59,11 @@ On startup, recovery completes before the service can report healthy:
 - A `finalizing` execution is promoted only if its complete artifact manifest,
   result, logs, and optional Git bundle validate. Invalid/incomplete artifacts
   produce a safe failed result.
-- If container cleanup cannot be confirmed, the workspace reservation stays
-  locked and review/retry authorization is rejected until a later recovery
-  succeeds.
+- If runtime cleanup cannot be confirmed, the workspace reservation stays
+  locked and review and retry requests are rejected. Docker can verify cleanup
+  during a later recovery. An interrupted host-process attempt stays locked
+  across restarts because the service cannot verify that its worker and all
+  descendants have stopped.
 - Completed results and bundles remain available from the result and bundle
   endpoints after restart.
 
