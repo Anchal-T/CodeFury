@@ -43,6 +43,25 @@ _MIGRATIONS = (
         UNIQUE(source, ref)
     );
     """,
+    """
+    CREATE SEQUENCE task_attempt_fencing_token_seq AS BIGINT;
+    CREATE TABLE task_attempts (
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        attempt INTEGER NOT NULL CHECK (attempt > 0),
+        owner_id TEXT NOT NULL CHECK (btrim(owner_id) <> ''),
+        fencing_token BIGINT NOT NULL UNIQUE
+            DEFAULT nextval('task_attempt_fencing_token_seq'),
+        lease_expires_at TIMESTAMPTZ NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('leased', 'expired', 'completed')),
+        report_id BIGINT REFERENCES reports(id),
+        PRIMARY KEY (task_id, attempt)
+    );
+    CREATE UNIQUE INDEX task_attempts_one_active_per_task
+        ON task_attempts(task_id) WHERE state='leased';
+    CREATE INDEX task_attempts_latest_completed
+        ON task_attempts(task_id, fencing_token DESC)
+        WHERE state='completed' AND report_id IS NOT NULL;
+    """,
 )
 
 

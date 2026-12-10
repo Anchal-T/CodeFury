@@ -49,12 +49,14 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/graph/feedback.py` — retry feedback builder (Phase 10): renders a failed Report into a capped 'Previous attempt feedback' prompt block (blockers, summary); empty when nothing actionable.
 - `orchestrator/tests/graph/test_feedback.py` — feedback builder tests: content, empty case, hard cap with truncation marker, cap degenerate case.
 - `orchestrator/orchestrator/graph/worker.py` — Level 0 pipeline (run_worker_task): submits and waits through the Executor protocol, owns prompts/budgets/token attribution/report persistence/critic.
+- `orchestrator/orchestrator/graph/worker_attempt_leases.py` — claims PostgreSQL task attempts and routes report/status writes through fencing-aware completion.
 - `orchestrator/orchestrator/graph/worker_node.py` — async LangGraph Level 0 node factory (make_worker_node) with the shared concurrency cap; split from worker.py.
 - `orchestrator/orchestrator/graph/merge_gate.py` — merge precondition: a passing report without a recorded commit SHA gains a blocker instead of merging unverified.
 - `orchestrator/orchestrator/graph/lead_graph.py` — Level 2 lead StateGraph: shares one Executor and Worker attempt registry across nested manager/reconciliation workers, with capped reconciliation, knowledge docs, and checkpoint wiring.
 - `orchestrator/orchestrator/graph/build_graph.py` — injects Executor and review callback into the Manager/Worker StateGraph; wires Send fan-out, retry routing, summaries, and Tier-1 knowledge.
 - `orchestrator/orchestrator/execution/__init__.py` — package marker for execution layer.
 - `orchestrator/orchestrator/execution/executor.py` — immutable execution request/handle/result contracts, explicit unknown-outcome exception, and backend-neutral Executor protocol.
+- `orchestrator/orchestrator/execution/attempt_heartbeat.py` — renews durable attempt leases during blocking executor calls and rejects results after lease loss.
 - `orchestrator/orchestrator/execution/local_executor.py` — service-side execution lifecycle with optional durable recovery, pinned worktree, runtime, tests, trusted commit, cleanup, terminal result, and Worker Service capacity/identity reporting.
 - `orchestrator/orchestrator/execution/registry.py` — thread-safe execution registry with SQLite-backed idempotency, bounded durable start transitions, safe same-handle recovery, review-scoped workspace reservations, and queued/running capacity counts.
 - `orchestrator/orchestrator/execution/runner.py` — harness contract layer (Phase 9): Runner protocol, RunnerResult (incl. runner-reported tokens_used), agent-CLI TOKENS_USED convention, and the config→runner factory with an extensible harness registry.
@@ -134,12 +136,14 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/memory/store.py` — local SQLite (WAL) state store with thread-safe task/report/token/vector operations and an async checkpointer sharing its connection.
 - `orchestrator/orchestrator/memory/store_factory.py` — selects the configured SQLite or PostgreSQL shared-state backend and validates the PostgreSQL DSN.
 - `orchestrator/orchestrator/memory/postgres_store.py` — shared PostgreSQL task/report/token/vector store with transactional writes, row-locked status updates, and LangGraph checkpoint lifecycle.
+- `orchestrator/orchestrator/memory/postgres_attempts.py` — injected PostgreSQL attempt store for task leases, fencing tokens, heartbeats, atomic completion, and authoritative reports.
 - `orchestrator/orchestrator/memory/postgres_state_schema.py` — versioned, advisory-locked PostgreSQL migrations for shared task/report state.
 - `orchestrator/orchestrator/memory/postgres_checkpointer.py` — async lifecycle for the official LangGraph PostgreSQL saver and its connection pool, with a PostgreSQL advisory lock around checkpoint migrations.
 - `orchestrator/orchestrator/memory/checkpointer.py` — async LangGraph checkpointer facade over sync SqliteSaver on StateStore's single connection.
 - `orchestrator/tests/memory/test_store.py` — schema, WAL mode, round-trip and thread-safety tests.
 - `orchestrator/tests/memory/test_store_factory.py` — configured backend factory and local SQLite default tests.
 - `orchestrator/tests/memory/test_postgres_store.py` — real-PostgreSQL state migration, restart, concurrent updates, and schema-version integration tests.
+- `orchestrator/tests/memory/test_postgres_attempts.py` — real-PostgreSQL attempt lease, fencing, heartbeat, completion, and authoritative report tests.
 - `orchestrator/tests/memory/test_postgres_checkpointer.py` — opt-in real-PostgreSQL checkpoint persistence and concurrent migration serialization tests.
 - `orchestrator/orchestrator/memory/vector.py` — Tier-3 semantic memory (Phase 7): VectorMemory upsert/search over SQLite BLOB embeddings, numpy cosine ranking, lazy fastembed embedder, auto_memory detection with ORCHESTRATOR_SEMANTIC kill-switch, recall_context planning seam.
 - `orchestrator/tests/memory/test_vector.py` — vector tests: blob codec, zero-norm-safe cosine, ranking/top-k/dim filter, lazy model load, seam helpers; real-model search behind the slow marker.
@@ -167,6 +171,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/test_asyncio_runtime.py` — verifies the Windows async PostgreSQL entry point selects a selector event loop.
 - `orchestrator/tests/graph/test_merge_gate.py` — reviewed-tip gate: passing reports without a commit SHA gain a blocker; others unchanged.
 - `orchestrator/tests/graph/test_worker.py` — Executor-backed Worker tests for reports/retries, exact-once accounting, critics, budgets, concurrency, and unknown-outcome propagation.
+- `orchestrator/tests/graph/test_worker_leases.py` — lease-aware worker completion, heartbeat renewal, duplicate claim, and expired lease tests.
 - `orchestrator/tests/graph/test_decompose.py` — StaticDecomposer and StaticDomainDecomposer child-task tests.
 - `orchestrator/tests/graph/test_lead_graph.py` — lead graph E2E: clean managers, conflict→reconciliation, escalation, empty decomposition.
 - `orchestrator/tests/graph/test_state.py` — state reducer tests (append lists, max-merge attempts).

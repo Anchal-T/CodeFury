@@ -1,7 +1,7 @@
 """Level 0 — Worker node: one agent subprocess in an isolated git worktree.
 
 Phase 1 pipeline (plan §9): Task → agent runs in a worktree → tests run →
-Report saved to SQLite. The worker command, test command, store and worktree
+Report saved to the configured state store. The worker command, test command, store and worktree
 manager are all injected, so the loop is unit-testable without a real LLM.
 """
 
@@ -12,6 +12,11 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 from orchestrator.contracts import Report, Task
+from orchestrator.execution.attempt_heartbeat import (
+    AttemptAlreadyClaimedError,
+    AttemptHeartbeat,
+    AttemptLeaseLostError,
+)
 from orchestrator.execution.executor import (
     ExecutionOutcomeUnknownError,
     ExecutionRequest,
@@ -23,6 +28,11 @@ from orchestrator.execution.tests_runner import TEST_TIMEOUT_S
 from orchestrator.governance.budget import BudgetTracker
 from orchestrator.graph.critic import criticize
 from orchestrator.graph.worker_attempts import WorkerAttemptRegistry
+from orchestrator.graph.worker_attempt_leases import (
+    claim_attempt as _claim_attempt,
+    best_effort_side_effect,
+    persist_attempt_report as _persist_attempt_report,
+)
 from orchestrator.memory.store import StateStore
 from orchestrator.prompts import build_worker_prompt
 
@@ -31,16 +41,16 @@ if TYPE_CHECKING:
     from orchestrator.logging_setup import RunLogger
     from orchestrator.memory.vector import VectorMemory
 
+
 SUMMARY_MAX_CHARS = 500
 
 
 def _summarize(result: ExecutionResult) -> str:
-    parts: list[str] = []
-    if result.worker_timed_out:
-        parts.append(f"worker timed out after {(result.worker_duration_s or 0):.0f}s")
-    parts.append(
+    parts = [
         f"worker exit={result.worker_exit_code}, tests {'passed' if result.tests_passed else 'failed'}"
-    )
+    ]
+    if result.worker_timed_out:
+        parts.insert(0, f"worker timed out after {(result.worker_duration_s or 0):.0f}s")
     worker_tail = (result.stdout or result.stderr).strip()
     if worker_tail:
         parts.append(worker_tail[:SUMMARY_MAX_CHARS])
@@ -52,24 +62,21 @@ def _summarize(result: ExecutionResult) -> str:
 
 
 def _blockers(result: ExecutionResult) -> list[str]:
-    blockers: list[str] = []
     if result.state == "cancelled":
-        blockers.append("execution cancelled before launch")
-    else:
-        if result.worker_timed_out:
-            blockers.append("worker subprocess timed out")
-        elif result.worker_exit_code is not None and result.worker_exit_code != 0:
-            blockers.append(
-                f"worker subprocess exited with code {result.worker_exit_code}"
-            )
-        if result.test_timed_out:
-            blockers.append("tests timed out in worktree")
-        elif result.test_exit_code is not None and not result.tests_passed:
-            blockers.append("tests failed in worktree")
-        if result.blocked_marker:
-            blockers.append("worker wrote BLOCKED.md")
-        if result.error:
-            blockers.append(f"execution error: {result.error}")
+        return ["execution cancelled before launch"]
+    blockers: list[str] = []
+    if result.worker_timed_out:
+        blockers.append("worker subprocess timed out")
+    elif result.worker_exit_code not in (None, 0):
+        blockers.append(f"worker subprocess exited with code {result.worker_exit_code}")
+    if result.test_timed_out:
+        blockers.append("tests timed out in worktree")
+    elif result.test_exit_code is not None and not result.tests_passed:
+        blockers.append("tests failed in worktree")
+    if result.blocked_marker:
+        blockers.append("worker wrote BLOCKED.md")
+    if result.error:
+        blockers.append(f"execution error: {result.error}")
     return blockers
 
 
@@ -91,6 +98,7 @@ def run_worker_task(
     memory: "VectorMemory | None" = None,
     critic: "CriticConfig | None" = None,
     attempt_registry: WorkerAttemptRegistry | None = None,
+    attempt_lease_seconds: int = 30,
 ) -> Report:
     """Submit one attempt and persist its report exactly once in this process."""
     registry = attempt_registry or WorkerAttemptRegistry()
@@ -106,6 +114,7 @@ def run_worker_task(
             worker_timeout_s=worker_timeout_s,
             test_command=test_command,
             attempt=attempt,
+            attempt_lease_seconds=attempt_lease_seconds,
             tests_timeout=tests_timeout,
             knowledge_context=knowledge_context,
             feedback=feedback,
@@ -127,6 +136,7 @@ def _run_worker_attempt(
     worker_timeout_s: float,
     test_command: list[str],
     attempt: int,
+    attempt_lease_seconds: int,
     tests_timeout: float,
     knowledge_context: str,
     feedback: str,
@@ -135,8 +145,12 @@ def _run_worker_attempt(
     memory: "VectorMemory | None",
     critic: "CriticConfig | None",
 ) -> Report:
+    lease = _claim_attempt(
+        store, task.id, attempt, lease_seconds=attempt_lease_seconds
+    )
     task.status = "in_progress"
-    store.save_task(task)
+    if lease is None:
+        store.save_task(task)
     try:
         return _run_pipeline(
             task,
@@ -147,6 +161,8 @@ def _run_worker_attempt(
             worker_timeout_s=worker_timeout_s,
             test_command=test_command,
             attempt=attempt,
+            attempt_lease=lease,
+            attempt_lease_seconds=attempt_lease_seconds,
             tests_timeout=tests_timeout,
             knowledge_context=knowledge_context,
             feedback=feedback,
@@ -155,7 +171,11 @@ def _run_worker_attempt(
             memory=memory,
             critic=critic,
         )
-    except ExecutionOutcomeUnknownError:
+    except (
+        ExecutionOutcomeUnknownError,
+        AttemptAlreadyClaimedError,
+        AttemptLeaseLostError,
+    ):
         raise
     except Exception as exc:
         report = Report(
@@ -167,9 +187,7 @@ def _run_worker_attempt(
             tokens_used=0,
             blockers=[f"pipeline error: {exc}"],
         )
-        store.save_report(report)
-        task.status = "failed"
-        store.save_task(task)
+        _persist_attempt_report(store, task, report, "failed", lease)
         return report
 
 
@@ -183,6 +201,8 @@ def _run_pipeline(
     worker_timeout_s: float,
     test_command: list[str],
     attempt: int,
+    attempt_lease: object | None,
+    attempt_lease_seconds: int,
     tests_timeout: float,
     knowledge_context: str = "",
     feedback: str = "",
@@ -206,11 +226,17 @@ def _run_pipeline(
                 tokens_used=0,
                 blockers=[budget.blocker(task.level)],  # type: ignore[union-attr]
             )
-            store.save_report(report)
-            task.status = "failed"
-            store.save_task(task)
+            _persist_attempt_report(
+                store, task, report, "failed", attempt_lease
+            )
             if runlog is not None:
-                runlog.event("task_end", task_id=task.id, status=task.status)
+                best_effort_side_effect(
+                    task.id,
+                    "task-end logging",
+                    lambda: runlog.event(
+                        "task_end", task_id=task.id, status=task.status
+                    ),
+                )
             return report
 
         prompt = build_worker_prompt(task, knowledge_context, feedback)
@@ -225,7 +251,17 @@ def _run_pipeline(
             test_timeout_s=tests_timeout,
             commit_message=f"worker({task.id}): {task.goal}",
         )
-        result = executor.wait(executor.submit(request))
+        if attempt_lease is None:
+            handle = executor.submit(request)
+            result = executor.wait(handle)
+        else:
+            with AttemptHeartbeat(
+                store, attempt_lease, attempt_lease_seconds  # type: ignore[arg-type]
+            ) as heartbeat:
+                handle = executor.submit(request)
+                result = executor.wait(handle)
+            heartbeat.raise_if_lost()
+            attempt_lease = heartbeat.lease
         tokens_used = tokens_from_output(result.stdout, result.stderr)
         if budget is not None:
             budget.record(task.level, tokens_used)
@@ -252,16 +288,23 @@ def _run_pipeline(
                 report = report.model_copy(update={"warnings": critique.warnings})
                 if runlog is not None:
                     runlog.event("critic", task_id=task.id, warnings=critique.warnings)
-        store.save_report(report)
-        task.status = "failed" if blockers else "review"
-        store.save_task(task)
+        status = "failed" if blockers else "review"
+        _persist_attempt_report(store, task, report, status, attempt_lease)
         if runlog is not None:
-            runlog.event("task_end", task_id=task.id, status=task.status)
+            best_effort_side_effect(
+                task.id,
+                "task-end logging",
+                lambda: runlog.event("task_end", task_id=task.id, status=task.status),
+            )
         if memory is not None and report.summary.strip():
-            memory.upsert(
-                report.summary,
-                source="report",
-                ref=task.id,
-                title=f"worker:{task.id}",
+            best_effort_side_effect(
+                task.id,
+                "report indexing",
+                lambda: memory.upsert(
+                    report.summary,
+                    source="report",
+                    ref=task.id,
+                    title=f"worker:{task.id}",
+                ),
             )
         return report
