@@ -17,9 +17,14 @@ from orchestrator.execution.kubernetes_client import (
 )
 from orchestrator.execution.kubernetes_job import KubernetesJobManager
 from orchestrator.execution.kubernetes_manifests import (
-    container_security_context,
-    pod_security_context,
+    build_helper_pod_manifest,
 )
+
+__all__ = [
+    "KubernetesWorkspaceManager",
+    "WorkspaceConfig",
+    "build_helper_pod_manifest",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -59,62 +64,6 @@ class WorkspaceConfig:
             )
         if not self.size or not self.size.strip():
             raise ValueError("kubernetes PVC size is required")
-
-
-def build_helper_pod_manifest(
-    *,
-    name: str,
-    namespace: str,
-    image: str,
-    pull_policy: str,
-    worker_uid: int,
-    labels: dict[str, str],
-    pvc_name: str,
-    mount_path: str,
-    sub_path: str | None = None,
-    read_only: bool = False,
-) -> dict[str, Any]:
-    """Build a hardened helper pod manifest mounting the workspace PVC."""
-    volume_mount: dict[str, Any] = {
-        "name": "workspace",
-        "mountPath": mount_path,
-    }
-    if sub_path is not None:
-        volume_mount["subPath"] = sub_path
-    if read_only:
-        volume_mount["readOnly"] = True
-    pod_sc = pod_security_context(worker_uid)
-    container_sc = container_security_context(worker_uid)
-    return {
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-            "labels": dict(labels),
-        },
-        "spec": {
-            "serviceAccountName": "codefury-worker",
-            "restartPolicy": "Never",
-            "automountServiceAccountToken": False,
-            "securityContext": pod_sc,
-            "containers": [
-                {
-                    "name": "helper",
-                    "image": image,
-                    "imagePullPolicy": pull_policy,
-                    "securityContext": container_sc,
-                    "volumeMounts": [volume_mount],
-                }
-            ],
-            "volumes": [
-                {
-                    "name": "workspace",
-                    "persistentVolumeClaim": {"claimName": pvc_name},
-                }
-            ],
-        },
-    }
 
 
 def _bundle_source_ref(list_heads_output: str, base_sha: str) -> str:

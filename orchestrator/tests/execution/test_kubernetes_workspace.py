@@ -17,6 +17,7 @@ from orchestrator.execution.kubernetes_client import (
 from orchestrator.execution.kubernetes_workspace import (
     KubernetesWorkspaceManager,
     WorkspaceConfig,
+    build_helper_pod_manifest,
 )
 
 _BASE_SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -303,3 +304,18 @@ def test_collect_copies_output_and_deletes_pod(tmp_path: Path) -> None:
     assert manifest["metadata"]["labels"]["io.codefury.helper"] == "collect"
     assert mount == {"name": "workspace", "mountPath": "/codefury-out", "subPath": "output", "readOnly": True}
     assert ("Pod", "job-1-collect") in client.deleted and client.get("pod", "job-1-collect") is None
+
+
+def test_helper_pod_manifest_sets_fs_group() -> None:
+    manifest = build_helper_pod_manifest(
+        name="job-1-stage",
+        namespace="test-ns",
+        image="codefury-worker:test",
+        pull_policy="IfNotPresent",
+        worker_uid=10001,
+        labels={"io.codefury.managed": "true"},
+        pvc_name="job-1-ws",
+        mount_path="/codefury-data",
+    )
+    assert manifest["spec"]["securityContext"]["fsGroup"] == 10001
+    assert manifest["spec"]["serviceAccountName"] == "codefury-worker"

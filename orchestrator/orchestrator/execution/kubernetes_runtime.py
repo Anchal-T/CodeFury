@@ -21,8 +21,6 @@ from uuid import uuid4
 
 from orchestrator.config_models import (
     KubernetesRuntimeConfig,
-    parse_cpu_millicores,
-    parse_memory_bytes,
 )
 from orchestrator.execution.base_git_bundle import create_base_git_bundle
 from orchestrator.execution.docker_runtime import DockerRuntime
@@ -39,6 +37,7 @@ from orchestrator.execution.kubernetes_client import (
     KubernetesTimeoutError,
     OwnershipConflictError,
 )
+from orchestrator.execution.kubernetes_manifests import effective_resource_limits
 from orchestrator.execution.kubernetes_job import (
     KubernetesJobManager,
     build_job_manifest,
@@ -212,7 +211,7 @@ class KubernetesRuntime:
             )
             if on_container_created is not None:
                 on_container_created(session.job_uid, f"{session.namespace}/{job_name}")
-            session.pod_name = self._wait_for_worker_pod(session)
+            session.pod_name = self._recovery.wait_for_worker_pod(session.job_name)
             return session
         except Exception:
             self._cleanup_failed_prepare(
@@ -232,7 +231,7 @@ class KubernetesRuntime:
             raise KubernetesError(
                 "Kubernetes runtime requires a command-based runner with build_args()"
             )
-        pod = self._fresh_worker_pod(session)
+        pod = self._recovery.fresh_worker_pod(session.job_name)
         session.pod_name = pod
         payload = json.dumps(
             {
@@ -303,7 +302,7 @@ class KubernetesRuntime:
             uid = self._jobs.job_uid(job) or session.job_uid
             self._jobs.delete_job(session.job_name, uid=uid or None)
             session.job_uid = uid
-        self._wait_pods_gone(session.job_name)
+        self._recovery.wait_pods_gone(session.job_name)
 
     def cleanup(self, session: object) -> None:
         if not isinstance(session, _KubernetesSession) or session.cleaned:
@@ -323,7 +322,7 @@ class KubernetesRuntime:
                 )
                 uid = str((pvc.get("metadata") or {}).get("uid") or "") or session.pvc_uid
                 self._jobs.delete_pvc(session.pvc_name, uid=uid or None)
-            self._wait_gone("persistentvolumeclaim", session.pvc_name)
+            self._recovery.wait_gone("persistentvolumeclaim", session.pvc_name)
         except Exception as exc:
             errors.append(str(exc))
         if errors:
@@ -356,7 +355,7 @@ class KubernetesRuntime:
             if job is not None and service_id is not None:
                 verify_owned_labels(job, service_id=service_id, execution_id=execution_component)
                 self._jobs.delete_job(job_name, uid=self._jobs.job_uid(job) or None)
-                self._wait_pods_gone(job_name)
+                self._recovery.wait_pods_gone(job_name)
             elif job is not None:
                 raise OwnershipConflictError(
                     "cannot verify ownership of partially prepared Job without service_id"
@@ -368,7 +367,7 @@ class KubernetesRuntime:
                 )
                 pvc_uid = str((pvc.get("metadata") or {}).get("uid") or "")
                 self._jobs.delete_pvc(pvc_name, uid=pvc_uid or None)
-                self._wait_gone("persistentvolumeclaim", pvc_name)
+                self._recovery.wait_gone("persistentvolumeclaim", pvc_name)
         except Exception:
             logger.exception("failed to clean up partially prepared Kubernetes Job")
             if on_cleanup_failed is not None:
@@ -377,77 +376,12 @@ class KubernetesRuntime:
     def _effective_limits(
         self, request: ExecutionRequest
     ) -> tuple[str, str, str, str]:
-        cpu_limit_m = parse_cpu_millicores(self.config.cpu_limit)
-        cpu_request_m = parse_cpu_millicores(self.config.cpu_request)
-        memory_limit_b = parse_memory_bytes(self.config.memory_limit)
-        memory_request_b = parse_memory_bytes(self.config.memory_request)
-        if request.resources is not None:
-            if request.resources.cpu_millicores is not None:
-                cpu_limit_m = min(cpu_limit_m, request.resources.cpu_millicores)
-            if request.resources.memory_bytes is not None:
-                memory_limit_b = min(
-                    memory_limit_b, request.resources.memory_bytes
-                )
-        cpu_request_m = min(cpu_request_m, cpu_limit_m)
-        memory_request_b = min(memory_request_b, memory_limit_b)
-        return (
-            f"{cpu_request_m}m",
-            f"{cpu_limit_m}m",
-            str(memory_request_b),
-            str(memory_limit_b),
+        resources = request.resources
+        return effective_resource_limits(
+            cpu_request=self.config.cpu_request,
+            cpu_limit=self.config.cpu_limit,
+            memory_request=self.config.memory_request,
+            memory_limit=self.config.memory_limit,
+            cpu_millicores=resources.cpu_millicores if resources else None,
+            memory_bytes=resources.memory_bytes if resources else None,
         )
-
-    def _fresh_worker_pod(self, session: _KubernetesSession) -> str:
-        running = [
-            str((pod.get("metadata") or {}).get("name") or "")
-            for pod in self._jobs.list_job_pods(session.job_name)
-            if str((pod.get("status") or {}).get("phase") or "") == "Running"
-        ]
-        running = [name for name in running if name]
-        if len(running) != 1:
-            raise KubernetesError(
-                f"expected exactly one Running worker Pod for "
-                f"{session.job_name}, found {len(running)}"
-            )
-        return running[0]
-
-    def _wait_for_worker_pod(self, session: _KubernetesSession) -> str:
-        deadline = time.monotonic() + 120.0
-        interval = max(0.1, self.config.poll_interval_s)
-        while time.monotonic() < deadline:
-            pods = self._jobs.list_job_pods(session.job_name)
-            for pod in pods:
-                phase = str((pod.get("status") or {}).get("phase") or "")
-                name = str((pod.get("metadata") or {}).get("name") or "")
-                if phase == "Running" and name:
-                    return name
-                if phase == "Failed":
-                    raise KubernetesError(
-                        f"Kubernetes worker Pod for {session.job_name} failed: "
-                        f"{(pod.get('status') or {}).get('message', '')}"
-                    )
-            time.sleep(interval)
-            interval = min(interval * 2, 5.0)
-        raise KubernetesTimeoutError(
-            f"Kubernetes worker Pod for {session.job_name} did not start in time"
-        )
-
-    def _wait_pods_gone(self, job_name: str) -> None:
-        deadline = time.monotonic() + 60.0
-        interval = max(0.1, self.config.poll_interval_s)
-        while time.monotonic() < deadline:
-            if not self._jobs.list_job_pods(job_name):
-                return
-            time.sleep(interval)
-            interval = min(interval * 2, 5.0)
-        raise KubernetesTimeoutError(f"Pods for Job {job_name} did not terminate")
-
-    def _wait_gone(self, kind: str, name: str) -> None:
-        deadline = time.monotonic() + 60.0
-        interval = max(0.1, self.config.poll_interval_s)
-        while time.monotonic() < deadline:
-            if self._client.get(kind, name) is None:
-                return
-            time.sleep(interval)
-            interval = min(interval * 2, 5.0)
-        raise KubernetesTimeoutError(f"{kind} {name} did not disappear")

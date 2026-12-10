@@ -72,6 +72,63 @@ def safe_label_value(value: str) -> str:
 
 
 
+def build_helper_pod_manifest(
+    *,
+    name: str,
+    namespace: str,
+    image: str,
+    pull_policy: str,
+    worker_uid: int,
+    labels: dict[str, str],
+    pvc_name: str,
+    mount_path: str,
+    sub_path: str | None = None,
+    read_only: bool = False,
+) -> dict[str, Any]:
+    """Build a hardened helper pod manifest mounting the workspace PVC."""
+    volume_mount: dict[str, Any] = {
+        "name": "workspace",
+        "mountPath": mount_path,
+    }
+    if sub_path is not None:
+        volume_mount["subPath"] = sub_path
+    if read_only:
+        volume_mount["readOnly"] = True
+    pod_sc = pod_security_context(worker_uid)
+    container_sc = container_security_context(worker_uid)
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": dict(labels),
+        },
+        "spec": {
+            "serviceAccountName": "codefury-worker",
+            "restartPolicy": "Never",
+            "automountServiceAccountToken": False,
+            "securityContext": pod_sc,
+            "containers": [
+                {
+                    "name": "helper",
+                    "image": image,
+                    "imagePullPolicy": pull_policy,
+                    "securityContext": container_sc,
+                    "volumeMounts": [volume_mount],
+                }
+            ],
+            "volumes": [
+                {
+                    "name": "workspace",
+                    "persistentVolumeClaim": {"claimName": pvc_name},
+                }
+            ],
+        },
+    }
+
+
+
 def canonicalize_quantities(spec: dict[str, Any]) -> dict[str, Any]:
     """Rewrite resource quantities to the form the apiserver stores."""
     for field in ("containers", "initContainers"):
@@ -124,6 +181,7 @@ def pod_security_context(worker_uid: int) -> dict[str, Any]:
     return {
         "runAsNonRoot": True,
         "runAsUser": worker_uid,
+        "fsGroup": worker_uid,
         "seccompProfile": {"type": "RuntimeDefault"},
     }
 
@@ -253,3 +311,32 @@ def build_job_manifest(
     }
 
 
+
+
+def effective_resource_limits(
+    *,
+    cpu_request: str,
+    cpu_limit: str,
+    memory_request: str,
+    memory_limit: str,
+    cpu_millicores: int | None,
+    memory_bytes: int | None,
+) -> tuple[str, str, str, str]:
+    """Clamp configured requests/limits by per-request resources, then
+    clamp requests to the effective limits (apiserver rejects request>limit)."""
+    cpu_limit_m = parse_cpu_millicores(cpu_limit)
+    cpu_request_m = parse_cpu_millicores(cpu_request)
+    memory_limit_b = parse_memory_bytes(memory_limit)
+    memory_request_b = parse_memory_bytes(memory_request)
+    if cpu_millicores is not None:
+        cpu_limit_m = min(cpu_limit_m, cpu_millicores)
+    if memory_bytes is not None:
+        memory_limit_b = min(memory_limit_b, memory_bytes)
+    cpu_request_m = min(cpu_request_m, cpu_limit_m)
+    memory_request_b = min(memory_request_b, memory_limit_b)
+    return (
+        f"{cpu_request_m}m",
+        f"{cpu_limit_m}m",
+        str(memory_request_b),
+        str(memory_limit_b),
+    )

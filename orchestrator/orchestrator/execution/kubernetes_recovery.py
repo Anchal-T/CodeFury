@@ -130,7 +130,7 @@ class KubernetesRecovery:
                     f"record UID {container_uid}"
                 )
             self._jobs.delete_job(job_name, uid=job_uid or container_uid or None)
-            self._wait_pods_gone(job_name)
+            self.wait_pods_gone(job_name)
         self._delete_owned_pvc(pvc_name_for(job_name), service_id, execution_id)
 
     def _sweep_orphans(
@@ -154,7 +154,7 @@ class KubernetesRecovery:
                 verify_owned_labels(job, service_id=service_id, execution_id=owner)
                 self._delete_helper_pods(service_id, owner)
                 self._jobs.delete_job(job_name, uid=self._jobs.job_uid(job) or None)
-                self._wait_pods_gone(job_name)
+                self.wait_pods_gone(job_name)
                 self._delete_owned_pvc(
                     pvc_name_for(job_name), service_id, owner
                 )
@@ -178,7 +178,7 @@ class KubernetesRecovery:
             try:
                 verify_owned_labels(pod, service_id=service_id, execution_id=owner)
                 self._client.delete("pod", name, uid=str(metadata.get("uid") or "") or None)
-                self._wait_gone("pod", name)
+                self.wait_gone("pod", name)
             except Exception as exc:
                 errors[owner or name] = str(exc)
         for pvc in orphan_pvcs:
@@ -212,7 +212,7 @@ class KubernetesRecovery:
             uid = str((pod.get("metadata") or {}).get("uid") or "")
             if name:
                 self._client.delete("pod", name, uid=uid or None)
-                self._wait_gone("pod", name)
+                self.wait_gone("pod", name)
 
     def _delete_owned_pvc(
         self, pvc_name: str, service_id: str, execution_id: str
@@ -223,7 +223,7 @@ class KubernetesRecovery:
         verify_owned_labels(pvc, service_id=service_id, execution_id=execution_id)
         uid = str((pvc.get("metadata") or {}).get("uid") or "")
         self._jobs.delete_pvc(pvc_name, uid=uid or None)
-        self._wait_gone(KIND_PVC, pvc_name)
+        self.wait_gone(KIND_PVC, pvc_name)
 
     @staticmethod
     def _record_job_name(execution: object, service_id: str) -> str:
@@ -234,7 +234,7 @@ class KubernetesRecovery:
             return container_name
         return job_name_for(service_id, str(getattr(execution, "execution_id")))
 
-    def _wait_pods_gone(self, job_name: str) -> None:
+    def wait_pods_gone(self, job_name: str) -> None:
         deadline = time.monotonic() + 60.0
         interval = self._poll_interval_s
         while time.monotonic() < deadline:
@@ -244,7 +244,7 @@ class KubernetesRecovery:
             interval = min(interval * 2, 5.0)
         raise KubernetesTimeoutError(f"Pods for Job {job_name} did not terminate")
 
-    def _wait_gone(self, kind: str, name: str) -> None:
+    def wait_gone(self, kind: str, name: str) -> None:
         deadline = time.monotonic() + 60.0
         interval = self._poll_interval_s
         while time.monotonic() < deadline:
@@ -253,3 +253,40 @@ class KubernetesRecovery:
             time.sleep(interval)
             interval = min(interval * 2, 5.0)
         raise KubernetesTimeoutError(f"{kind} {name} did not disappear")
+
+
+    def wait_for_worker_pod(self, job_name: str) -> str:
+        """Poll until the Job's worker Pod is Running; fail fast on Failed."""
+        deadline = time.monotonic() + 120.0
+        interval = self._poll_interval_s
+        while time.monotonic() < deadline:
+            for pod in self._jobs.list_job_pods(job_name):
+                phase = str((pod.get("status") or {}).get("phase") or "")
+                name = str((pod.get("metadata") or {}).get("name") or "")
+                if phase == "Running" and name:
+                    return name
+                if phase == "Failed":
+                    raise KubernetesError(
+                        f"Kubernetes worker Pod for {job_name} failed: "
+                        f"{(pod.get('status') or {}).get('message', '')}"
+                    )
+            time.sleep(interval)
+            interval = min(interval * 2, 5.0)
+        raise KubernetesTimeoutError(
+            f"Kubernetes worker Pod for {job_name} did not start in time"
+        )
+
+    def fresh_worker_pod(self, job_name: str) -> str:
+        """Return the single Running worker Pod name, or raise."""
+        running = [
+            str((pod.get("metadata") or {}).get("name") or "")
+            for pod in self._jobs.list_job_pods(job_name)
+            if str((pod.get("status") or {}).get("phase") or "") == "Running"
+        ]
+        running = [name for name in running if name]
+        if len(running) != 1:
+            raise KubernetesError(
+                f"expected exactly one Running worker Pod for {job_name}, "
+                f"found {len(running)}"
+            )
+        return running[0]

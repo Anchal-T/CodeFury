@@ -361,3 +361,11 @@ def test_ensure_job_detects_live_spec_drift_despite_annotation() -> None:
     stored["spec"]["template"]["spec"]["containers"][0]["image"] = "evil:latest"
     with pytest.raises(OwnershipConflictError, match="drifted"):
         manager.ensure_job(manifest)
+
+
+def test_pod_security_context_sets_fs_group_for_pvc_access() -> None:
+    pod_spec = _pod_spec(_job_manifest())
+    # fsGroup lets the non-root UID write a freshly provisioned RWO volume
+    # whose root directory is root-owned by the provisioner.
+    assert pod_spec["securityContext"]["fsGroup"] == 10001
+    assert pod_spec["securityContext"]["runAsUser"] == 10001
