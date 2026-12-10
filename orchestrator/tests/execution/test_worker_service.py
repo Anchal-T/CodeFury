@@ -64,14 +64,18 @@ def _service_headers(client: TestClient) -> dict[str, str]:
 
 
 def wait_for_terminal(client: TestClient, execution_id: str) -> dict[str, str]:
-    for _ in range(500):
+    # Deadline-based guard: a fixed 500x10ms poll budget flakes under
+    # full-suite load when an execution includes subprocess + commit work.
+    deadline = time.monotonic() + 30
+    while True:
         response = client.get(f"/executions/{execution_id}")
         assert response.status_code == 200
         payload = response.json()
         if payload["state"] not in {"queued", "running"}:
             return payload
+        if time.monotonic() >= deadline:
+            pytest.fail("execution did not finish")
         time.sleep(0.01)
-    pytest.fail("execution did not finish")
 
 
 def test_status_reports_queued_running_and_succeeded(

@@ -25,7 +25,6 @@ from orchestrator.config_models import (
     DEFAULT_TEST_COMMAND,
     DEFAULT_WORKER_COMMAND,
     DEFAULT_WORKER_TIMEOUT_S,
-    PYTEST_NO_TESTS_EXIT_CODE,
     BudgetsConfig,
     ConcurrencyConfig,
     Config,
