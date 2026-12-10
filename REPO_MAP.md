@@ -42,7 +42,10 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/graph/domain_lead.py` — Level 2 lead review: merges reviewed reconciliation tips, releases executor reservations, dispatches conflict-only reconciliation once, escalates other failures.
 - `orchestrator/tests/graph/test_domain_lead.py` — lead_review tests: reconcile-once cap, escalation rules, recon merge outcomes.
 - `orchestrator/orchestrator/graph/state.py` — OrchestratorState + LeadState schemas with fan-out-safe reducers (append lists, max-merge attempts).
-- `orchestrator/orchestrator/graph/decompose.py` — Decomposer protocol (Domain/Epic specializations) with planning-context seam; Static* decomposers (levels 0/1/2) and Single* defaults.
+- `orchestrator/orchestrator/graph/decompose.py` — Decomposer protocol (Domain/Epic specializations) with planning-context seam; Static* decomposers (levels 0/1/2) and Single* defaults; StaticDecomposer accepts optional dependencies (dependency_indexes) to wire child-task dependencies.
+- `orchestrator/orchestrator/graph/dependency_validation.py` — dependency-graph validation: blank/duplicate task-id, missing-dependency, and cycle errors (DependencyGraphError hierarchy via validate_dependency_graph).
+- `orchestrator/orchestrator/graph/dependency_scheduler.py` — pure DAG scheduler: graph validation (blank/duplicate/missing/cycle errors), readiness, dispatch base-SHA pinning, deduped completions, transitive blocking, and dynamic task insertion.
+- `orchestrator/orchestrator/graph/dag_driver.py` — asyncio completion-driven DAG driver (zero whole-batch barrier): dispatches ready workers with durable dispatch/completion dedupe, reviews reports as they land, retries with feedback, handles unknown outcomes, and admits dynamic tasks mid-run.
 - `orchestrator/orchestrator/graph/critic.py` — deterministic report critic (Phase 11): fnmatch heuristics over the worker's diff and Report (test-file tampering, forbidden paths, churn cap, empty-diff/empty-summary, BLOCKED.md inconsistency); pure, 'critic:'-prefixed warnings.
 - `orchestrator/tests/graph/test_critic.py` — critic heuristic tests: one per rule, negatives, prefix contract.
 - `orchestrator/orchestrator/graph/manager.py` — Level 1 review logic: verifies reported branch tips before merge (a pass without a recorded commit SHA becomes a blocker), fails stale-tip or failed merges with a blocker, releases executor reservations, authorizes reviewed retries, applies feedback/critic/conflict policy, finalizes parents after integration tests.
@@ -50,10 +53,10 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/graph/test_feedback.py` — feedback builder tests: content, empty case, hard cap with truncation marker, cap degenerate case.
 - `orchestrator/orchestrator/graph/worker.py` — Level 0 pipeline (run_worker_task): submits and waits through the Executor protocol, owns prompts/budgets/token attribution/report persistence/critic.
 - `orchestrator/orchestrator/graph/worker_attempt_leases.py` — claims PostgreSQL task attempts and routes report/status writes through fencing-aware completion.
-- `orchestrator/orchestrator/graph/worker_node.py` — async LangGraph Level 0 node factory (make_worker_node) with the shared concurrency cap; split from worker.py.
+- `orchestrator/orchestrator/graph/worker_node.py` — Level 0 worker-attempt runner (WorkerAttemptRunner protocol, make_worker_runner) plus async LangGraph node factory (make_worker_node) with the shared concurrency cap; split from worker.py.
 - `orchestrator/orchestrator/graph/merge_gate.py` — merge precondition: a passing report without a recorded commit SHA gains a blocker instead of merging unverified.
 - `orchestrator/orchestrator/graph/lead_graph.py` — Level 2 lead StateGraph: shares one Executor and Worker attempt registry across nested manager/reconciliation workers, with capped reconciliation, knowledge docs, and checkpoint wiring.
-- `orchestrator/orchestrator/graph/build_graph.py` — injects Executor and review callback into the Manager/Worker StateGraph; wires Send fan-out, retry routing, summaries, and Tier-1 knowledge.
+- `orchestrator/orchestrator/graph/build_graph.py` — injects Executor and review callback into the Manager/Worker StateGraph; wires DependencyScheduler + DependencyScheduleDriver (no Send fan-out) with persisted crash-resume and finalize_parent, retry routing, summaries, and Tier-1 knowledge.
 - `orchestrator/orchestrator/execution/__init__.py` — package marker for execution layer.
 - `orchestrator/orchestrator/execution/executor.py` — immutable execution request/handle/result contracts, explicit unknown-outcome exception, and backend-neutral Executor protocol.
 - `orchestrator/orchestrator/execution/attempt_heartbeat.py` — renews durable attempt leases during blocking executor calls and rejects results after lease loss.
@@ -133,9 +136,10 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/eval/test_compare.py` — comparison math, console render, JSON round trip, empty-report handling.
 - `orchestrator/tests/eval/test_cli_eval.py` — end-to-end eval CLI against a toy repo + seeded source db; source DB byte-identical; eval db separate; unknown-task-id error.
 - `orchestrator/orchestrator/memory/__init__.py` — package marker for memory tier.
-- `orchestrator/orchestrator/memory/store.py` — local SQLite (WAL) state store with thread-safe task/report/token/vector operations and an async checkpointer sharing its connection.
+- `orchestrator/orchestrator/memory/store.py` — local SQLite (WAL) state store with thread-safe task/report/token/vector operations, persisted task dependencies and schedule dispatch/completion events, and an async checkpointer sharing its connection.
 - `orchestrator/orchestrator/memory/store_factory.py` — selects the configured SQLite or PostgreSQL shared-state backend and validates the PostgreSQL DSN.
-- `orchestrator/orchestrator/memory/postgres_store.py` — shared PostgreSQL task/report/token/vector store with transactional writes, row-locked status updates, and LangGraph checkpoint lifecycle.
+- `orchestrator/orchestrator/memory/postgres_store.py` — shared PostgreSQL task/report/token/vector store with transactional writes, row-locked status updates, persisted task dependencies and schedule dispatch/completion events, durable attempt leases/fencing, and LangGraph checkpoint lifecycle.
+- `orchestrator/orchestrator/memory/schedule_persistence.py` — shared dependency/schedule-event SQL helpers (task_dependencies sync/fetch, ready payloads, dispatch/completion events) parameterized for SQLite/PostgreSQL placeholders.
 - `orchestrator/orchestrator/memory/postgres_attempts.py` — injected PostgreSQL attempt store for task leases, fencing tokens, heartbeats, atomic completion, and authoritative reports.
 - `orchestrator/orchestrator/memory/postgres_state_schema.py` — versioned, advisory-locked PostgreSQL migrations for shared task/report state.
 - `orchestrator/orchestrator/memory/postgres_checkpointer.py` — async lifecycle for the official LangGraph PostgreSQL saver and its connection pool, with a PostgreSQL advisory lock around checkpoint migrations.
@@ -178,6 +182,12 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/graph/test_manager.py` — manager review tests: merge, retry, conflict, finalization.
 - `orchestrator/tests/e2e/test_epic_end_to_end.py` — Phase 8 end-to-end: full Architect→Lead→Manager→Worker hierarchy via real CLI, plus concurrency soak and zombie hygiene.
 - `orchestrator/tests/graph/test_build_graph.py` — end-to-end graph tests: fan-out merge, retry-cap termination, empty decomposition, manager_results contract.
+- `orchestrator/tests/graph/test_dependency_scheduler.py` — scheduler tests: validation errors, readiness/newly-ready, dispatch pinning, transitive blocking, external statuses, dynamic add_task/add_tasks.
+- `orchestrator/tests/graph/dag_driver_support.py` — shared DAG driver test support: fake worktrees/merge double, driver factory, task/report builders, store fixture.
+- `orchestrator/tests/graph/test_dag_driver.py` — DAG driver ordering tests: dependency-ordered dispatch without batch barrier, diamond fan-out/fan-in base SHA pinning.
+- `orchestrator/tests/graph/test_dag_driver_blocking.py` — DAG driver blocking/dedupe tests: failed/unknown prerequisites, duplicate dispatch/completion dedupe, never-dispatched rejection.
+- `orchestrator/tests/graph/test_dag_driver_dynamic.py` — DAG driver dynamic/retry tests: retry feedback keeping dependents pending, mid-run dynamic insertion, last-worker queue drain.
+- `orchestrator/tests/graph/test_dag_driver_recovery.py` — DAG driver recovery tests: prior/outstanding attempt resume, recovered report review/retry.
 - `orchestrator/orchestrator/graph/worker_attempts.py` — process-local exact-once coordination for Worker attempt report finalization.
 - `.cursor/skills/verify-codefury/SKILL.md` — verification workflow for the CodeFury CLI, its isolated driver, evidence, and feature map.
 - `.cursor/skills/verify-codefury/scripts/drive_cli.py` — disposable Git fixture driver for the public run, manager, lead, epic, and eval CLI journeys.

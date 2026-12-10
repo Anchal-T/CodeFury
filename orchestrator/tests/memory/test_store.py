@@ -1,7 +1,9 @@
 """Tests for orchestrator.memory.store (SQLite WAL persistence)."""
 
 import asyncio
+import json
 import sqlite3
+import threading
 from pathlib import Path
 from typing import TypedDict
 
@@ -52,6 +54,7 @@ def test_init_schema_creates_all_tables(store: StateStore) -> None:
     # The never-used `agents` table was removed (dead since Phase 2).
     assert set(store.table_names()) == {
         "tasks", "reports", "token_usage", "vector_entries",
+        "task_dependencies", "task_schedule_events",
     }
 
 
@@ -343,6 +346,290 @@ def test_tasks_by_status_filters_across_parents(store: StateStore) -> None:
     waiting = store.tasks_by_status("pending_approval")
     assert [t.id for t in waiting] == ["lead-a"]
     assert store.tasks_by_status("done") == []
+
+
+def test_save_task_syncs_dependencies_deduped_and_replaces_on_update(
+    store: StateStore,
+) -> None:
+    store.save_task(make_task("dep-a"))
+    store.save_task(make_task("dep-b"))
+    task = make_task("t1").model_copy(
+        update={"dependencies": ["dep-b", "dep-a", "dep-b"]}
+    )
+    store.save_task(task)
+    # The dependency table is deduplicated; reads are sorted by id.
+    assert store.task_dependencies("t1") == ["dep-a", "dep-b"]
+    assert store.dependents_of("dep-a") == ["t1"]
+    assert store.dependents_of("dep-b") == ["t1"]
+
+    updated = task.model_copy(update={"dependencies": ["dep-b"]})
+    store.save_task(updated)
+    assert store.task_dependencies("t1") == ["dep-b"]
+    assert store.dependents_of("dep-a") == []
+    assert store.dependents_of("dep-b") == ["t1"]
+
+    store.save_task(updated.model_copy(update={"dependencies": []}))
+    assert store.task_dependencies("t1") == []
+    assert store.dependents_of("dep-b") == []
+
+
+def test_task_dependencies_and_dependents_of_are_sorted(store: StateStore) -> None:
+    store.save_task(
+        make_task("z").model_copy(update={"dependencies": ["a", "c"]})
+    )
+    store.save_task(make_task("y").model_copy(update={"dependencies": ["a"]}))
+    store.save_task(
+        make_task("x").model_copy(update={"dependencies": ["b", "a"]})
+    )
+
+    # Sorted by query key, not by insertion order or payload order.
+    assert store.task_dependencies("x") == ["a", "b"]
+    assert store.task_dependencies("y") == ["a"]
+    assert store.dependents_of("a") == ["x", "y", "z"]
+    assert store.dependents_of("c") == ["z"]
+    assert store.task_dependencies("missing") == []
+    assert store.dependents_of("missing") == []
+
+
+def test_ready_tasks_requires_every_dependency_done(store: StateStore) -> None:
+    dep_done = make_task("dep-done", status="done")
+    dep_pending = make_task("dep-pending")
+    dep_failed = make_task("dep-failed", status="failed")
+    free = make_task("free").model_copy(update={"parent_id": "p1"})
+    satisfied = make_task("satisfied").model_copy(
+        update={"parent_id": "p1", "dependencies": ["dep-done"]}
+    )
+    blocked_pending = make_task("blocked-pending").model_copy(
+        update={"parent_id": "p1", "dependencies": ["dep-pending"]}
+    )
+    blocked_failed = make_task("blocked-failed").model_copy(
+        update={"parent_id": "p1", "dependencies": ["dep-failed"]}
+    )
+    blocked_missing = make_task("blocked-missing").model_copy(
+        update={"parent_id": "p1", "dependencies": ["ghost"]}
+    )
+    already_done = make_task("already-done", status="done").model_copy(
+        update={"parent_id": "p1"}
+    )
+    other_parent = make_task("other-parent").model_copy(
+        update={"parent_id": "p2"}
+    )
+    for task in (
+        dep_done, dep_pending, dep_failed, free, satisfied, blocked_pending,
+        blocked_failed, blocked_missing, already_done, other_parent,
+    ):
+        store.save_task(task)
+
+    # dep-pending itself is pending with no dependencies, so it is ready in
+    # the unfiltered list; pending/failed/missing deps otherwise block, and
+    # a non-pending task is never ready.
+    assert [t.id for t in store.ready_tasks()] == [
+        "dep-pending", "free", "satisfied", "other-parent",
+    ]
+    assert [t.id for t in store.ready_tasks(parent_id="p1")] == [
+        "free", "satisfied",
+    ]
+    assert [t.id for t in store.ready_tasks(parent_id="p2")] == ["other-parent"]
+    assert store.ready_tasks(parent_id="nobody") == []
+
+    store.set_task_status("dep-pending", "done")
+    assert [t.id for t in store.ready_tasks(parent_id="p1")] == [
+        "free", "satisfied", "blocked-pending",
+    ]
+
+    # A missing dependency does not count as done until it exists as done.
+    store.save_task(make_task("ghost", status="done"))
+    assert [t.id for t in store.ready_tasks(parent_id="p1")] == [
+        "free", "satisfied", "blocked-pending", "blocked-missing",
+    ]
+
+
+def test_init_schema_backfills_dependencies_from_legacy_payloads(
+    tmp_path: Path,
+) -> None:
+    """Databases written before task_dependencies existed carry dependencies
+    only in the JSON payload; init_schema must surface them in the table."""
+    db = tmp_path / "legacy-deps.db"
+    raw = sqlite3.connect(str(db))
+    try:
+        raw.execute(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, parent_id TEXT,"
+            " level INTEGER NOT NULL, status TEXT NOT NULL,"
+            " assigned_to TEXT, payload TEXT NOT NULL)"
+        )
+
+        def insert(task: Task, payload: str | None = None) -> None:
+            raw.execute(
+                "INSERT INTO tasks (id, parent_id, level, status, assigned_to, payload)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    task.id, task.parent_id, task.level, task.status,
+                    task.assigned_to, payload or task.model_dump_json(),
+                ),
+            )
+
+        insert(
+            make_task("legacy-1").model_copy(
+                update={"dependencies": ["dep-b", "dep-a", "dep-b"]}
+            )
+        )
+        payload2 = json.loads(make_task("legacy-2").model_dump_json())
+        payload2.pop("dependencies", None)
+        insert(make_task("legacy-2"), json.dumps(payload2))
+        insert(
+            make_task("legacy-3").model_copy(update={"dependencies": ["dep-b"]})
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    store = StateStore(db)
+    try:
+        store.init_schema()
+        store.init_schema()  # backfill is idempotent
+        assert store.task_dependencies("legacy-1") == ["dep-a", "dep-b"]
+        assert store.task_dependencies("legacy-2") == []
+        assert store.task_dependencies("legacy-3") == ["dep-b"]
+        assert store.dependents_of("dep-b") == ["legacy-1", "legacy-3"]
+        # The payload itself is untouched by the backfill.
+        assert store.get_task("legacy-1").dependencies == [
+            "dep-b", "dep-a", "dep-b",
+        ]
+    finally:
+        store.close()
+
+
+def test_init_schema_reconciles_stale_task_dependencies(
+    tmp_path: Path,
+) -> None:
+    """Audit #13: if a payload's dependencies are removed outside
+    ``save_task``, the next ``init_schema`` must delete the stale
+    ``task_dependencies`` rows the payload no longer lists."""
+    store = StateStore(tmp_path / "stale-deps.db")
+    try:
+        store.init_schema()
+        store.save_task(make_task("dep-a"))
+        store.save_task(
+            make_task("t1").model_copy(update={"dependencies": ["dep-a"]})
+        )
+        assert store.task_dependencies("t1") == ["dep-a"]
+
+        # Rewrite the payload out-of-band, bypassing save_task's sync.
+        payload = json.loads(store.get_task("t1").model_dump_json())
+        payload["dependencies"] = []
+        conn = store.connection()
+        conn.execute(
+            "UPDATE tasks SET payload = ? WHERE id = 't1'",
+            (json.dumps(payload),),
+        )
+        conn.commit()
+        assert store.task_dependencies("t1") == ["dep-a"]  # stale until reconciled
+
+        store.init_schema()
+        assert store.task_dependencies("t1") == []
+        assert store.dependents_of("dep-a") == []
+    finally:
+        store.close()
+
+
+def test_schedule_events_are_recorded_once_per_task_attempt(
+    store: StateStore,
+) -> None:
+    assert store.record_dispatch_attempt("t1", 1, "sha-1") is True
+    assert store.record_dispatch_attempt("t1", 1, "sha-other") is False
+    assert store.record_completion_event("t1", 1, "done") is True
+    assert store.record_completion_event("t1", 1, "failed") is False
+    assert store.record_dispatch_attempt("t1", 2, "sha-2") is True
+    assert store.record_completion_event("t1", 2, "failed") is True
+
+    # First writer wins: the duplicate calls above changed nothing.
+    assert store.schedule_events_for_tasks(["t1"]) == [
+        {"task_id": "t1", "attempt": 1, "event_type": "completion",
+         "outcome": "done", "base_sha": None},
+        {"task_id": "t1", "attempt": 1, "event_type": "dispatch",
+         "outcome": None, "base_sha": "sha-1"},
+        {"task_id": "t1", "attempt": 2, "event_type": "completion",
+         "outcome": "failed", "base_sha": None},
+        {"task_id": "t1", "attempt": 2, "event_type": "dispatch",
+         "outcome": None, "base_sha": "sha-2"},
+    ]
+
+
+def test_schedule_event_recording_admits_exactly_one_concurrent_caller(
+    store: StateStore,
+) -> None:
+    errors: list[Exception] = []
+
+    def run_concurrent(record) -> list[bool]:
+        results: list[bool] = []
+
+        def caller() -> None:
+            try:
+                results.append(record())
+            except Exception as exc:  # noqa: BLE001 — asserted below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=caller) for _ in range(16)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        return results
+
+    dispatch_results = run_concurrent(
+        lambda: store.record_dispatch_attempt("race-task", 1, "sha")
+    )
+    completion_results = run_concurrent(
+        lambda: store.record_completion_event("race-task", 1, "done")
+    )
+
+    assert errors == []
+    assert dispatch_results.count(True) == 1
+    assert dispatch_results.count(False) == 15
+    assert completion_results.count(True) == 1
+    assert completion_results.count(False) == 15
+    assert store.schedule_events_for_tasks(["race-task"]) == [
+        {"task_id": "race-task", "attempt": 1, "event_type": "completion",
+         "outcome": "done", "base_sha": None},
+        {"task_id": "race-task", "attempt": 1, "event_type": "dispatch",
+         "outcome": None, "base_sha": "sha"},
+    ]
+
+
+def test_schedule_events_for_tasks_orders_filters_and_skips_empty(
+    store: StateStore,
+) -> None:
+    assert store.schedule_events_for_tasks([]) == []
+    assert store.schedule_events_for_tasks(["missing"]) == []
+
+    store.record_dispatch_attempt("t2", 1, "sha-t2")
+    store.record_completion_event("t1", 2, "failed")
+    store.record_dispatch_attempt("t1", 1, "sha-t1")
+    store.record_completion_event("t1", 1, "done")
+    store.record_completion_event("t2", 1, "done")
+
+    expected_t1 = [
+        {"task_id": "t1", "attempt": 1, "event_type": "completion",
+         "outcome": "done", "base_sha": None},
+        {"task_id": "t1", "attempt": 1, "event_type": "dispatch",
+         "outcome": None, "base_sha": "sha-t1"},
+        {"task_id": "t1", "attempt": 2, "event_type": "completion",
+         "outcome": "failed", "base_sha": None},
+    ]
+    expected_t2 = [
+        {"task_id": "t2", "attempt": 1, "event_type": "completion",
+         "outcome": "done", "base_sha": None},
+        {"task_id": "t2", "attempt": 1, "event_type": "dispatch",
+         "outcome": None, "base_sha": "sha-t2"},
+    ]
+
+    # Ordered by (task_id, attempt, event_type), not insertion or input order.
+    assert store.schedule_events_for_tasks(["t2", "t1"]) == (
+        expected_t1 + expected_t2
+    )
+    assert store.schedule_events_for_tasks(["t2"]) == expected_t2
+    # Duplicate input ids do not duplicate stored rows.
+    assert store.schedule_events_for_tasks(["t1", "t1"]) == expected_t1
 
 
 def test_token_usage_sums_per_level(store: StateStore) -> None:

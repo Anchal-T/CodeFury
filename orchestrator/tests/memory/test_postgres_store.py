@@ -9,19 +9,26 @@ from uuid import uuid4
 import pytest
 
 from orchestrator.contracts import Report, Task
+from orchestrator.memory.postgres_state_schema import _MIGRATIONS
 from orchestrator.memory.postgres_store import PostgresStateStore
 
 DSN = os.environ.get("TEST_POSTGRES_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="TEST_POSTGRES_DSN is not configured")
 
 
-def _task(task_id: str, *, parent_id: str | None = None) -> Task:
+def _task(
+    task_id: str,
+    *,
+    parent_id: str | None = None,
+    dependencies: list[str] | None = None,
+) -> Task:
     return Task(
         id=task_id,
         parent_id=parent_id,
         level=0,
         goal="persist this task",
         deliverable="shared state",
+        dependencies=dependencies or [],
         status="pending",
     )
 
@@ -88,6 +95,8 @@ def test_migrations_are_idempotent_and_restart_preserves_state() -> None:
             "tasks",
             "token_usage",
             "vector_entries",
+            "task_dependencies",
+            "task_schedule_events",
         }.issubset(set(reopened.table_names()))
     finally:
         reopened.close()
@@ -135,3 +144,206 @@ def test_schema_rejects_a_future_migration_version() -> None:
         connection.execute("DELETE FROM state_store_migrations WHERE version=999")
         newer_store.close()
         store.close()
+
+
+def test_schema_version_matches_migration_count() -> None:
+    store = PostgresStateStore(DSN)
+    try:
+        store.init_schema()
+        version = store.connection().execute(
+            "SELECT COALESCE(MAX(version), 0) AS version FROM state_store_migrations"
+        ).fetchone()["version"]
+        assert version == len(_MIGRATIONS)
+        assert {"task_dependencies", "task_schedule_events"}.issubset(
+            set(store.table_names())
+        )
+    finally:
+        store.close()
+
+
+def test_task_dependencies_sync_between_saves() -> None:
+    prefix = f"anc106-{uuid4().hex}-"
+    dep_a, dep_b, task_id = f"{prefix}a", f"{prefix}b", f"{prefix}task"
+    store = PostgresStateStore(DSN)
+    try:
+        store.init_schema()
+        task = _task(task_id, dependencies=[dep_b, dep_a, dep_b])
+        store.save_task(task)
+        assert store.task_dependencies(task_id) == [dep_a, dep_b]
+        assert store.dependents_of(dep_a) == [task_id]
+        assert store.dependents_of(dep_b) == [task_id]
+        assert store.task_dependencies("missing") == []
+        assert store.dependents_of("missing") == []
+
+        store.save_task(_task(task_id, dependencies=[dep_b]))
+        assert store.task_dependencies(task_id) == [dep_b]
+        assert store.dependents_of(dep_a) == []
+
+        store.save_task(_task(task_id, dependencies=[]))
+        assert store.task_dependencies(task_id) == []
+
+        # set_task_status goes through the payload, so dependencies survive.
+        store.save_task(_task(task_id, dependencies=[dep_a]))
+        store.set_task_status(task_id, "in_progress")
+        assert store.task_dependencies(task_id) == [dep_a]
+    finally:
+        store.close()
+
+
+def test_ready_tasks_matches_sqlite_semantics() -> None:
+    prefix = f"anc106-{uuid4().hex}-"
+    parent_id, other_parent = f"{prefix}parent", f"{prefix}other-parent"
+    dep_done, dep_pending = f"{prefix}dep-done", f"{prefix}dep-pending"
+    ghost = f"{prefix}ghost"
+
+    store = PostgresStateStore(DSN)
+    try:
+        store.init_schema()
+        store.save_task(_task(dep_done).model_copy(update={"status": "done"}))
+        store.save_task(_task(dep_pending))
+        store.save_task(
+            _task(f"{prefix}dep-failed").model_copy(update={"status": "failed"})
+        )
+        store.save_task(_task(f"{prefix}free", parent_id=parent_id))
+        store.save_task(
+            _task(
+                f"{prefix}satisfied",
+                parent_id=parent_id,
+                dependencies=[dep_done],
+            )
+        )
+        store.save_task(
+            _task(
+                f"{prefix}blocked-pending",
+                parent_id=parent_id,
+                dependencies=[dep_pending],
+            )
+        )
+        store.save_task(
+            _task(
+                f"{prefix}blocked-failed",
+                parent_id=parent_id,
+                dependencies=[f"{prefix}dep-failed"],
+            )
+        )
+        store.save_task(
+            _task(
+                f"{prefix}blocked-missing",
+                parent_id=parent_id,
+                dependencies=[ghost],
+            )
+        )
+        store.save_task(
+            _task(f"{prefix}already-done", parent_id=parent_id).model_copy(
+                update={"status": "done"}
+            )
+        )
+        store.save_task(_task(f"{prefix}other", parent_id=other_parent))
+
+        # dep-pending itself is pending with no dependencies, so it is ready
+        # in the unfiltered list; pending/failed/missing deps otherwise block.
+        assert [t.id for t in store.ready_tasks()] == [
+            dep_pending,
+            f"{prefix}free",
+            f"{prefix}satisfied",
+            f"{prefix}other",
+        ]
+        assert [t.id for t in store.ready_tasks(parent_id=parent_id)] == [
+            f"{prefix}free",
+            f"{prefix}satisfied",
+        ]
+        assert [t.id for t in store.ready_tasks(parent_id=other_parent)] == [
+            f"{prefix}other"
+        ]
+        assert store.ready_tasks(parent_id="nobody") == []
+
+        store.set_task_status(dep_pending, "done")
+        assert [t.id for t in store.ready_tasks(parent_id=parent_id)] == [
+            f"{prefix}free",
+            f"{prefix}satisfied",
+            f"{prefix}blocked-pending",
+        ]
+
+        # A missing dependency does not count as done until it exists as done.
+        store.save_task(_task(ghost).model_copy(update={"status": "done"}))
+        assert [t.id for t in store.ready_tasks(parent_id=parent_id)] == [
+            f"{prefix}free",
+            f"{prefix}satisfied",
+            f"{prefix}blocked-pending",
+            f"{prefix}blocked-missing",
+        ]
+    finally:
+        store.close()
+
+
+def test_schedule_events_record_once_and_query() -> None:
+    prefix = f"anc106-{uuid4().hex}-"
+    task_id, other_id = f"{prefix}task", f"{prefix}other"
+    store = PostgresStateStore(DSN)
+    try:
+        store.init_schema()
+        assert store.schedule_events_for_tasks([]) == []
+        assert store.schedule_events_for_tasks(["missing"]) == []
+
+        assert store.record_dispatch_attempt(task_id, 1, "sha-1") is True
+        assert store.record_dispatch_attempt(task_id, 1, "sha-other") is False
+        assert store.record_completion_event(task_id, 1, "done") is True
+        assert store.record_completion_event(task_id, 1, "failed") is False
+        assert store.record_completion_event(other_id, 1, "failed") is True
+        assert store.record_dispatch_attempt(other_id, 2, "sha-2") is True
+
+        # First writer wins; ordered by (task_id, attempt, event_type).
+        assert store.schedule_events_for_tasks([other_id, task_id]) == [
+            {"task_id": other_id, "attempt": 1, "event_type": "completion",
+             "outcome": "failed", "base_sha": None},
+            {"task_id": other_id, "attempt": 2, "event_type": "dispatch",
+             "outcome": None, "base_sha": "sha-2"},
+            {"task_id": task_id, "attempt": 1, "event_type": "completion",
+             "outcome": "done", "base_sha": None},
+            {"task_id": task_id, "attempt": 1, "event_type": "dispatch",
+             "outcome": None, "base_sha": "sha-1"},
+        ]
+        assert store.schedule_events_for_tasks([task_id]) == [
+            {"task_id": task_id, "attempt": 1, "event_type": "completion",
+             "outcome": "done", "base_sha": None},
+            {"task_id": task_id, "attempt": 1, "event_type": "dispatch",
+             "outcome": None, "base_sha": "sha-1"},
+        ]
+    finally:
+        store.close()
+
+
+def test_schedule_event_recording_admits_exactly_one_concurrent_caller() -> None:
+    task_id = f"anc106-{uuid4().hex}-race"
+    stores = [PostgresStateStore(DSN) for _ in range(8)]
+    try:
+        for store in stores:
+            store.init_schema()
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            dispatch_results = list(
+                executor.map(
+                    lambda store: store.record_dispatch_attempt(
+                        task_id, 1, "sha"
+                    ),
+                    stores,
+                )
+            )
+            completion_results = list(
+                executor.map(
+                    lambda store: store.record_completion_event(
+                        task_id, 1, "done"
+                    ),
+                    stores,
+                )
+            )
+        assert dispatch_results.count(True) == 1
+        assert completion_results.count(True) == 1
+        assert stores[0].schedule_events_for_tasks([task_id]) == [
+            {"task_id": task_id, "attempt": 1, "event_type": "completion",
+             "outcome": "done", "base_sha": None},
+            {"task_id": task_id, "attempt": 1, "event_type": "dispatch",
+             "outcome": None, "base_sha": "sha"},
+        ]
+    finally:
+        for store in stores:
+            store.close()

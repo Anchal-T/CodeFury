@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 from orchestrator.contracts import Report, Task
+from orchestrator.memory import schedule_persistence
 from orchestrator.memory.postgres_attempts import AttemptLease, PostgresAttemptStore
 from orchestrator.memory.postgres_state_schema import apply_migrations
 
@@ -92,6 +94,8 @@ class PostgresStateStore:
                         task.model_dump_json(),
                     ),
                 )
+                schedule_persistence.sync_task_dependencies(
+                    connection.execute, "%s", task.id, task.dependencies)
 
     def get_task(self, task_id: str) -> Task | None:
         with self._lock:
@@ -131,6 +135,49 @@ class PostgresStateStore:
             ).fetchall()
         return [Task.model_validate_json(row["payload"]) for row in rows]
 
+    def task_dependencies(self, task_id: str) -> list[str]:
+        with self._lock:
+            return schedule_persistence.fetch_task_dependencies(
+                self.connection().execute, "%s", task_id)
+
+    def dependents_of(self, task_id: str) -> list[str]:
+        with self._lock:
+            return schedule_persistence.fetch_dependents_of(
+                self.connection().execute, "%s", task_id)
+
+    def ready_tasks(self, parent_id: str | None = None) -> list[Task]:
+        """Pending tasks whose dependencies are all done, in save order."""
+        with self._lock:
+            payloads = schedule_persistence.fetch_ready_payloads(
+                self.connection().execute, "%s", parent_id, order_by="t.insertion_id")
+        return [Task.model_validate_json(payload) for payload in payloads]
+
+    def _record_schedule_event(
+        self, task_id: str, attempt: int, event_type: str,
+        outcome: str | None, base_sha: str | None,
+    ) -> bool:
+        """Insert one schedule event iff absent; return True iff inserted."""
+        with self._lock:
+            connection = self.connection()
+            with connection.transaction():
+                return schedule_persistence.insert_schedule_event(
+                    connection.execute, "%s", task_id, attempt, event_type,
+                    outcome, base_sha)
+
+    def record_dispatch_attempt(self, task_id: str, attempt: int, base_sha: str) -> bool:
+        """Record the dispatch of ``attempt`` once; False if already recorded."""
+        return self._record_schedule_event(task_id, attempt, "dispatch", None, base_sha)
+
+    def record_completion_event(self, task_id: str, attempt: int, outcome: str) -> bool:
+        """Record the completion of ``attempt`` once; False if already recorded."""
+        return self._record_schedule_event(task_id, attempt, "completion", outcome, None)
+
+    def schedule_events_for_tasks(self, task_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """Recorded schedule events for ``task_ids``, ordered by (task_id, attempt, event_type)."""
+        with self._lock:
+            return schedule_persistence.fetch_schedule_events(
+                self.connection().execute, "%s", task_ids)
+
     def save_report(self, report: Report) -> None:
         with self._lock:
             connection = self.connection()
@@ -167,6 +214,13 @@ class PostgresStateStore:
 
     def authoritative_report(self, task_id: str) -> Report | None:
         return self._attempts.authoritative_report(task_id)
+
+    def count_reports(self, task_id: str) -> int:
+        """Number of reports persisted for ``task_id`` (all attempts)."""
+        with self._lock:
+            return schedule_persistence.fetch_report_count(
+                self.connection().execute, "%s", task_id
+            )
 
     def latest_report(self, task_id: str) -> Report | None:
         with self._lock:

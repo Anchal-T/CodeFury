@@ -99,6 +99,7 @@ def run_worker_task(
     memory: "VectorMemory | None" = None,
     critic: "CriticConfig | None" = None,
     attempt_registry: WorkerAttemptRegistry | None = None,
+    base_sha: str | None = None,
     attempt_lease_seconds: int = 30,
 ) -> Report:
     """Submit one attempt and persist its report exactly once in this process."""
@@ -119,6 +120,7 @@ def run_worker_task(
             tests_timeout=tests_timeout,
             knowledge_context=knowledge_context,
             feedback=feedback,
+            base_sha=base_sha,
             budget=budget,
             runlog=runlog,
             memory=memory,
@@ -145,6 +147,7 @@ def _run_worker_attempt(
     runlog: "RunLogger | None",
     memory: "VectorMemory | None",
     critic: "CriticConfig | None",
+    base_sha: str | None = None,
 ) -> Report:
     ensure_task_persisted(store, task)
     lease = _claim_attempt(
@@ -172,6 +175,7 @@ def _run_worker_attempt(
             runlog=runlog,
             memory=memory,
             critic=critic,
+            base_sha=base_sha,
         )
     except (
         ExecutionOutcomeUnknownError,
@@ -212,6 +216,7 @@ def _run_pipeline(
     runlog: "RunLogger | None" = None,
     memory: "VectorMemory | None" = None,
     critic: "CriticConfig | None" = None,
+    base_sha: str | None = None,
 ) -> Report:
     """Run the pipeline with the lease heartbeat covering its whole duration.
 
@@ -243,6 +248,7 @@ def _run_pipeline(
             runlog=runlog,
             memory=memory,
             critic=critic,
+            base_sha=base_sha,
         )
 
 
@@ -265,6 +271,7 @@ def _run_pipeline_body(
     runlog: "RunLogger | None" = None,
     memory: "VectorMemory | None" = None,
     critic: "CriticConfig | None" = None,
+    base_sha: str | None = None,
 ) -> Report:
     def publish(report: Report, status: str) -> None:
         lease: object | None = attempt_lease
@@ -300,11 +307,12 @@ def _run_pipeline_body(
             return report
 
         prompt = build_worker_prompt(task, knowledge_context, feedback)
+        resolved_base_sha = base_sha if base_sha is not None else base_sha_provider()
         request = ExecutionRequest(
             repo_id=repo_id,
             task_id=task.id,
             attempt=attempt,
-            base_sha=base_sha_provider(),
+            base_sha=resolved_base_sha,
             prompt=prompt,
             test_command=tuple(test_command),
             worker_timeout_s=worker_timeout_s,
