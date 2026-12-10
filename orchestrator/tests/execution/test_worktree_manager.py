@@ -47,9 +47,31 @@ def test_create_makes_worktree_and_branch(
     manager: WorktreeManager, git_repo: Path
 ) -> None:
     path = manager.create("w1")
+    assert path == git_repo / "workspaces" / "worker_w1"
+    assert manager.branch_name("w1") == "orchestrator/worker-w1"
     assert path.is_dir()
     assert "orchestrator/worker-w1" in _git(["branch", "--list"], cwd=git_repo)
     assert str(path) in _git(["worktree", "list"], cwd=git_repo)
+
+
+def test_sanitized_ids_get_distinct_usable_worktrees(
+    manager: WorktreeManager, git_repo: Path
+) -> None:
+    first_id, second_id = "a:b", "a?b"
+    first_branch = manager.branch_name(first_id)
+    second_branch = manager.branch_name(second_id)
+    first_path = manager.worktree_path(first_id)
+    second_path = manager.worktree_path(second_id)
+
+    assert first_branch != second_branch
+    assert first_path != second_path
+    assert manager.create(first_id) == first_path
+    assert manager.create(second_id) == second_path
+    assert first_path.is_dir()
+    assert second_path.is_dir()
+    branches = _git(["branch", "--list"], cwd=git_repo)
+    assert first_branch in branches
+    assert second_branch in branches
 
 
 def test_branch_prefix_namespaces_eval_branches(git_repo: Path, tmp_path: Path) -> None:

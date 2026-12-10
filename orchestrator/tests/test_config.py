@@ -53,6 +53,7 @@ def test_explicit_values_load_from_fixture(tmp_path: Path) -> None:
         "paths:\n"
         "  db: ./custom.db\n"
         "  execution_db: ./worker-executions.db\n"
+        "  assignment_db: ./worker-assignments.db\n"
         "  workspaces: ./ws\n"
         "retries:\n"
         "  max_worker_retries: 1\n",
@@ -63,6 +64,7 @@ def test_explicit_values_load_from_fixture(tmp_path: Path) -> None:
     assert config.execution.worker_timeout_s == 60.0
     assert config.paths.db == Path("./custom.db")
     assert config.paths.execution_db == Path("./worker-executions.db")
+    assert config.paths.assignment_db == Path("./worker-assignments.db")
     assert config.paths.workspaces == Path("./ws")
     assert config.retries.max_worker_retries == 1
 
@@ -74,6 +76,7 @@ def test_missing_file_falls_back_to_defaults() -> None:
     assert config.execution.test_command == DEFAULT_TEST_COMMAND
     assert config.paths.db == Path("./data/orchestrator.db")
     assert config.paths.execution_db == Path("./data/worker-executions.db")
+    assert config.paths.assignment_db == Path("./data/worker-assignments.db")
     assert config.paths.logs == Path("./logs")
     assert config.budgets.worker_tokens == 50000
     assert config.budgets.manager_tokens == 150000
@@ -443,4 +446,110 @@ def test_invalid_runtime_configuration_is_rejected(
         "execution:\n  " + config_text.replace("\n", "\n  ") + "\n", encoding="utf-8"
     )
     with pytest.raises(ValueError, match=message):
+        load_config(config_file)
+
+
+def test_distributed_execution_loads_static_nodes_and_health_timeout(
+    tmp_path: Path,
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "execution:\n"
+        "  executor: distributed\n"
+        "  health_timeout_s: 1.5\n"
+        "  nodes:\n"
+        "    - id: worker-a\n"
+        "      url: http://127.0.0.1:8765\n"
+        "    - id: worker-b\n"
+        "      url: http://[::1]:8766/\n"
+        "    - id: worker-c\n"
+        "      url: http://localhost:8767\n",
+        encoding="utf-8",
+    )
+
+    execution = load_config(config_file).execution
+    assert execution.executor == "distributed"
+    assert execution.health_timeout_s == 1.5
+    assert [(node.node_id, node.base_url) for node in execution.nodes] == [
+        ("worker-a", "http://127.0.0.1:8765"),
+        ("worker-b", "http://[::1]:8766"),
+        ("worker-c", "http://localhost:8767"),
+    ]
+
+
+def test_distributed_execution_requires_at_least_one_node(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("execution:\n  executor: distributed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="execution.nodes.*at least one"):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize("timeout", [0, -1, "nan", "inf", True])
+def test_node_health_timeout_must_be_positive_finite(
+    tmp_path: Path, timeout: object
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        f"execution:\n  health_timeout_s: {timeout}\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="health_timeout_s"):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize(
+    ("nodes_yaml", "message"),
+    [
+        ("nodes: {}", "execution.nodes must be a list"),
+        ("nodes:\n    - url: http://127.0.0.1:8000", r"\.id"),
+        (
+            "nodes:\n    - id: ' '\n      url: http://127.0.0.1:8000",
+            r"\.id",
+        ),
+        (
+            "nodes:\n    - id: worker-a\n      url: http://127.0.0.1:8000\n"
+            "    - id: worker-a\n      url: http://127.0.0.1:8001",
+            "duplicate node ID",
+        ),
+        (
+            "nodes:\n    - id: worker-a\n      url: http://localhost:8000\n"
+            "    - id: worker-b\n      url: http://127.0.0.1:8000/",
+            "duplicate endpoint",
+        ),
+    ],
+)
+def test_invalid_node_configuration_is_rejected(
+    tmp_path: Path, nodes_yaml: str, message: str
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "execution:\n  executor: distributed\n  "
+        + nodes_yaml.replace("\n", "\n  ")
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=message):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://127.0.0.1:8765",
+        "http://example.com:8765",
+        "http://192.168.1.10:8765",
+        "http://127.0.0.2:8765",
+        "http://localhost.evil:8765",
+        "http://user@127.0.0.1:8765",
+        "http://127.0.0.1:8765/prefix",
+    ],
+)
+def test_worker_node_urls_must_be_loopback_http_origins(
+    tmp_path: Path, url: str
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        f"execution:\n  nodes:\n    - id: worker-a\n      url: {url}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="execution.nodes URL"):
         load_config(config_file)

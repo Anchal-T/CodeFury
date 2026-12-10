@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
 import pytest
 from local_executor_support import _git, make_request
 from orchestrator.execution.executor import (
+    ExecutionHandle,
     ExecutionOutcomeUnknownError,
     ExecutionResult,
 )
@@ -35,6 +37,10 @@ class RecoveringClient:
 
     def request(self, method: str, path: str, **_kwargs) -> httpx.Response:
         request = httpx.Request(method, f"http://127.0.0.1{path}")
+        if method == "GET" and path == "/health":
+            return httpx.Response(
+                200, json={"service_id": "stable-service-id"}, request=request
+            )
         if self.unavailable and path.startswith("/executions/"):
             raise httpx.ConnectError("service temporarily unavailable", request=request)
         if (
@@ -180,6 +186,10 @@ def test_lost_submit_response_is_unknown_and_carries_exact_request(
 
         def request(self, method: str, path: str, **kwargs) -> httpx.Response:
             request = httpx.Request(method, f"http://127.0.0.1{path}")
+            if method == "GET" and path == "/health":
+                return httpx.Response(
+                    200, json={"service_id": "stable-service-id"}, request=request
+                )
             if method == "GET" and path.startswith("/bases/"):
                 return httpx.Response(200, json={"present": True}, request=request)
             if method == "POST" and path == "/executions":
@@ -206,5 +216,92 @@ def test_lost_submit_response_is_unknown_and_carries_exact_request(
         assert raised.value.request.attempt == request.attempt
         assert len(client.submissions) == 2
         assert client.submissions[0] == client.submissions[1]
+    finally:
+        remote.shutdown()
+
+
+def test_transient_submit_then_conflict_remains_an_unknown_outcome(
+    tmp_path: Path, git_init
+) -> None:
+    repo = _repo(tmp_path, git_init)
+    worktrees = WorktreeManager(repo, tmp_path / "workspaces")
+
+    class TimeoutThenConflict:
+        def __init__(self) -> None:
+            self.posts: list[dict] = []
+
+        def request(self, method: str, path: str, **kwargs) -> httpx.Response:
+            request = httpx.Request(
+                method,
+                f"http://127.0.0.1{path}",
+                headers=kwargs.get("headers"),
+            )
+            if method == "GET" and path.startswith("/bases/"):
+                return httpx.Response(200, json={"present": True}, request=request)
+            if method == "POST" and path == "/executions":
+                self.posts.append(kwargs)
+                if len(self.posts) == 1:
+                    raise httpx.ReadTimeout("first response was lost", request=request)
+                return httpx.Response(
+                    409,
+                    json={"detail": "service identity changed"},
+                    request=request,
+                )
+            raise AssertionError(f"unexpected request {method} {path}")
+
+    client = TimeoutThenConflict()
+    remote = RemoteExecutor(
+        base_url="http://127.0.0.1:8765",
+        worktrees=worktrees,
+        repo_id="trusted-repo",
+        worker_timeout_s=10.0,
+        max_request_attempts=2,
+        client=client,  # type: ignore[arg-type]
+    )
+    try:
+        with pytest.raises(ExecutionOutcomeUnknownError) as raised:
+            remote.submit(make_request(worktrees), expected_service_id="service-a")
+        assert raised.value.handle is None
+        assert len(client.posts) == 2
+        assert all(
+            post["headers"]["X-CodeFury-Service-ID"] == "service-a"
+            for post in client.posts
+        )
+    finally:
+        remote.shutdown()
+
+
+def test_reattach_restores_request_and_review_context_without_http(
+    tmp_path: Path, git_init
+) -> None:
+    repo = _repo(tmp_path, git_init)
+    worktrees = WorktreeManager(repo, tmp_path / "workspaces")
+
+    class NoHttpClient:
+        def request(self, *_args, **_kwargs):
+            raise AssertionError("reattach must not make an HTTP request")
+
+    remote = RemoteExecutor(
+        base_url="http://127.0.0.1:8765",
+        worktrees=worktrees,
+        repo_id="trusted-repo",
+        worker_timeout_s=10.0,
+        client=NoHttpClient(),  # type: ignore[arg-type]
+    )
+    request = replace(make_request(worktrees), attempt=2)
+    handle = ExecutionHandle("known-remote-id")
+    previous_sha = "c" * 40
+    try:
+        remote.reattach(
+            handle,
+            request,
+            retry_authorized=True,
+            previous_sha=previous_sha,
+        )
+        assert remote._requests[handle.execution_id] == replace(
+            request, repo_id="trusted-repo"
+        )
+        assert remote._last_imported_tips[request.task_id] == previous_sha
+        assert remote._authorized_retries[request.task_id] == request.attempt
     finally:
         remote.shutdown()

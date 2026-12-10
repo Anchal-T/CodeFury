@@ -82,9 +82,13 @@ def _service(
                     log.seek(0)
                     pytest.fail(f"Worker Service exited before startup:\n{log.read()}")
                 try:
-                    return client.get("/health").status_code == 200
+                    response = client.get("/health")
                 except httpx.TransportError:
                     return False
+                if response.status_code != 200:
+                    return False
+                client.headers["X-CodeFury-Service-ID"] = response.json()["service_id"]
+                return True
 
             try:
                 _wait_until(healthy, "Worker Service did not become healthy")

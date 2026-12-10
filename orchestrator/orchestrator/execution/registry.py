@@ -152,6 +152,13 @@ class ExecutionRegistry:
             self._raise_if_outcome_unknown(record)
             return record.state
 
+    def active_count(self) -> int:
+        """Return accepted executions that have not reached a terminal state."""
+        with self._lock:
+            return sum(
+                record.state in {"queued", "running"} for record in self._by_id.values()
+            )
+
     def request(self, handle: ExecutionHandle) -> ExecutionRequest:
         with self._lock:
             return self._record_for(handle).request
@@ -245,13 +252,24 @@ class ExecutionRegistry:
                 record.cancel_finalization_event.set()
         return True
 
-    def resolve_review(self, task_id: str, attempt: int, retry: bool = False) -> None:
+    def resolve_review(
+        self,
+        task_id: str,
+        attempt: int,
+        retry: bool = False,
+        *,
+        require_existing: bool = False,
+    ) -> None:
         """Release a completed attempt and optionally authorize its retry."""
         key = (self.repo_id, task_id, attempt)
         workspace_key = self._workspace_key(task_id)
         with self._lock:
             record = self._records.get(key)
             if record is None:
+                if require_existing:
+                    raise ExecutionNotFoundError(
+                        f"execution for task {task_id!r}, attempt {attempt} not found"
+                    )
                 return
             if record.state in ("queued", "running"):
                 raise RuntimeError(

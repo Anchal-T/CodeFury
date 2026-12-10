@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
@@ -42,22 +43,43 @@ class ReviewRequest(BaseModel):
 
 
 class _WorkerService:
-    def __init__(self, executor: LocalExecutor, worktrees: WorktreeManager) -> None:
+    def __init__(
+        self,
+        executor: LocalExecutor,
+        worktrees: WorktreeManager,
+        *,
+        service_id: str,
+        supported_runtimes: Sequence[str],
+        capacity_slots: int,
+    ) -> None:
         self.executor = executor
         self.worktrees = worktrees
+        self.service_id = service_id
+        self.supported_runtimes = tuple(supported_runtimes)
+        self.capacity_slots = capacity_slots
         self._lock = Lock()
         self._base_lock = Lock()
         self._requests: dict[str, Any] = {}
         self._bundles: dict[str, bytes] = {}
 
-    def submit(self, payload: dict[str, Any]) -> ExecutionHandle:
+    def submit(
+        self,
+        payload: dict[str, Any],
+        *,
+        expected_service_id: str | None = None,
+    ) -> ExecutionHandle:
+        if expected_service_id != self.service_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Worker Service identity does not match the expected service",
+            )
         try:
             request = execution_request_from_json(payload)
         except (KeyError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if request.repo_id != self.executor.repo_id:
             raise HTTPException(status_code=422, detail="unknown repository ID")
-        if not self.base_present(request.base_sha):
+        if not self.base_present(request.base_sha, expected_service_id=self.service_id):
             raise HTTPException(
                 status_code=409,
                 detail=f"base commit {request.base_sha} is not synchronized",
@@ -72,25 +94,65 @@ class _WorkerService:
             self._requests[handle.execution_id] = request
         return handle
 
-    def base_present(self, base_sha: str) -> bool:
+    def base_present(
+        self, base_sha: str, *, expected_service_id: str | None = None
+    ) -> bool:
         try:
             with self._base_lock:
+                self._require_service_identity(expected_service_id)
                 return has_git_commit(self.worktrees.repo_root, base_sha)
         except GitBundleError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    def import_base(self, base_sha: str, bundle: bytes) -> None:
+    def import_base(
+        self,
+        base_sha: str,
+        bundle: bytes,
+        *,
+        expected_service_id: str | None = None,
+    ) -> None:
         try:
             with self._base_lock:
+                self._require_service_identity(expected_service_id)
                 import_base_git_bundle(self.worktrees.repo_root, bundle, base_sha)
         except GitBundleError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    def _require_service_identity(self, expected_service_id: str | None) -> None:
+        if expected_service_id != self.service_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Worker Service identity does not match the expected service",
+            )
 
     def request_for(self, execution_id: str):
         try:
             return self.executor.request_for(ExecutionHandle(execution_id))
         except ExecutionNotFoundError as exc:
             raise HTTPException(status_code=404, detail="execution not found") from exc
+
+    def resolve_review(
+        self,
+        payload: ReviewRequest,
+        *,
+        expected_service_id: str | None = None,
+    ) -> None:
+        if expected_service_id != self.service_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Worker Service identity does not match the expected service",
+            )
+        try:
+            self.executor.resolve_review(
+                payload.task_id,
+                payload.attempt,
+                payload.retry,
+                require_existing=True,
+            )
+        except ExecutionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     def result_for(self, execution_id: str):
         handle = ExecutionHandle(execution_id)
@@ -146,29 +208,76 @@ class _WorkerService:
         return bundle
 
 
-def create_app(executor: LocalExecutor, worktrees: WorktreeManager) -> FastAPI:
+def create_app(
+    executor: LocalExecutor,
+    worktrees: WorktreeManager,
+    *,
+    service_id: str | None = None,
+    supported_runtimes: Sequence[str] | None = None,
+    capacity_slots: int | None = None,
+) -> FastAPI:
     """Build the Worker Service app around a service-owned LocalExecutor."""
-    service = _WorkerService(executor, worktrees)
+    runtime_name = type(executor.runtime).__name__.removesuffix("Runtime").lower()
+    service = _WorkerService(
+        executor,
+        worktrees,
+        service_id=service_id if service_id is not None else executor.service_id,
+        supported_runtimes=(
+            supported_runtimes
+            if supported_runtimes is not None
+            else (runtime_name or "process",)
+        ),
+        capacity_slots=(
+            capacity_slots if capacity_slots is not None else executor.max_workers
+        ),
+    )
     app = FastAPI(title="CodeFury Worker Service", version="0.1.0")
     app.state.worker_service = service
 
     @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "service_id": service.service_id,
+            "supported_runtimes": list(service.supported_runtimes),
+            "capacity_slots": service.capacity_slots,
+            "active_executions": executor.active_executions,
+        }
 
     @app.get("/bases/{base_sha}")
-    def base_status(base_sha: str) -> dict[str, bool]:
-        return {"present": service.base_present(base_sha)}
+    def base_status(
+        base_sha: str,
+        expected_service_id: str | None = Header(
+            default=None, alias="X-CodeFury-Service-ID"
+        ),
+    ) -> dict[str, bool]:
+        return {
+            "present": service.base_present(
+                base_sha, expected_service_id=expected_service_id
+            )
+        }
 
     @app.put("/bases/{base_sha}", status_code=204)
-    async def upload_base(base_sha: str, request: Request) -> Response:
+    async def upload_base(
+        base_sha: str,
+        request: Request,
+        expected_service_id: str | None = Header(
+            default=None, alias="X-CodeFury-Service-ID"
+        ),
+    ) -> Response:
+        service._require_service_identity(expected_service_id)
         bundle = await request.body()
-        service.import_base(base_sha, bundle)
+        service.import_base(base_sha, bundle, expected_service_id=expected_service_id)
         return Response(status_code=204)
 
     @app.post("/executions", status_code=202)
-    def submit_execution(payload: dict[str, Any]) -> dict[str, str]:
-        handle = service.submit(payload)
+    def submit_execution(
+        payload: dict[str, Any],
+        expected_service_id: str | None = Header(
+            default=None, alias="X-CodeFury-Service-ID"
+        ),
+    ) -> dict[str, str]:
+        handle = service.submit(payload, expected_service_id=expected_service_id)
         try:
             state = executor.status(handle)
         except ExecutionOutcomeUnknownError:
@@ -210,11 +319,13 @@ def create_app(executor: LocalExecutor, worktrees: WorktreeManager) -> FastAPI:
         return {"cancelled": cancelled}
 
     @app.post("/reviews", status_code=204)
-    def resolve_review(payload: ReviewRequest) -> Response:
-        try:
-            executor.resolve_review(payload.task_id, payload.attempt, payload.retry)
-        except RuntimeError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    def resolve_review(
+        payload: ReviewRequest,
+        expected_service_id: str | None = Header(
+            default=None, alias="X-CodeFury-Service-ID"
+        ),
+    ) -> Response:
+        service.resolve_review(payload, expected_service_id=expected_service_id)
         return Response(status_code=204)
 
     return app
@@ -254,7 +365,13 @@ def main() -> None:
         )
         try:
             uvicorn.run(
-                create_app(executor, worktrees),
+                create_app(
+                    executor,
+                    worktrees,
+                    service_id=execution_store.service_id,
+                    supported_runtimes=[config.execution.runtime],
+                    capacity_slots=config.concurrency.max_workers,
+                ),
                 host="127.0.0.1",
                 port=args.port,
                 log_level="info",

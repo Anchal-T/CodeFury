@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from orchestrator.execution.distributed_executor import DistributedExecutor
 from orchestrator.execution.executor import Executor
 from orchestrator.execution.local_executor import LocalExecutor
 from orchestrator.execution.remote_executor import RemoteExecutor
@@ -32,9 +33,13 @@ def build_local_executor(
 
 
 def build_executor(
-    config: Config, worktrees: WorktreeManager, repo_root: Path
+    config: Config,
+    worktrees: WorktreeManager,
+    repo_root: Path,
+    *,
+    config_base: Path | None = None,
 ) -> Executor:
-    """Build the configured local or HTTP execution adapter."""
+    """Build the configured local, HTTP, or distributed execution adapter."""
     if config.execution.executor == "local":
         return build_local_executor(config, worktrees, repo_root)
     if config.execution.executor == "remote":
@@ -42,6 +47,25 @@ def build_executor(
             base_url=config.execution.remote_url,
             worktrees=worktrees,
             repo_id=str(repo_root.resolve()),
+            worker_timeout_s=config.execution.worker_timeout_s,
+            request_timeout_s=config.execution.remote_request_timeout_s,
+            poll_interval_s=config.execution.remote_poll_interval_s,
+            connection_recovery_deadline_s=(
+                config.execution.remote_recovery_deadline_s
+            ),
+            max_backoff_s=config.execution.remote_max_backoff_s,
+        )
+    if config.execution.executor == "distributed":
+        assignment_db = config.paths.assignment_db
+        if config_base is not None and not assignment_db.is_absolute():
+            assignment_db = config_base / assignment_db
+        return DistributedExecutor(
+            nodes=config.execution.nodes,
+            worktrees=worktrees,
+            repo_id=str(repo_root.resolve()),
+            runtime=config.execution.runtime,
+            assignment_db=assignment_db,
+            health_timeout_s=config.execution.health_timeout_s,
             worker_timeout_s=config.execution.worker_timeout_s,
             request_timeout_s=config.execution.remote_request_timeout_s,
             poll_interval_s=config.execution.remote_poll_interval_s,

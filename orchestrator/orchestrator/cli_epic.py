@@ -73,7 +73,7 @@ def start(
                 "orchestrator start --epic \"...\" --domain-goal 'goal:domain'"
             )
         worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
-        executor = build_executor(config, worktrees, repo_root)
+        executor = build_executor(config, worktrees, repo_root, config_base=base)
         attempt_registry = WorkerAttemptRegistry()
         knowledge = KnowledgeDocs()
         domains_dir = base / config.paths.domains

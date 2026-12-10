@@ -72,8 +72,20 @@ def test_completed_result_and_bundle_survive_service_restart(
 
     first_store = ExecutionStore(db_path)
     first_executor = _executor(worktrees, runner, first_store)
+    health = {
+        "status": "ok",
+        "service_id": first_store.service_id,
+        "supported_runtimes": ["process"],
+        "capacity_slots": 1,
+        "active_executions": 0,
+    }
     with TestClient(create_app(first_executor, worktrees)) as client:
-        accepted = client.post("/executions", json=execution_request_to_json(request))
+        assert client.get("/health").json() == health
+        accepted = client.post(
+            "/executions",
+            json=execution_request_to_json(request),
+            headers={"X-CodeFury-Service-ID": first_store.service_id},
+        )
         assert accepted.status_code == 202
         execution_id = accepted.json()["execution_id"]
         for _ in range(500):
@@ -96,6 +108,7 @@ def test_completed_result_and_bundle_survive_service_restart(
     second_executor = _executor(worktrees, runner, second_store)
     try:
         with TestClient(create_app(second_executor, worktrees)) as client:
+            assert client.get("/health").json() == health
             after_result = client.get(f"/executions/{execution_id}/result")
             after_bundle = client.get(f"/executions/{execution_id}/bundle")
         assert after_result.status_code == 200

@@ -48,6 +48,7 @@ class LocalExecutor:
         self.worktrees = worktrees
         self.runner = runner
         self.runtime = runtime if runtime is not None else ProcessRuntime()
+        self.max_workers = max_workers
         self._repo_root = worktrees.repo_root.resolve()
         self.repo_id = repo_id or str(self._repo_root)
         configured_timeout = getattr(runner, "timeout", 1800.0)
@@ -91,6 +92,18 @@ class LocalExecutor:
     def status(self, handle: ExecutionHandle) -> ExecutionState:
         return self._registry.status(handle)
 
+    @property
+    def active_executions(self) -> int:
+        """Number of accepted executions that are queued or running."""
+        return self._registry.active_count()
+
+    @property
+    def service_id(self) -> str:
+        """Return the durable service identity or stable repository ID fallback."""
+        if self._durable_lifecycle is not None:
+            return self._durable_lifecycle.store.service_id
+        return self.repo_id
+
     def request_for(self, handle: ExecutionHandle) -> ExecutionRequest:
         return self._registry.request(handle)
 
@@ -115,8 +128,17 @@ class LocalExecutor:
     def cancel(self, handle: ExecutionHandle) -> bool:
         return self._registry.cancel(handle)
 
-    def resolve_review(self, task_id: str, attempt: int, retry: bool = False) -> None:
-        self._registry.resolve_review(task_id, attempt, retry)
+    def resolve_review(
+        self,
+        task_id: str,
+        attempt: int,
+        retry: bool = False,
+        *,
+        require_existing: bool = False,
+    ) -> None:
+        self._registry.resolve_review(
+            task_id, attempt, retry, require_existing=require_existing
+        )
 
     def shutdown(self) -> None:
         self._registry.shutdown()

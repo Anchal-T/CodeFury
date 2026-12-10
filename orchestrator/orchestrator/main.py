@@ -95,7 +95,7 @@ def run(
     # Relative paths in config.yaml resolve against the config file's
     # directory (base), so runtime artifacts stay under orchestrator/.
     worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
-    executor = build_executor(config, worktrees, repo_root)
+    executor = build_executor(config, worktrees, repo_root, config_base=base)
     runlog = setup_logging(base / config.paths.logs)
     with runlog, StateStore(base / config.paths.db) as store, executor:
         store.init_schema()
@@ -167,7 +167,7 @@ def manage(
     )
     runlog = setup_logging(base / config.paths.logs)
     worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
-    executor = build_executor(config, worktrees, repo_root)
+    executor = build_executor(config, worktrees, repo_root, config_base=base)
     with runlog, StateStore(base / config.paths.db) as store, executor:
         store.init_schema()
         memory = auto_memory(store)
@@ -254,7 +254,7 @@ def lead(
     )
     runlog = setup_logging(base / config.paths.logs)
     worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
-    executor = build_executor(config, worktrees, repo_root)
+    executor = build_executor(config, worktrees, repo_root, config_base=base)
     with runlog, StateStore(base / config.paths.db) as store, executor:
         store.init_schema()
         memory = auto_memory(store)

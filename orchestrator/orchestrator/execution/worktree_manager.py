@@ -9,6 +9,7 @@ subprocess invocations with shell=False so this works on Linux and Windows.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import shutil
@@ -37,6 +38,15 @@ def sanitize_worker_id(worker_id: str) -> str:
         "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in cleaned)
         or "unknown"
     )
+
+
+def _worker_name_component(worker_id: str) -> str:
+    sanitized = sanitize_worker_id(worker_id)
+    if sanitized == worker_id:
+        return sanitized
+    # '+' is not emitted by sanitize_worker_id, so encoded and safe IDs stay distinct.
+    digest = hashlib.sha256(worker_id.encode("utf-8")).hexdigest()
+    return f"{sanitized}+{digest}"
 
 
 def find_repo_root(start: Path) -> Path:
@@ -90,7 +100,7 @@ class WorktreeManager:
         return proc.stdout
 
     def branch_name(self, worker_id: str) -> str:
-        return f"{self.branch_prefix}{sanitize_worker_id(worker_id)}"
+        return f"{self.branch_prefix}{_worker_name_component(worker_id)}"
 
     def head_sha(self) -> str:
         return self._require(
@@ -164,7 +174,7 @@ class WorktreeManager:
         return [line.strip() for line in output.splitlines() if line.strip()]
 
     def worktree_path(self, worker_id: str) -> Path:
-        return self.workspaces_dir / f"worker_{sanitize_worker_id(worker_id)}"
+        return self.workspaces_dir / f"worker_{_worker_name_component(worker_id)}"
 
     def create(
         self, worker_id: str, base_sha: str | None = None, *, allow_reuse: bool = False

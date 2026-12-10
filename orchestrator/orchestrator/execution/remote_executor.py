@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock
@@ -104,12 +105,27 @@ class RemoteExecutor:
     def __exit__(self, *_: object) -> None:
         self.shutdown()
 
-    def submit(self, request: ExecutionRequest) -> ExecutionHandle:
+    def submit(
+        self,
+        request: ExecutionRequest,
+        *,
+        expected_service_id: str | None = None,
+    ) -> ExecutionHandle:
         normalized = self._normalize_request(request)
-        self._ensure_base(normalized.base_sha)
+        if expected_service_id is None:
+            expected_service_id = self._discover_service_id()
+        elif (
+            not isinstance(expected_service_id, str) or not expected_service_id.strip()
+        ):
+            raise ExecutionRequestError("expected_service_id must be a nonempty string")
+        self._ensure_base(normalized.base_sha, expected_service_id)
+        headers = {"X-CodeFury-Service-ID": expected_service_id}
         try:
             response = self._request(
-                "POST", "/executions", json=execution_request_to_json(normalized)
+                "POST",
+                "/executions",
+                json=execution_request_to_json(normalized),
+                headers=headers,
             )
         except RemoteTransportError as exc:
             raise ExecutionOutcomeUnknownError(
@@ -138,6 +154,42 @@ class RemoteExecutor:
         with self._lock:
             self._requests[execution_id] = normalized
         return handle
+
+    def reattach(
+        self,
+        handle: ExecutionHandle,
+        request: ExecutionRequest,
+        *,
+        retry_authorized: bool = False,
+        previous_sha: str | None = None,
+    ) -> None:
+        """Restore request and reviewed-branch context for a known remote handle.
+
+        This is intentionally local-only: it performs no HTTP request and is
+        used after coordinator restart before polling a persisted remote ID.
+        """
+        if not isinstance(handle, ExecutionHandle) or not handle.execution_id:
+            raise ExecutionRequestError("reattach requires a known execution handle")
+        if not isinstance(retry_authorized, bool):
+            raise TypeError("retry_authorized must be a boolean")
+        if previous_sha is not None and not _FULL_SHA_RE.fullmatch(previous_sha):
+            raise ExecutionRequestError("previous_sha must be a full Git commit ID")
+        normalized = self._normalize_request(request)
+        with self._lock:
+            existing = self._requests.get(handle.execution_id)
+            if existing is not None and existing != normalized:
+                raise ExecutionConflictError(
+                    "remote handle is already associated with a different request"
+                )
+            self._requests[handle.execution_id] = normalized
+            if previous_sha is None:
+                self._last_imported_tips.pop(normalized.task_id, None)
+            else:
+                self._last_imported_tips[normalized.task_id] = previous_sha
+            if retry_authorized:
+                self._authorized_retries[normalized.task_id] = normalized.attempt
+            else:
+                self._authorized_retries.pop(normalized.task_id, None)
 
     def status(self, handle: ExecutionHandle) -> ExecutionState:
         response = self._request("GET", f"/executions/{handle.execution_id}")
@@ -232,11 +284,25 @@ class RemoteExecutor:
                 "Worker Service returned an invalid cancel result"
             ) from exc
 
-    def resolve_review(self, task_id: str, attempt: int, retry: bool = False) -> None:
+    def resolve_review(
+        self,
+        task_id: str,
+        attempt: int,
+        retry: bool = False,
+        *,
+        expected_service_id: str | None = None,
+    ) -> None:
+        if expected_service_id is None:
+            expected_service_id = self._discover_service_id()
+        if not isinstance(expected_service_id, str) or not expected_service_id.strip():
+            raise RemoteExecutionError(
+                "Worker Service returned an invalid health identity"
+            )
         self._request(
             "POST",
             "/reviews",
             json={"task_id": task_id, "attempt": attempt, "retry": retry},
+            headers={"X-CodeFury-Service-ID": expected_service_id},
         )
         with self._lock:
             if retry:
@@ -247,6 +313,20 @@ class RemoteExecutor:
     def shutdown(self) -> None:
         if self._owns_client:
             self._client.close()
+
+    def _discover_service_id(self) -> str:
+        health = self._request("GET", "/health")
+        try:
+            service_id = health.json()["service_id"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RemoteExecutionError(
+                "Worker Service returned an invalid health identity"
+            ) from exc
+        if not isinstance(service_id, str) or not service_id.strip():
+            raise RemoteExecutionError(
+                "Worker Service returned an invalid health identity"
+            )
+        return service_id
 
     def _normalize_request(self, request: ExecutionRequest) -> ExecutionRequest:
         if not isinstance(request, ExecutionRequest):
@@ -266,11 +346,12 @@ class RemoteExecutor:
                 )
         return replace(request, repo_id=self.repo_id)
 
-    def _ensure_base(self, base_sha: str) -> None:
+    def _ensure_base(self, base_sha: str, expected_service_id: str) -> None:
         """Synchronize an exact base commit before submitting execution work."""
         with self._base_sync_lock:
             path = f"/bases/{base_sha}"
-            response = self._request("GET", path)
+            headers = {"X-CodeFury-Service-ID": expected_service_id}
+            response = self._request("GET", path, headers=headers)
             present = self._base_presence(response)
             if not present:
                 bundle = create_base_git_bundle(self.worktrees.repo_root, base_sha)
@@ -279,8 +360,9 @@ class RemoteExecutor:
                     path,
                     content=bundle,
                     content_type="application/vnd.git.bundle",
+                    headers=headers,
                 )
-                response = self._request("GET", path)
+                response = self._request("GET", path, headers=headers)
                 if not self._base_presence(response):
                     raise RemoteExecutionError(
                         f"Worker Service did not retain synchronized base {base_sha}"
@@ -359,8 +441,10 @@ class RemoteExecutor:
         json: dict | None = None,
         content: bytes | None = None,
         content_type: str | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> httpx.Response:
         last_error: Exception | None = None
+        had_transient_attempt = False
         for attempt in range(self.max_request_attempts):
             try:
                 kwargs: dict[str, Any] = {}
@@ -368,16 +452,21 @@ class RemoteExecutor:
                     kwargs["json"] = json
                 if content is not None:
                     kwargs["content"] = content
+                request_headers = dict(headers or {})
                 if content_type is not None:
-                    kwargs["headers"] = {"Content-Type": content_type}
+                    request_headers["Content-Type"] = content_type
+                if request_headers:
+                    kwargs["headers"] = request_headers
                 response = self._client.request(method, path, **kwargs)
             except httpx.RequestError as exc:
+                had_transient_attempt = True
                 last_error = exc
                 if attempt + 1 < self.max_request_attempts:
                     time.sleep(0.05 * (2**attempt))
                     continue
                 break
             if response.status_code >= 500 and attempt + 1 < self.max_request_attempts:
+                had_transient_attempt = True
                 time.sleep(0.05 * (2**attempt))
                 continue
             if response.is_success:
@@ -387,6 +476,16 @@ class RemoteExecutor:
             except (ValueError, AttributeError):
                 detail = response.text
             message = f"Worker Service {method} {path} failed ({response.status_code}): {detail}"
+            if (
+                method.upper() == "POST"
+                and path == "/executions"
+                and had_transient_attempt
+                and response.status_code in {409, 422}
+            ):
+                raise RemoteTransportError(
+                    f"Worker Service execution POST outcome is uncertain after a "
+                    f"transient attempt: {message}"
+                ) from last_error
             if response.status_code == 404:
                 raise ExecutionNotFoundError(message)
             if response.status_code == 409:
