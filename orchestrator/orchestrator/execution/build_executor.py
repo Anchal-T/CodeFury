@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 from orchestrator.execution.distributed_executor import DistributedExecutor
 from orchestrator.execution.executor import Executor
 from orchestrator.execution.local_executor import LocalExecutor
+from orchestrator.execution.postgres_assignment_store import PostgresAssignmentStore
+from orchestrator.execution.postgres_dispatch_outbox import PostgresDispatchOutbox
 from orchestrator.execution.remote_executor import RemoteExecutor
 from orchestrator.execution.runner import build_runner
 from orchestrator.execution.runtime_factory import build_runtime
@@ -62,15 +64,13 @@ def build_executor(
             assignment_db = config_base / assignment_db
         assignment_store = None
         owns_assignment_store = None
+        dispatch_outbox = None
         if config.storage.backend == "postgres":
-            from orchestrator.execution.postgres_assignment_store import (
-                PostgresAssignmentStore,
-            )
-
             assignment_store = PostgresAssignmentStore(
                 require_postgres_dsn(config.storage)
             )
             owns_assignment_store = True
+            dispatch_outbox = PostgresDispatchOutbox(assignment_store)
         return DistributedExecutor(
             nodes=config.execution.nodes,
             worktrees=worktrees,
@@ -79,6 +79,10 @@ def build_executor(
             assignment_db=assignment_db,
             assignment_store=assignment_store,
             owns_assignment_store=owns_assignment_store,
+            dispatch_outbox=dispatch_outbox,
+            dispatch_recovery_deadline_s=(
+                config.execution.remote_recovery_deadline_s
+            ),
             health_timeout_s=config.execution.health_timeout_s,
             worker_timeout_s=config.execution.worker_timeout_s,
             request_timeout_s=config.execution.remote_request_timeout_s,

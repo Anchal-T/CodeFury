@@ -242,7 +242,11 @@ def test_ready_tasks_matches_sqlite_semantics() -> None:
 
         # dep-pending itself is pending with no dependencies, so it is ready
         # in the unfiltered list; pending/failed/missing deps otherwise block.
-        assert [t.id for t in store.ready_tasks()] == [
+        # The shared test database may hold rows from other tests, so scope
+        # the unfiltered assertion to this test's unique prefix.
+        assert [
+            t.id for t in store.ready_tasks() if t.id.startswith(prefix)
+        ] == [
             dep_pending,
             f"{prefix}free",
             f"{prefix}satisfied",
