@@ -388,7 +388,14 @@ class ExecutionRegistry:
             record.state = "running"
             record.outcome_unknown = None
             record.start_recovery_pending = False
-        result = self._run(record.request, record.handle, record.allow_reuse)
+        try:
+            result = self._run(record.request, record.handle, record.allow_reuse)
+        except Exception as exc:
+            if self._store is not None:
+                raise self._mark_outcome_unknown(
+                    record, "execution runner failed", exc
+                ) from exc
+            raise
         if self._finalize is not None:
             try:
                 result = self._finalize(record.request, result)
@@ -478,7 +485,9 @@ class ExecutionRegistry:
             record.outcome_unknown = message
             if record.cancel_finalization_event is not None:
                 record.cancel_finalization_event.set()
-        return ExecutionOutcomeUnknownError(record.handle, message)
+        return ExecutionOutcomeUnknownError(
+            record.handle, message, request=record.request
+        )
 
     @staticmethod
     def _raise_if_outcome_unknown(record: _ExecutionRecord) -> None:
