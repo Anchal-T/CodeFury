@@ -15,17 +15,21 @@ import pytest
 from orchestrator.config import BudgetsConfig
 from orchestrator.contracts import Task
 from orchestrator.execution.cli_runner import AgentCliRunner
+from orchestrator.execution.executor import (
+    ExecutionHandle,
+    ExecutionOutcomeUnknownError,
+)
 from orchestrator.execution.local_executor import LocalExecutor
 from orchestrator.execution.runner import RunnerResult
 from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.budget import BUDGET_EXHAUSTED_PREFIX, BudgetTracker
+from orchestrator.graph.worker_attempts import WorkerAttemptRegistry
 from orchestrator.graph.worker_node import (
     make_worker_node as _make_worker_node,
 )
 from orchestrator.graph.worker_node import (
     run_worker_task as _run_worker_task,
 )
-from orchestrator.graph.worker_attempts import WorkerAttemptRegistry
 from orchestrator.memory.store import StateStore
 
 FAKE_WORKER = Path(__file__).resolve().parents[2] / "scripts" / "fake_worker.py"
@@ -970,3 +974,68 @@ def test_worker_node_threads_budget_gate_to_pipeline(
         assert store.get_task("t-42").status == "failed"
     finally:
         store.close()
+
+
+def test_unknown_remote_outcome_propagates_without_a_retryable_report(pipeline) -> None:
+    store, worktrees, _runner, passing_tests, _ = pipeline
+    handle = ExecutionHandle("unknown-outcome-id")
+
+    class UnknownExecutor:
+        repo_id = str(worktrees.repo_root.resolve())
+        worker_timeout_s = 10.0
+
+        def submit(self, _request):
+            return handle
+
+        def wait(self, submitted_handle):
+            raise ExecutionOutcomeUnknownError(
+                submitted_handle, "Worker Service is unreachable"
+            )
+
+    task = make_task()
+    store.save_task(task)
+    with pytest.raises(ExecutionOutcomeUnknownError):
+        _run_worker_task(
+            task,
+            store=store,
+            executor=UnknownExecutor(),  # type: ignore[arg-type]
+            repo_id=UnknownExecutor.repo_id,
+            base_sha_provider=worktrees.head_sha,
+            worker_timeout_s=10.0,
+            test_command=passing_tests,
+        )
+    assert store.latest_report(task.id) is None
+    assert store.get_task(task.id).status == "in_progress"
+
+
+def test_unknown_submission_is_not_converted_to_a_failed_report(pipeline) -> None:
+    store, worktrees, _runner, passing_tests, _ = pipeline
+
+    class UnknownSubmitExecutor:
+        repo_id = str(worktrees.repo_root.resolve())
+        worker_timeout_s = 10.0
+
+        def submit(self, request):
+            raise ExecutionOutcomeUnknownError(
+                None,
+                "Worker Service may have accepted the request",
+                request=request,
+            )
+
+        def wait(self, _handle):
+            raise AssertionError("wait must not run after an unknown submission")
+
+    task = make_task()
+    store.save_task(task)
+    with pytest.raises(ExecutionOutcomeUnknownError) as raised:
+        _run_worker_task(
+            task,
+            store=store,
+            executor=UnknownSubmitExecutor(),  # type: ignore[arg-type]
+            repo_id=UnknownSubmitExecutor.repo_id,
+            base_sha_provider=worktrees.head_sha,
+            worker_timeout_s=10.0,
+            test_command=passing_tests,
+        )
+    assert raised.value.handle is None
+    assert store.latest_report(task.id) is None

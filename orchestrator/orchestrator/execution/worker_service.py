@@ -16,10 +16,12 @@ from orchestrator.execution.base_git_bundle import (
     has_git_commit,
     import_base_git_bundle,
 )
+from orchestrator.execution.execution_store import ExecutionStore
 from orchestrator.execution.executor import (
     ExecutionConflictError,
     ExecutionHandle,
     ExecutionNotFoundError,
+    ExecutionOutcomeUnknownError,
     ExecutionRequestError,
 )
 from orchestrator.execution.git_bundle import GitBundleError, create_git_bundle
@@ -85,21 +87,22 @@ class _WorkerService:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     def request_for(self, execution_id: str):
-        with self._lock:
-            request = self._requests.get(execution_id)
-        if request is None:
-            raise HTTPException(status_code=404, detail="execution not found")
-        return request
+        try:
+            return self.executor.request_for(ExecutionHandle(execution_id))
+        except ExecutionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="execution not found") from exc
 
     def result_for(self, execution_id: str):
         handle = ExecutionHandle(execution_id)
         try:
             state = self.executor.status(handle)
+            if state in ("queued", "running"):
+                raise HTTPException(status_code=409, detail="execution is not complete")
+            return self.executor.wait(handle)
         except ExecutionNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        if state in ("queued", "running"):
-            raise HTTPException(status_code=409, detail="execution is not complete")
-        return self.executor.wait(handle)
+        except ExecutionOutcomeUnknownError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     def bundle_for(self, execution_id: str) -> bytes | None:
         result = self.result_for(execution_id)
@@ -110,6 +113,19 @@ class _WorkerService:
             )
         if result.commit_sha.lower() == request.base_sha.lower():
             return None
+        try:
+            durable = self.executor.durable_artifacts(ExecutionHandle(execution_id))
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise HTTPException(
+                status_code=500, detail=f"invalid durable artifacts: {exc}"
+            ) from exc
+        if durable is not None:
+            _stored_result, bundle = durable
+            if bundle is None:
+                raise HTTPException(
+                    status_code=409, detail="durable worker bundle is missing"
+                )
+            return bundle
         with self._lock:
             cached = self._bundles.get(execution_id)
         if cached is not None:
@@ -153,7 +169,12 @@ def create_app(executor: LocalExecutor, worktrees: WorktreeManager) -> FastAPI:
     @app.post("/executions", status_code=202)
     def submit_execution(payload: dict[str, Any]) -> dict[str, str]:
         handle = service.submit(payload)
-        return {"execution_id": handle.execution_id, "state": executor.status(handle)}
+        try:
+            state = executor.status(handle)
+        except ExecutionOutcomeUnknownError:
+            # Preserve the accepted handle; subsequent status requests report 503.
+            state = "running"
+        return {"execution_id": handle.execution_id, "state": state}
 
     @app.get("/executions/{execution_id}")
     def execution_status(execution_id: str) -> dict[str, str]:
@@ -161,6 +182,8 @@ def create_app(executor: LocalExecutor, worktrees: WorktreeManager) -> FastAPI:
             state = executor.status(ExecutionHandle(execution_id))
         except ExecutionNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ExecutionOutcomeUnknownError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return {"execution_id": execution_id, "state": state}
 
     @app.get("/executions/{execution_id}/result")
@@ -176,10 +199,14 @@ def create_app(executor: LocalExecutor, worktrees: WorktreeManager) -> FastAPI:
 
     @app.post("/executions/{execution_id}/cancel")
     def cancel_execution(execution_id: str) -> dict[str, bool]:
+        handle = ExecutionHandle(execution_id)
         try:
-            cancelled = executor.cancel(ExecutionHandle(execution_id))
+            executor.status(handle)
+            cancelled = executor.cancel(handle)
         except ExecutionNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ExecutionOutcomeUnknownError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return {"cancelled": cancelled}
 
     @app.post("/reviews", status_code=204)
@@ -214,23 +241,28 @@ def main() -> None:
     config_base = args.config.resolve().parent
     worktrees = WorktreeManager(repo_root, config_base / config.paths.workspaces)
     runner = build_runner(config.execution)
-    executor = LocalExecutor(
-        worktrees=worktrees,
-        runner=runner,
-        runtime=build_runtime(config.execution, runner=runner),
-        repo_id=args.repo_id,
-        worker_timeout_s=config.execution.worker_timeout_s,
-        max_workers=config.concurrency.max_workers,
-    )
+    execution_store = ExecutionStore(config_base / config.paths.execution_db)
     try:
-        uvicorn.run(
-            create_app(executor, worktrees),
-            host="127.0.0.1",
-            port=args.port,
-            log_level="info",
+        executor = LocalExecutor(
+            worktrees=worktrees,
+            runner=runner,
+            runtime=build_runtime(config.execution, runner=runner),
+            repo_id=args.repo_id,
+            worker_timeout_s=config.execution.worker_timeout_s,
+            max_workers=config.concurrency.max_workers,
+            execution_store=execution_store,
         )
+        try:
+            uvicorn.run(
+                create_app(executor, worktrees),
+                host="127.0.0.1",
+                port=args.port,
+                log_level="info",
+            )
+        finally:
+            executor.shutdown()
     finally:
-        executor.shutdown()
+        execution_store.close()
 
 
 if __name__ == "__main__":

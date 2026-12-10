@@ -52,6 +52,7 @@ def test_explicit_values_load_from_fixture(tmp_path: Path) -> None:
         "  worker_timeout_s: 60\n"
         "paths:\n"
         "  db: ./custom.db\n"
+        "  execution_db: ./worker-executions.db\n"
         "  workspaces: ./ws\n"
         "retries:\n"
         "  max_worker_retries: 1\n",
@@ -61,6 +62,7 @@ def test_explicit_values_load_from_fixture(tmp_path: Path) -> None:
     assert config.execution.worker_command == ["/usr/bin/python3", "agent.py"]
     assert config.execution.worker_timeout_s == 60.0
     assert config.paths.db == Path("./custom.db")
+    assert config.paths.execution_db == Path("./worker-executions.db")
     assert config.paths.workspaces == Path("./ws")
     assert config.retries.max_worker_retries == 1
 
@@ -71,6 +73,7 @@ def test_missing_file_falls_back_to_defaults() -> None:
     assert config.execution.harness == "cli"
     assert config.execution.test_command == DEFAULT_TEST_COMMAND
     assert config.paths.db == Path("./data/orchestrator.db")
+    assert config.paths.execution_db == Path("./data/worker-executions.db")
     assert config.paths.logs == Path("./logs")
     assert config.budgets.worker_tokens == 50000
     assert config.budgets.manager_tokens == 150000
@@ -273,7 +276,9 @@ def test_execution_adapter_defaults_to_local_and_loads_remote(tmp_path: Path) ->
         "  executor: remote\n"
         "  remote_url: http://127.0.0.1:9000\n"
         "  remote_request_timeout_s: 3\n"
-        "  remote_poll_interval_s: 0.1\n",
+        "  remote_poll_interval_s: 0.1\n"
+        "  remote_recovery_deadline_s: 12\n"
+        "  remote_max_backoff_s: 2\n",
         encoding="utf-8",
     )
     remote = load_config(config_file).execution
@@ -281,6 +286,8 @@ def test_execution_adapter_defaults_to_local_and_loads_remote(tmp_path: Path) ->
     assert remote.remote_url == "http://127.0.0.1:9000"
     assert remote.remote_request_timeout_s == 3.0
     assert remote.remote_poll_interval_s == 0.1
+    assert remote.remote_recovery_deadline_s == 12.0
+    assert remote.remote_max_backoff_s == 2.0
     assert load_config(Path("does-not-exist.yaml")).execution.executor == "local"
 
 

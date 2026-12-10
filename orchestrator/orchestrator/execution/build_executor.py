@@ -45,5 +45,9 @@ def build_executor(
             worker_timeout_s=config.execution.worker_timeout_s,
             request_timeout_s=config.execution.remote_request_timeout_s,
             poll_interval_s=config.execution.remote_poll_interval_s,
+            connection_recovery_deadline_s=(
+                config.execution.remote_recovery_deadline_s
+            ),
+            max_backoff_s=config.execution.remote_max_backoff_s,
         )
     raise ValueError(f"unknown execution.executor {config.execution.executor!r}")
