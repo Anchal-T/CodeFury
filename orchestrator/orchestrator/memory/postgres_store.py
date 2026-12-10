@@ -10,6 +10,7 @@ from typing import Any, AsyncIterator
 
 from orchestrator.contracts import Report, Task
 from orchestrator.memory import schedule_persistence
+from orchestrator.memory.postgres_attempts import AttemptLease, PostgresAttemptStore
 from orchestrator.memory.postgres_state_schema import apply_migrations
 
 
@@ -36,6 +37,7 @@ class PostgresStateStore:
         self.dsn = dsn
         self._connection = None
         self._lock = threading.RLock()
+        self._attempts = PostgresAttemptStore(self.connection, self._lock)
 
     def connection(self):
         """Return the lazily opened, thread-safe psycopg connection."""
@@ -192,8 +194,32 @@ class PostgresStateStore:
                     ),
                 )
 
+    def claim_attempt(
+        self, task_id: str, attempt: int, owner_id: str, lease_seconds: int = 30
+    ) -> AttemptLease | None:
+        return self._attempts.claim_attempt(task_id, attempt, owner_id, lease_seconds)
+
+    def heartbeat_attempt(
+        self, lease: AttemptLease, lease_seconds: int = 30
+    ) -> AttemptLease | None:
+        return self._attempts.heartbeat_attempt(lease, lease_seconds)
+
+    def complete_attempt(
+        self,
+        lease: AttemptLease,
+        report: Report,
+        task_status: str | None = None,
+    ) -> bool:
+        return self._attempts.complete_attempt(lease, report, task_status)
+
+    def authoritative_report(self, task_id: str) -> Report | None:
+        return self._attempts.authoritative_report(task_id)
+
     def latest_report(self, task_id: str) -> Report | None:
         with self._lock:
+            authoritative = self._attempts.authoritative_report(task_id)
+            if authoritative is not None:
+                return authoritative
             row = self.connection().execute(
                 "SELECT payload FROM reports WHERE task_id=%s ORDER BY id DESC LIMIT 1",
                 (task_id,),
@@ -205,9 +231,12 @@ class PostgresStateStore:
             rows = self.connection().execute(
                 "SELECT payload FROM reports ORDER BY id"
             ).fetchall()
+            authoritative_reports = self._attempts.authoritative_reports()
         latest: dict[str, Report] = {}
         for row in rows:
             report = Report.model_validate_json(row["payload"])
+            latest[report.task_id] = report
+        for report in authoritative_reports:
             latest[report.task_id] = report
         return list(latest.values())
 
@@ -236,14 +265,7 @@ class PostgresStateStore:
         return [Task.model_validate_json(row["payload"]) for row in rows]
 
     def latest_tokens_by_task(self) -> dict[str, int]:
-        with self._lock:
-            rows = self.connection().execute(
-                "SELECT task_id,tokens_used FROM reports ORDER BY id"
-            ).fetchall()
-        tokens: dict[str, int] = {}
-        for row in rows:
-            tokens[row["task_id"]] = int(row["tokens_used"])
-        return tokens
+        return {report.task_id: int(report.tokens_used) for report in self.latest_reports()}
 
     def upsert_vector_entry(
         self,
