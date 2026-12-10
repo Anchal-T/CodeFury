@@ -1,0 +1,8 @@
+# Dedicated namespace boundary for CodeFury worker Jobs, Pods, and PVCs (ANC-11).
+# All workload resources live here; nothing is cluster-scoped. See README.md.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: codefury-workers
+  labels:
+    app.kubernetes.io/part-of: codefury

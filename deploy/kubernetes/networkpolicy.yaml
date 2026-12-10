@@ -1,0 +1,47 @@
+# Deny-by-default network isolation for the codefury-workers namespace.
+#
+# Enforcement caveat: NetworkPolicy is only honoured by a CNI that implements
+# it. kind's default kindnet CNI does NOT enforce these policies (they are
+# accepted and stored, but traffic is not filtered); Calico or Cilium (or an
+# equivalent enforcing CNI) is required before claiming isolation. See the
+# "NetworkPolicy enforcement" section in README.md before trusting this.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: codefury-workers-default-deny
+  namespace: codefury-workers
+  labels:
+    app.kubernetes.io/part-of: codefury
+spec:
+  # Selects every Pod in the namespace; with policyTypes covering Ingress and
+  # Egress and no rules listed, all traffic is denied by default.
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# Sole exception: DNS resolution to the cluster DNS service in kube-system.
+# Worker Pods otherwise need no egress at all, and no ingress is allowed —
+# the controller reaches Pods through the API server (pods/exec, logs), not
+# over the Pod network.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: codefury-workers-allow-dns-egress
+  namespace: codefury-workers
+  labels:
+    app.kubernetes.io/part-of: codefury
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

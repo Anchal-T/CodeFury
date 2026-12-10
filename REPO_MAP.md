@@ -95,6 +95,10 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/kubernetes_artifacts.py` — collected result/bundle validation for Kubernetes Jobs.
 - `orchestrator/orchestrator/execution/kubernetes_runtime.py` — KubernetesRuntime WorkerRuntime implementation: deterministic Jobs, supervisor exec into the running pod, termination-guarded collection, verified cleanup.
 - `orchestrator/orchestrator/execution/kubernetes_recovery.py` — startup reconciliation of owned Jobs/helper Pods/PVCs against durable execution records.
+- `deploy/kubernetes/namespace.yaml` — codefury-workers namespace for execution resources.
+- `deploy/kubernetes/rbac.yaml` — controller ServiceAccount with namespace-scoped Job/Pod/PVC management plus read-only StorageClass access; worker ServiceAccount with no API permissions and token automount off.
+- `deploy/kubernetes/networkpolicy.yaml` — deny-by-default ingress/egress NetworkPolicies for the worker namespace (DNS egress only).
+- `deploy/kubernetes/README.md` — local kind cluster setup, image loading, RBAC/NetworkPolicy caveats, configuration, and teardown.
 - `orchestrator/orchestrator/execution/worker_service.py` — FastAPI base-sync/execution endpoints, submit-time expected service-identity checks, and health metadata for durable identity, runtime, capacity, and active work.
 - `orchestrator/orchestrator/execution/node_registry.py` — static loopback Worker Node registry with duplicate canonical endpoint rejection, validated health, stable service identity, runtime capabilities, and capacity snapshots.
 - `orchestrator/orchestrator/execution/scheduler.py` — deterministic lowest-relative-utilization selection with runtime, capacity, live-load, and durable-reservation filters.
@@ -151,6 +155,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_kubernetes_artifacts.py` — collected result/bundle validation tests.
 - `orchestrator/tests/execution/test_kubernetes_runtime.py` — KubernetesRuntime unit tests over fakes: prepare callback, supervisor run/timeout, verified cleanup, reconcile/fencing, factory compatibility.
 - `orchestrator/tests/execution/test_kubernetes_config.py` — kubernetes configuration loading/validation tests (explicit context/namespace/storage class, quantity and request-vs-limit checks).
+- `orchestrator/tests/execution/test_kubernetes_e2e.py` — real-kind E2E (CODEFURY_K8S_E2E=1): Manager-flow merge and cleanup, dependent post-merge base, failed-tests-no-merge, three concurrent Jobs, duplicate submission, service-restart fencing, egress probe.
 - `orchestrator/tests/graph/test_dag_driver_outbox.py` — DependencyScheduleDriver over PostgreSQL dispatching through the outbox (dependent only after prerequisite merge, Manager review gates intact) and expired attempt-lease publication refusal.
 - `orchestrator/tests/execution/test_git_bundle.py` — incoming base synchronization and trusted container-result bundle verification tests.
 - `orchestrator/tests/execution/test_docker_runtime.py` — Docker limits/lifecycle, object formats, blocked-marker propagation, and in-container supervisor tests.
