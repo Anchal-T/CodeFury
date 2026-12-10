@@ -41,6 +41,7 @@ def reconcile_service_containers(
             "container",
             "ls",
             "--all",
+            "--no-trunc",
             "--quiet",
             "--filter",
             f"label={_MANAGED_LABEL}=true",
@@ -85,12 +86,15 @@ def reconcile_service_containers(
             owned[container_id] = execution_id
 
     for identifier, execution_id in known.items():
-        if identifier in owned or execution_id in errors:
+        if (
+            identifier in owned
+            or execution_id in errors
+        ):
             continue
         try:
             labels = _inspect_labels(docker_binary, identifier)
         except DockerRuntimeError as exc:
-            if "no such container" in str(exc).lower():
+            if _is_missing_container(exc):
                 continue
             errors[execution_id] = str(exc)
             continue
@@ -111,7 +115,8 @@ def reconcile_service_containers(
                 "container task/attempt labels do not match its durable execution"
             )
             continue
-        owned[identifier] = execution_id
+        if execution_id not in owned.values():
+            owned[identifier] = execution_id
 
     cleaned: set[str] = set()
     for container_id, label_execution_id in owned.items():
@@ -126,7 +131,24 @@ def reconcile_service_containers(
             if label_execution_id:
                 cleaned.add(label_execution_id)
 
+    # Docker starts only after its create callback persists identity. If a
+    # Docker execution has no matching labeled container and no cleanup error,
+    # there is nothing left to clean, including a crash during creation before
+    # identity persistence. Process executions are filtered by the manager.
+    for execution_id, record in records_by_id.items():
+        if (
+            getattr(record, "runtime_kind", None) == "docker"
+            and execution_id not in errors
+            and execution_id not in owned.values()
+        ):
+            cleaned.add(execution_id)
+
     return RuntimeReconciliation(frozenset(cleaned), errors)
+
+
+def _is_missing_container(error: DockerRuntimeError) -> bool:
+    detail = str(error).lower()
+    return "no such container" in detail or "no such object" in detail
 
 
 def _inspect_labels(docker_binary: str, container_id: str) -> dict[str, Any]:
@@ -163,7 +185,7 @@ def remove_owned_container_by_name(
     try:
         labels = _inspect_labels(docker_binary, name)
     except DockerRuntimeError as exc:
-        if "no such container" in str(exc).lower():
+        if _is_missing_container(exc):
             return
         raise
     if not _is_owned(labels, service_id):
@@ -214,7 +236,7 @@ def _stop_and_remove(docker_binary: str, container_id: str) -> None:
     )
     if inspected.returncode != 0:
         detail = inspected.stderr.strip() or inspected.stdout.strip()
-        if "no such container" in detail.lower():
+        if "no such container" in detail.lower() or "no such object" in detail.lower():
             return
         raise DockerRuntimeError(
             f"could not inspect container state {container_id}: {detail}"

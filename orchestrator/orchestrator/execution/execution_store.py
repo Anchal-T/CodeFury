@@ -99,6 +99,56 @@ class ExecutionStore(
             )
             return service_id
 
+    def bind_repository(self, repo_id: str, repo_root: Path) -> None:
+        """Bind this durable store to one repository identity and canonical path.
+
+        A database with prior records but no path binding is ambiguous: older
+        releases persisted repo IDs but did not prove which clone owned them.
+        Such databases must be migrated explicitly instead of being adopted.
+        """
+        canonical_root = repo_root.expanduser().resolve(strict=True)
+        with self._transaction() as conn:
+            rows = {
+                str(row["key"]): str(row["value"])
+                for row in conn.execute(
+                    "SELECT key, value FROM service_meta "
+                    "WHERE key IN ('repo_id', 'repo_root')"
+                )
+            }
+            if rows:
+                if len(rows) != 2:
+                    raise RuntimeError(
+                        "Worker Service database has incomplete repository ownership metadata"
+                    )
+                if rows.get("repo_id") != repo_id:
+                    raise RuntimeError("Worker Service database repository ID mismatch")
+                if os.path.normcase(rows["repo_root"]) != os.path.normcase(
+                    str(canonical_root)
+                ):
+                    raise RuntimeError(
+                        "Worker Service database repository path mismatch"
+                    )
+                return
+
+            tables = (
+                "executions",
+                "workspace_reservations",
+                "review_decisions",
+            )
+            has_records = any(
+                conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+                for table in tables
+            )
+            if has_records:
+                raise RuntimeError(
+                    "Worker Service database has legacy records without a canonical "
+                    "repository path; refusing automatic adoption"
+                )
+            conn.executemany(
+                "INSERT INTO service_meta(key, value) VALUES (?, ?)",
+                (("repo_id", repo_id), ("repo_root", str(canonical_root))),
+            )
+
     def mark_running(self, execution_id: str) -> None:
         self._transition(execution_id, "queued", "running")
 

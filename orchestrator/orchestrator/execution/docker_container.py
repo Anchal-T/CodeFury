@@ -266,9 +266,30 @@ class DockerContainerManager:
     def reconcile(
         self, executions: Sequence[object], *, service_id: str
     ) -> RuntimeReconciliation:
-        return reconcile_service_containers(
-            self.docker_binary, executions, service_id=service_id
+        eligible: list[object] = []
+        errors: dict[str, str] = {}
+        for execution in executions:
+            execution_id = getattr(execution, "execution_id", None)
+            runtime_kind = getattr(execution, "runtime_kind", None)
+            state = getattr(execution, "state", None)
+            cleanup_pending = bool(getattr(execution, "cleanup_pending", False))
+            if runtime_kind == "process":
+                if isinstance(execution_id, str) and (
+                    state == "running"
+                    or cleanup_pending
+                    or getattr(execution, "container_id", None)
+                    or getattr(execution, "container_name", None)
+                ):
+                    errors[execution_id] = (
+                        "process cleanup cannot be confirmed by Docker runtime"
+                    )
+                continue
+            eligible.append(execution)
+        docker_result = reconcile_service_containers(
+            self.docker_binary, eligible, service_id=service_id
         )
+        errors.update(docker_result.cleanup_errors)
+        return RuntimeReconciliation(docker_result.cleaned_execution_ids, errors)
 
     def terminate(self, session: object) -> None:
         if not isinstance(session, _DockerSession) or not session.started:

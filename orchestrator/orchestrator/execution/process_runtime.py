@@ -14,6 +14,8 @@ from orchestrator.execution.tests_runner import run_tests
 class ProcessRuntime:
     """Run the agent and tests directly in the service-owned worktree."""
 
+    kind = "process"
+
     def prepare(
         self,
         request: ExecutionRequest,
@@ -39,10 +41,12 @@ class ProcessRuntime:
         self, executions: Sequence[object], *, service_id: str
     ) -> RuntimeReconciliation:
         del service_id
-        cleaned: set[str] = set()
         errors: dict[str, str] = {}
         for execution in executions:
             execution_id = getattr(execution, "execution_id", None)
+            runtime_kind = getattr(execution, "runtime_kind", None)
+            state = getattr(execution, "state", None)
+            cleanup_pending = bool(getattr(execution, "cleanup_pending", False))
             if getattr(execution, "container_id", None) or getattr(
                 execution, "container_name", None
             ):
@@ -50,9 +54,22 @@ class ProcessRuntime:
                     errors[execution_id] = (
                         "persisted container requires Docker runtime reconciliation"
                     )
-            elif isinstance(execution_id, str):
-                cleaned.add(execution_id)
-        return RuntimeReconciliation(frozenset(cleaned), errors)
+            elif (
+                isinstance(execution_id, str)
+                and runtime_kind == "docker"
+                and (state == "running" or cleanup_pending)
+            ):
+                errors[execution_id] = (
+                    "Docker execution requires Docker runtime reconciliation"
+                )
+            elif (
+                isinstance(execution_id, str)
+                and (state == "running" or cleanup_pending)
+            ):
+                errors[execution_id] = (
+                    "process cleanup cannot be confirmed after service restart"
+                )
+        return RuntimeReconciliation(frozenset(), errors)
 
     def run(
         self, session: object, request: ExecutionRequest, *, runner: Runner

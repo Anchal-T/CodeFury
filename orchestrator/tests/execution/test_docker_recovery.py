@@ -94,3 +94,30 @@ def test_reconcile_refuses_saved_container_with_different_execution_label(
     assert "execution-1" in result.cleanup_errors
     assert "different execution label" in result.cleanup_errors["execution-1"]
     assert not any(command[0] in {"stop", "rm"} for command in commands)
+
+
+def test_reconcile_removes_only_once_when_saved_aliases_match_listed_id(
+    monkeypatch,
+) -> None:
+    commands: list[list[str]] = []
+
+    def fake_docker(_binary, args, **_kwargs):
+        commands.append(args)
+        if args[:3] == ["container", "ls", "--all"]:
+            return subprocess.CompletedProcess(args, 0, "short-id\n", "")
+        if args[0] == "inspect" and args[1] == "--format":
+            return subprocess.CompletedProcess(args, 0, json.dumps(_docker_labels()), "")
+        return subprocess.CompletedProcess(args, 0, "false\n", "")
+
+    monkeypatch.setattr(docker_recovery, "run_docker", fake_docker)
+    record = _record()
+    record.container_id = "full-id"
+    record.container_name = "container-name"
+    result = docker_recovery.reconcile_service_containers(
+        "docker", [record], service_id=SERVICE_ID
+    )
+
+    assert result.cleaned_execution_ids == frozenset({"execution-1"})
+    assert [command for command in commands if command[0] == "rm"] == [
+        ["rm", "--force", "short-id"]
+    ]

@@ -101,6 +101,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_serialization.py` — JSON round-trips for ExecutionRequest and ExecutionResult.
 - `orchestrator/tests/execution/test_worker_service.py` — API/base-commit synchronization, terminal-result idempotency, duplicate submissions, and lost-response retry tests.
 - `orchestrator/tests/execution/test_worker_service_recovery.py` — service-restart retrieval of persisted execution results and Git bundles.
+- `orchestrator/tests/execution/test_execution_store_repository.py` — repository database binding, canonical path handling, and startup rejection before recovery.
+- `orchestrator/tests/execution/test_worker_service_crash.py` — kills the running Worker Service to verify process retry fencing and Docker ownership-based recovery.
 - `orchestrator/tests/execution/test_execution_store.py` — SQLite concurrent idempotence/hash conflicts, stable service ID, exclusive ownership, and persisted review authorization.
 - `orchestrator/tests/execution/test_durable_lifecycle.py` — queued resume, interrupted-running failure, FINALIZING promotion/validation, and cleanup-pending reservation tests.
 - `orchestrator/tests/execution/test_execution_unknown_outcome.py` — cancellation transition races, execution/cancellation finalizer failures, same-handle unknown outcomes, and Worker Service HTTP 503 coverage.

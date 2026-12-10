@@ -28,6 +28,7 @@ class StoredExecution:
     artifact_path: Path | None
     container_id: str | None
     container_name: str | None
+    runtime_kind: str | None
     cleanup_pending: bool
     created_at: str
     updated_at: str
@@ -74,6 +75,7 @@ def execution_from_row(row: sqlite3.Row) -> StoredExecution:
         artifact_path=Path(row["artifact_path"]) if row["artifact_path"] else None,
         container_id=row["container_id"],
         container_name=row["container_name"],
+        runtime_kind=row["runtime_kind"],
         cleanup_pending=bool(row["cleanup_pending"]),
         created_at=row["created_at"],
         updated_at=row["updated_at"],

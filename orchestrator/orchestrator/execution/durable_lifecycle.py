@@ -113,13 +113,12 @@ class DurableExecutionLifecycle:
             error = reconciliation.cleanup_errors.get(record.execution_id)
             if error is not None:
                 self.store.set_cleanup_pending(record.execution_id, True)
-            elif (
-                record.execution_id in reconciliation.cleaned_execution_ids
-                or record.container_id is not None
-                or record.container_name is not None
-                or record.cleanup_pending
-            ):
+            elif record.execution_id in reconciliation.cleaned_execution_ids:
                 self.store.clear_container(record.execution_id)
+            elif record.state == "running":
+                # A host process may have outlived this service process. Runtime
+                # absence is not proof unless reconciliation explicitly confirms it.
+                self.store.set_cleanup_pending(record.execution_id, True)
 
     def _recover_finalizing(self, record: StoredExecution) -> None:
         if record.result is not None:

@@ -26,6 +26,7 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
                 artifact_path TEXT,
                 container_id TEXT,
                 container_name TEXT,
+                runtime_kind TEXT,
                 cleanup_pending INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
                 updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -62,6 +63,7 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
             row["name"] for row in connection.execute("PRAGMA table_info(executions)")
         }
         for name, declaration in (
+            ("runtime_kind", "TEXT"),
             ("created_at", "TEXT NOT NULL DEFAULT ''"),
             ("updated_at", "TEXT NOT NULL DEFAULT ''"),
             ("started_at", "TEXT"),

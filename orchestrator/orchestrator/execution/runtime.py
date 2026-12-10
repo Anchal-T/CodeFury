@@ -32,6 +32,8 @@ class RuntimeResult:
 class WorkerRuntime(Protocol):
     """Own the environment from preparation through cleanup for one execution."""
 
+    kind: str
+
     def prepare(
         self,
         request: ExecutionRequest,

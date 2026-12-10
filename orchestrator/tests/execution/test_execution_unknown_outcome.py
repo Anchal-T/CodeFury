@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from local_executor_support import _git, make_request
 from orchestrator.execution.execution_store import ExecutionStore
 from orchestrator.execution.executor import (
+    ExecutionConflictError,
     ExecutionHandle,
     ExecutionOutcomeUnknownError,
 )
@@ -281,7 +282,7 @@ def test_execution_run_exception_is_unknown_and_keeps_workspace_reserved(
         with pytest.raises(RuntimeError, match="not complete"):
             executor.resolve_review(request.task_id, request.attempt, retry=True)
         retry = replace(request, attempt=request.attempt + 1)
-        with pytest.raises(Exception, match="workspace|reservation|active"):
+        with pytest.raises(ExecutionConflictError, match="workspace"):
             executor.submit(retry)
     finally:
         executor.shutdown()

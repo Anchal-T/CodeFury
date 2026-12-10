@@ -37,6 +37,8 @@ _PYTHON_EXECUTABLE_RE = re.compile(r"^python(?:3(?:\.\d+)*)?(?:\.exe)?$", re.IGN
 class DockerRuntime:
     """Implement WorkerRuntime by delegating container lifecycle to its manager."""
 
+    kind = "docker"
+
     def __init__(
         self, *, docker_config: DockerRuntimeConfig, docker_binary: str = "docker"
     ) -> None:
