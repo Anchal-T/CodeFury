@@ -8,7 +8,7 @@ manager are all injected, so the loop is unit-testable without a real LLM.
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from typing import TYPE_CHECKING
 
 from orchestrator.contracts import Report, Task
@@ -31,6 +31,7 @@ from orchestrator.graph.worker_attempts import WorkerAttemptRegistry
 from orchestrator.graph.worker_attempt_leases import (
     claim_attempt as _claim_attempt,
     best_effort_side_effect,
+    ensure_task_persisted,
     persist_attempt_report as _persist_attempt_report,
 )
 from orchestrator.memory.store import StateStore
@@ -145,6 +146,7 @@ def _run_worker_attempt(
     memory: "VectorMemory | None",
     critic: "CriticConfig | None",
 ) -> Report:
+    ensure_task_persisted(store, task)
     lease = _claim_attempt(
         store, task.id, attempt, lease_seconds=attempt_lease_seconds
     )
@@ -211,6 +213,66 @@ def _run_pipeline(
     memory: "VectorMemory | None" = None,
     critic: "CriticConfig | None" = None,
 ) -> Report:
+    """Run the pipeline with the lease heartbeat covering its whole duration.
+
+    Renewal starts before the budget dispatch wait — that wait can outlast
+    the lease when a capped level serializes workers — and stops only
+    after the fenced report below has been published.
+    """
+    with ExitStack() as stack:
+        heartbeat = None
+        if attempt_lease is not None:
+            heartbeat = stack.enter_context(
+                AttemptHeartbeat(store, attempt_lease, attempt_lease_seconds)  # type: ignore[arg-type]
+            )
+        return _run_pipeline_body(
+            task,
+            store=store,
+            executor=executor,
+            repo_id=repo_id,
+            base_sha_provider=base_sha_provider,
+            worker_timeout_s=worker_timeout_s,
+            test_command=test_command,
+            attempt=attempt,
+            attempt_lease=attempt_lease,
+            heartbeat=heartbeat,
+            tests_timeout=tests_timeout,
+            knowledge_context=knowledge_context,
+            feedback=feedback,
+            budget=budget,
+            runlog=runlog,
+            memory=memory,
+            critic=critic,
+        )
+
+
+def _run_pipeline_body(
+    task: Task,
+    *,
+    store: StateStore,
+    executor: Executor,
+    repo_id: str,
+    base_sha_provider: Callable[[], str],
+    worker_timeout_s: float,
+    test_command: list[str],
+    attempt: int,
+    attempt_lease: object | None,
+    heartbeat: AttemptHeartbeat | None,
+    tests_timeout: float,
+    knowledge_context: str = "",
+    feedback: str = "",
+    budget: BudgetTracker | None = None,
+    runlog: "RunLogger | None" = None,
+    memory: "VectorMemory | None" = None,
+    critic: "CriticConfig | None" = None,
+) -> Report:
+    def publish(report: Report, status: str) -> None:
+        lease: object | None = attempt_lease
+        if heartbeat is not None:
+            heartbeat.raise_if_lost()
+            lease = heartbeat.lease
+        _persist_attempt_report(store, task, report, status, lease)
+
     if runlog is not None:
         runlog.event("task_start", task_id=task.id, level=task.level)
 
@@ -226,9 +288,7 @@ def _run_pipeline(
                 tokens_used=0,
                 blockers=[budget.blocker(task.level)],  # type: ignore[union-attr]
             )
-            _persist_attempt_report(
-                store, task, report, "failed", attempt_lease
-            )
+            publish(report, "failed")
             if runlog is not None:
                 best_effort_side_effect(
                     task.id,
@@ -251,17 +311,10 @@ def _run_pipeline(
             test_timeout_s=tests_timeout,
             commit_message=f"worker({task.id}): {task.goal}",
         )
-        if attempt_lease is None:
-            handle = executor.submit(request)
-            result = executor.wait(handle)
-        else:
-            with AttemptHeartbeat(
-                store, attempt_lease, attempt_lease_seconds  # type: ignore[arg-type]
-            ) as heartbeat:
-                handle = executor.submit(request)
-                result = executor.wait(handle)
+        handle = executor.submit(request)
+        result = executor.wait(handle)
+        if heartbeat is not None:
             heartbeat.raise_if_lost()
-            attempt_lease = heartbeat.lease
         tokens_used = tokens_from_output(result.stdout, result.stderr)
         if budget is not None:
             budget.record(task.level, tokens_used)
@@ -289,7 +342,7 @@ def _run_pipeline(
                 if runlog is not None:
                     runlog.event("critic", task_id=task.id, warnings=critique.warnings)
         status = "failed" if blockers else "review"
-        _persist_attempt_report(store, task, report, status, attempt_lease)
+        publish(report, status)
         if runlog is not None:
             best_effort_side_effect(
                 task.id,

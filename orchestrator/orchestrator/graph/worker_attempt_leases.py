@@ -16,6 +16,19 @@ from orchestrator.memory.store import StateStore
 _LOGGER = logging.getLogger(__name__)
 
 
+def ensure_task_persisted(store: StateStore, task: Task) -> None:
+    """Persist a fresh task so its first attempt can be claimed.
+
+    PostgreSQL claims require an existing task row. An already-persisted
+    row is left untouched: saving the local copy could overwrite the
+    status another owner has since published.
+    """
+    get_task = getattr(store, "get_task", None)
+    if callable(get_task) and get_task(task.id) is not None:
+        return
+    store.save_task(task)
+
+
 def claim_attempt(
     store: StateStore, task_id: str, attempt: int, *, lease_seconds: int
 ) -> object | None:
