@@ -154,67 +154,75 @@ class AssignmentStore:
         candidates: Sequence[WorkerNodeStatus],
         runtime: str,
     ) -> StoredAssignment:
-        request_json, request_hash = canonical_request(request)
         with self._transaction() as connection:
-            existing = connection.execute(
-                "SELECT * FROM distributed_assignments "
+            return self.reserve_or_get_on(connection, request, candidates, runtime)
+
+    def reserve_or_get_on(
+        self, connection,
+        request: ExecutionRequest,
+        candidates: Sequence[WorkerNodeStatus],
+        runtime: str,
+    ) -> StoredAssignment:
+        request_json, request_hash = canonical_request(request)
+        existing = connection.execute(
+            "SELECT * FROM distributed_assignments "
+            "WHERE repo_id=? AND task_id=? AND attempt=?",
+            (request.repo_id, request.task_id, request.attempt),
+        ).fetchone()
+        if existing is not None:
+            if existing["request_hash"] != request_hash:
+                raise ExecutionConflictError(
+                    "an assignment already exists for this repository, task, and "
+                    "attempt with different inputs"
+                )
+            return self.from_row(existing)
+
+        if request.attempt > 1:
+            authorization = connection.execute(
+                "SELECT retry FROM assignment_reviews "
                 "WHERE repo_id=? AND task_id=? AND attempt=?",
-                (request.repo_id, request.task_id, request.attempt),
+                (request.repo_id, request.task_id, request.attempt - 1),
             ).fetchone()
-            if existing is not None:
-                if existing["request_hash"] != request_hash:
-                    raise ExecutionConflictError(
-                        "an assignment already exists for this repository, task, and "
-                        "attempt with different inputs"
-                    )
-                return self._from_row(existing)
-
-            if request.attempt > 1:
-                authorization = connection.execute(
-                    "SELECT retry FROM assignment_reviews "
-                    "WHERE repo_id=? AND task_id=? AND attempt=?",
-                    (request.repo_id, request.task_id, request.attempt - 1),
-                ).fetchone()
-                if authorization is None or not bool(authorization["retry"]):
-                    raise ExecutionConflictError(
-                        f"retry for task {request.task_id!r} was not authorized by review"
-                    )
-
-            selected = NodeScheduler.select(
-                candidates, runtime, self._loads_by_node(connection)
-            )
-            if not selected.service_id:
-                raise ValueError(
-                    f"worker node {selected.node_id!r} has no service identity"
+            if authorization is None or not bool(authorization["retry"]):
+                raise ExecutionConflictError(
+                    f"retry for task {request.task_id!r} was not authorized by review"
                 )
 
-            execution_id = str(uuid4())
-            now = self._utc_now()
-            connection.execute(
-                "INSERT INTO distributed_assignments("
-                "execution_id, repo_id, task_id, attempt, request_json, request_hash, "
-                "node_id, base_url, service_id, state, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)",
-                (
-                    execution_id,
-                    request.repo_id,
-                    request.task_id,
-                    request.attempt,
-                    request_json,
-                    request_hash,
-                    selected.node_id,
-                    selected.base_url,
-                    selected.service_id,
-                    now,
-                    now,
-                ),
+        selected = NodeScheduler.select(
+            candidates, runtime, self._loads_by_node(connection)
+        )
+        if not selected.service_id:
+            raise ValueError(
+                f"worker node {selected.node_id!r} has no service identity"
             )
-            row = connection.execute(
-                "SELECT * FROM distributed_assignments WHERE execution_id=?",
-                (execution_id,),
-            ).fetchone()
-            assert row is not None
-            return self._from_row(row)
+
+        execution_id = str(uuid4())
+        now = self.utc_now()
+        connection.execute(
+            "INSERT INTO distributed_assignments("
+            "execution_id, repo_id, task_id, attempt, request_json, request_hash, "
+            "node_id, base_url, service_id, state, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)",
+            (
+                execution_id,
+                request.repo_id,
+                request.task_id,
+                request.attempt,
+                request_json,
+                request_hash,
+                selected.node_id,
+                selected.base_url,
+                selected.service_id,
+                now,
+                now,
+            ),
+        )
+        row = connection.execute(
+            "SELECT * FROM distributed_assignments WHERE execution_id=?",
+            (execution_id,),
+        ).fetchone()
+        assert row is not None
+        return self.from_row(row)
 
     def get_by_id(self, execution_id: str) -> StoredAssignment | None:
         with self._lock:
@@ -226,7 +234,7 @@ class AssignmentStore:
                 )
                 .fetchone()
             )
-        return self._from_row(row) if row is not None else None
+        return self.from_row(row) if row is not None else None
 
     def get_for_request(
         self, repo_id: str, task_id: str, attempt: int
@@ -241,7 +249,7 @@ class AssignmentStore:
                 )
                 .fetchone()
             )
-        return self._from_row(row) if row is not None else None
+        return self.from_row(row) if row is not None else None
 
     def get_existing(self, request: ExecutionRequest) -> StoredAssignment | None:
         """Return a prior request assignment or reject changed inputs."""
@@ -326,7 +334,7 @@ class AssignmentStore:
                 connection.execute(
                     "UPDATE distributed_assignments SET remote_execution_id=?, "
                     "updated_at=? WHERE execution_id=?",
-                    (remote_id, self._utc_now(), execution_id),
+                    (remote_id, self.utc_now(), execution_id),
                 )
 
     def set_state(
@@ -354,7 +362,7 @@ class AssignmentStore:
             if result is not None
             else None
         )
-        now = self._utc_now()
+        now = self.utc_now()
         with self._transaction() as connection:
             row = connection.execute(
                 "SELECT state, result_json, remote_execution_id "
@@ -452,7 +460,7 @@ class AssignmentStore:
                         "review decision conflicts with persisted decision"
                     )
                 return
-            now = self._utc_now()
+            now = self.utc_now()
             connection.execute(
                 "INSERT INTO assignment_reviews("
                 "repo_id, task_id, attempt, retry, previous_commit_sha, created_at) "
@@ -488,15 +496,21 @@ class AssignmentStore:
         if next_attempt <= 1:
             return False, None
         with self._lock:
-            row = (
-                self._conn()
-                .execute(
-                    "SELECT retry, previous_commit_sha FROM assignment_reviews "
-                    "WHERE repo_id=? AND task_id=? AND attempt=?",
-                    (repo_id, task_id, next_attempt - 1),
-                )
-                .fetchone()
+            return self.retry_context_on(
+                self._conn(), repo_id, task_id, next_attempt
             )
+
+    @staticmethod
+    def retry_context_on(
+        connection, repo_id: str, task_id: str, next_attempt: int
+    ) -> tuple[bool, str | None]:
+        if next_attempt <= 1:
+            return False, None
+        row = connection.execute(
+            "SELECT retry, previous_commit_sha FROM assignment_reviews "
+            "WHERE repo_id=? AND task_id=? AND attempt=?",
+            (repo_id, task_id, next_attempt - 1),
+        ).fetchone()
         if row is None:
             return False, None
         return bool(row["retry"]), row["previous_commit_sha"]
@@ -529,7 +543,7 @@ class AssignmentStore:
         return {row["node_id"]: row["assignment_count"] for row in rows}
 
     @staticmethod
-    def _from_row(row: sqlite3.Row) -> StoredAssignment:
+    def from_row(row: sqlite3.Row) -> StoredAssignment:
         result = (
             execution_result_from_json(json.loads(row["result_json"]))
             if row["result_json"]
@@ -557,7 +571,7 @@ class AssignmentStore:
         return self._connection
 
     @staticmethod
-    def _utc_now() -> str:
+    def utc_now() -> str:
         return datetime.now(UTC).isoformat(timespec="milliseconds")
 
     def close(self) -> None:

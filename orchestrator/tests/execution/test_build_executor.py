@@ -10,6 +10,7 @@ from orchestrator.config import (
     StorageConfig,
     WorkerNodeConfig,
 )
+from orchestrator.execution import build_executor as build_executor_module
 from orchestrator.execution.build_executor import build_executor, build_local_executor
 from orchestrator.execution.distributed_executor import DistributedExecutor
 from orchestrator.execution.remote_executor import RemoteExecutor
@@ -90,8 +91,6 @@ def test_build_executor_selects_distributed_and_resolves_assignment_db(
 def test_build_executor_uses_and_owns_postgres_assignment_store(
     tmp_path: Path, git_init, monkeypatch
 ) -> None:
-    from orchestrator.execution import postgres_assignment_store
-
     repo = tmp_path / "repo"
     repo.mkdir()
     git_init(repo)
@@ -108,7 +107,7 @@ def test_build_executor_uses_and_owns_postgres_assignment_store(
             self.closed = True
 
     monkeypatch.setattr(
-        postgres_assignment_store,
+        build_executor_module,
         "PostgresAssignmentStore",
         FakePostgresAssignmentStore,
     )
@@ -125,5 +124,7 @@ def test_build_executor_uses_and_owns_postgres_assignment_store(
     assert isinstance(built, DistributedExecutor)
     assert built._assignments is made[0]
     assert built._owns_assignments is True
+    assert built._outbox is not None
+    assert built._dispatcher is not None
     built.shutdown()
     assert made[0].closed is True

@@ -16,7 +16,7 @@ from typing import Self
 
 from orchestrator.execution.assignment_store import AssignmentStore
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _RESERVATION_LOCK_KEY = 0x434F444546555259
 
 
@@ -160,6 +160,81 @@ class PostgresAssignmentStore(AssignmentStore):
                     PRIMARY KEY(repo_id, task_id, attempt)
                 )"""
             )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS dispatch_outbox (
+                    event_id TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    repo_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    attempt INTEGER NOT NULL CHECK (attempt > 0),
+                    immutable_payload TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    effective_payload TEXT,
+                    effective_payload_hash TEXT,
+                    assignment_id TEXT
+                        REFERENCES distributed_assignments(execution_id)
+                        ON DELETE SET NULL,
+                    node_id TEXT,
+                    base_url TEXT,
+                    service_id TEXT,
+                    remote_execution_id TEXT,
+                    state TEXT NOT NULL CHECK (
+                        state IN ('PENDING', 'CLAIMED', 'ACKNOWLEDGED',
+                                  'RETRY_WAIT', 'UNKNOWN', 'REJECTED')
+                    ),
+                    claim_owner TEXT,
+                    claim_generation BIGINT NOT NULL DEFAULT 0,
+                    claim_expires_at TIMESTAMPTZ,
+                    delivery_attempts INTEGER NOT NULL DEFAULT 0,
+                    available_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+                    acknowledged_at TIMESTAMPTZ,
+                    last_error TEXT,
+                    error_kind TEXT,
+                    UNIQUE(repo_id, task_id, attempt)
+                )"""
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS dispatch_outbox_claimable "
+                "ON dispatch_outbox(state, available_at, created_at)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS dispatch_outbox_expired_claims "
+                "ON dispatch_outbox(claim_expires_at) WHERE state = 'CLAIMED'"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS dispatch_outbox_task_attempt "
+                "ON dispatch_outbox(task_id, attempt)"
+            )
+            connection.execute(
+                """CREATE OR REPLACE FUNCTION reject_dispatch_payload_update()
+                RETURNS trigger AS $$
+                BEGIN
+                    IF NEW.immutable_payload IS DISTINCT FROM OLD.immutable_payload
+                       OR NEW.payload_hash IS DISTINCT FROM OLD.payload_hash
+                       OR NEW.idempotency_key IS DISTINCT FROM OLD.idempotency_key
+                       OR NEW.repo_id IS DISTINCT FROM OLD.repo_id
+                       OR NEW.task_id IS DISTINCT FROM OLD.task_id
+                       OR NEW.attempt IS DISTINCT FROM OLD.attempt THEN
+                        RAISE EXCEPTION 'dispatch outbox intent is immutable';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$ LANGUAGE plpgsql"""
+            )
+            payload_guard = connection.execute(
+                """SELECT 1 FROM pg_trigger WHERE tgrelid =
+                'dispatch_outbox'::regclass AND tgname = %s AND NOT tgisinternal""",
+                ("dispatch_outbox_immutable",),
+            ).fetchone()
+            if payload_guard is None:
+                connection.execute(
+                    """CREATE TRIGGER dispatch_outbox_immutable
+                    BEFORE UPDATE ON dispatch_outbox
+                    FOR EACH ROW EXECUTE FUNCTION reject_dispatch_payload_update()"""
+                )
             if row is None:
                 connection.execute(
                     "INSERT INTO assignment_schema_version(singleton, version) "
@@ -171,6 +246,26 @@ class PostgresAssignmentStore(AssignmentStore):
                     "UPDATE assignment_schema_version SET version=%s WHERE singleton=1",
                     (_SCHEMA_VERSION,),
                 )
+
+    @contextmanager
+    def shared_transaction(self) -> Iterator[_PostgresConnection]:
+        """Run caller SQL on this store's connection in one transaction.
+
+        Used by the dispatch outbox so an assignment reservation, its
+        binding, and the outbox transition commit atomically. The caller
+        must not perform external work inside the block.
+        """
+        with self._transaction() as connection:
+            yield connection
+
+    def raw_connection(self):
+        """Return the underlying psycopg connection (same package use)."""
+        return self._raw_connection()
+
+    @property
+    def lock(self) -> threading.RLock:
+        """Lock serializing access to the shared connection."""
+        return self._lock
 
     @contextmanager
     def _transaction(self) -> Iterator[_PostgresConnection]:

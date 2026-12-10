@@ -77,6 +77,14 @@ _Avoid_: error message, retry reason (that's a Blocker; feedback is the whole bl
 The deterministic quality check run over each worker's committed diff and Report (test-file tampering, forbidden paths, churn sanity, BLOCKED.md inconsistency), producing `critic:`-prefixed warnings on the Report. Advisory by default; the manager's strict mode promotes warnings to blockers, feeding retry feedback.
 _Avoid_: linter, reviewer (that's a role; the critic is a heuristic pass)
 
+**Dispatch intent**:
+The durable PostgreSQL outbox record (Stage A prepare, Stage B reserve/bind) that commits an execution's immutable request and pinned Worker Service assignment before any remote submission, so a crash or lost HTTP response reconciles to the same execution instead of losing or duplicating it.
+_Avoid_: message, job record
+
+**Dispatch claim**:
+A dispatcher's temporary, generation-fenced ownership of one dispatch intent during delivery. Distinct from a task-attempt lease: the claim fences who may acknowledge dispatch; the lease fences who may publish the attempt's Report.
+_Avoid_: task lease, lock
+
 **Eval replay** (Phase 12):
 Re-running level-0 tasks from a saved run through the current pipeline (current prompts, harness, knowledge, critic) and comparing pass rates and token burn against the source reports — the regression harness for prompt/config/self-improvement changes. Read-only against the source database; replay worktrees and branches are namespaced (`orchestrator/eval-`) and never merged.
 _Avoid_: benchmark (that implies a fixed suite), test run (that's the per-worktree gate)
