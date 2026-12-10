@@ -11,7 +11,6 @@ event to REJECTED (and releases the reservation).
 
 from __future__ import annotations
 
-import json
 import logging
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -28,8 +27,8 @@ from orchestrator.execution.dispatch_outbox import (
     DispatchOutbox,
     StaleDispatchClaimError,
     StoredDispatchEvent,
+    verified_effective_request,
 )
-from orchestrator.execution.execution_store_models import canonical_request
 from orchestrator.execution.executor import (
     ExecutionConflictError,
     ExecutionRequest,
@@ -43,7 +42,6 @@ from orchestrator.execution.review_delivery import (
     pinned_remote,
 )
 from orchestrator.execution.scheduler import NoCapacityError
-from orchestrator.execution.serialization import execution_request_from_json
 
 logger = logging.getLogger(__name__)
 
@@ -67,9 +65,11 @@ class DispatchDispatcher:
         runtime: str,
         registry: NodeRegistryLike,
         identity_verifier: IdentityVerifier,
+        repo_id: str,
         dispatcher_id: str | None = None,
         claim_lease_s: float = 120.0,
     ) -> None:
+        self._repo_id = repo_id
         self._outbox = outbox
         self._assignments = assignments
         self._remotes = dict(remotes)
@@ -96,7 +96,10 @@ class DispatchDispatcher:
         excluded_nodes: frozenset[str] = frozenset(),
     ) -> list[DeliveryOutcome]:
         claims = self._outbox.claim_available(
-            self.dispatcher_id, limit=limit, lease_s=self._claim_lease_s
+            self.dispatcher_id,
+            repo_id=self._repo_id,
+            limit=limit,
+            lease_s=self._claim_lease_s,
         )
         outcomes: list[DeliveryOutcome] = []
         for claim in claims:
@@ -261,7 +264,7 @@ class DispatchDispatcher:
             )
             return DeliveryOutcome(state="REJECTED", event=event, error_kind="superseded")
         excluded = set(excluded_nodes)
-        prior_node = self._sync_prior_review(event)
+        prior_node = self._reviews.sync_prior_excluded_node(event)
         if prior_node is not None:
             excluded.add(prior_node)
         probe = candidates if candidates is not None else self._registry.probe()
@@ -286,8 +289,8 @@ class DispatchDispatcher:
                 claim, [], self._runtime
             )
         else:
-            effective = self._verified_effective(event)
-        excluded_node = self._sync_prior_review(event)
+            effective = verified_effective_request(event)
+        excluded_node = self._reviews.sync_prior_excluded_node(event)
         if excluded_node is not None and excluded_node == assignment.node_id:
             return self._unknown(
                 claim,
@@ -297,18 +300,6 @@ class DispatchDispatcher:
             )
         return assignment, effective
 
-    def _verified_effective(self, event: StoredDispatchEvent) -> ExecutionRequest:
-        if event.effective_payload is None:
-            raise RuntimeError("bound dispatch event has no effective payload")
-        effective = execution_request_from_json(json.loads(event.effective_payload))
-        if event.effective_payload_hash is not None:
-            _, verified_hash = canonical_request(effective)
-            if verified_hash != event.effective_payload_hash:
-                raise ExecutionConflictError(
-                    "stored effective dispatch payload does not match its hash"
-                )
-        return effective
-
     def _submit_and_ack(
         self,
         claim: DispatchClaim,
@@ -317,6 +308,13 @@ class DispatchDispatcher:
         remote: RemoteExecutor,
     ) -> DeliveryOutcome:
         event = self._outbox.get_event(claim.event.event_id) or claim.event
+        if effective.repo_id != self._repo_id:
+            return self._unknown(
+                claim,
+                f"dispatch intent belongs to repository {effective.repo_id!r}, "
+                f"not this coordinator's {self._repo_id!r}; retained for its owner",
+                assignment,
+            )
         try:
             handle = remote.submit(effective, expected_service_id=assignment.service_id)
         except ExecutionConflictError as exc:
@@ -327,6 +325,13 @@ class DispatchDispatcher:
                 assignment,
             )
         except ExecutionRequestError as exc:
+            if claim.event.delivery_attempts > 0:
+                return self._unknown(
+                    claim,
+                    "a definitive rejection followed an earlier possibly "
+                    f"accepted submission: {exc}",
+                    assignment,
+                )
             released = self._outbox.mark_rejected(
                 claim, exc, error_kind="request",
                 release_assignment_id=assignment.execution_id,
@@ -375,19 +380,6 @@ class DispatchDispatcher:
             assignment_id=assignment.execution_id,
             remote_execution_id=remote_id,
         )
-
-    def _sync_prior_review(self, event: StoredDispatchEvent) -> str | None:
-        """Deliver the prior attempt's Manager review; return node to exclude."""
-        if event.attempt <= 1:
-            return None
-        pending = self._assignments.pending_review(
-            event.repo_id, event.task_id, event.attempt - 1
-        )
-        if pending is None:
-            return None
-        if self._reviews.deliver(pending, probe_if_missing=True):
-            return None
-        return pending.node_id
 
     def _unknown(
         self, claim: DispatchClaim, message: str,

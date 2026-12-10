@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
+from orchestrator.execution.execution_store_models import canonical_request
+from orchestrator.execution.executor import ExecutionConflictError, ExecutionRequest
+from orchestrator.execution.serialization import execution_request_from_json
+
 if TYPE_CHECKING:
     from orchestrator.execution.assignment_store import StoredAssignment
-    from orchestrator.execution.executor import ExecutionRequest
     from orchestrator.execution.node_registry import WorkerNodeStatus
 
 DispatchState = Literal[
@@ -96,7 +100,7 @@ class DispatchOutbox(Protocol):
     ) -> StoredDispatchEvent | None: ...
 
     def claim_available(
-        self, owner: str, *, limit: int = 10, lease_s: float = 120.0
+        self, owner: str, *, repo_id: str, limit: int = 10, lease_s: float = 120.0
     ) -> list[DispatchClaim]: ...
 
     def claim_specific(
@@ -136,3 +140,17 @@ class DispatchOutbox(Protocol):
     def renew_claim(self, claim: DispatchClaim, lease_s: float) -> bool: ...
 
     def completion_outcome(self, task_id: str, attempt: int) -> str | None: ...
+
+
+def verified_effective_request(event: StoredDispatchEvent) -> ExecutionRequest:
+    """Parse the frozen effective request and re-verify its recorded hash."""
+    if event.effective_payload is None:
+        raise RuntimeError("bound dispatch event has no effective payload")
+    effective = execution_request_from_json(json.loads(event.effective_payload))
+    if event.effective_payload_hash is not None:
+        _, verified_hash = canonical_request(effective)
+        if verified_hash != event.effective_payload_hash:
+            raise ExecutionConflictError(
+                "stored effective dispatch payload does not match its hash"
+            )
+    return effective

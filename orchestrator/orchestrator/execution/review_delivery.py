@@ -18,6 +18,7 @@ from orchestrator.execution.assignment_store import (
     PendingReviewDelivery,
     StoredAssignment,
 )
+from orchestrator.execution.dispatch_outbox import StoredDispatchEvent
 from orchestrator.execution.node_registry import WorkerNodeStatus
 from orchestrator.execution.remote_executor import RemoteExecutor
 
@@ -116,3 +117,16 @@ class ReviewDeliverer:
             logger.warning("Could not acknowledge review delivery: %s", exc)
             return False
         return True
+
+    def sync_prior_excluded_node(self, event: StoredDispatchEvent) -> str | None:
+        """Deliver the prior attempt's review; return the node to exclude."""
+        if event.attempt <= 1:
+            return None
+        pending = self._assignments.pending_review(
+            event.repo_id, event.task_id, event.attempt - 1
+        )
+        if pending is None:
+            return None
+        if self.deliver(pending, probe_if_missing=True):
+            return None
+        return pending.node_id

@@ -34,17 +34,17 @@ class DispatchTransitionOperations:
         self._assignments = assignment_store
 
     def claim_available(
-        self, owner: str, *, limit: int = 10, lease_s: float = 120.0
+        self, owner: str, *, repo_id: str, limit: int = 10, lease_s: float = 120.0
     ) -> list[DispatchClaim]:
         connection = self._assignments.raw_connection()
         with self._assignments.lock, connection.transaction():
             rows = connection.execute(
-                "SELECT * FROM dispatch_outbox WHERE "
+                "SELECT * FROM dispatch_outbox WHERE repo_id=%s AND ("
                 "(state IN ('PENDING', 'RETRY_WAIT', 'UNKNOWN') "
                 " AND available_at <= clock_timestamp()) "
-                "OR (state = 'CLAIMED' AND claim_expires_at <= clock_timestamp()) "
+                "OR (state = 'CLAIMED' AND claim_expires_at <= clock_timestamp())) "
                 "ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT %s",
-                (limit,),
+                (repo_id, limit),
             ).fetchall()
             return [self._claim_row(connection, row, owner, lease_s) for row in rows]
 
@@ -166,8 +166,7 @@ class DispatchTransitionOperations:
             if release_assignment_id is not None:
                 cursor = connection.execute(
                     "DELETE FROM distributed_assignments WHERE execution_id=? "
-                    "AND state IN ('reserved', 'unknown') "
-                    "AND remote_execution_id IS NULL",
+                    "AND state='reserved' AND remote_execution_id IS NULL",
                     (release_assignment_id,),
                 )
                 released = cursor.rowcount == 1

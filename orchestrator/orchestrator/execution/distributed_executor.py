@@ -158,6 +158,7 @@ class DistributedExecutor:
                 runtime=runtime,
                 registry=self._registry,
                 identity_verifier=self._dispatcher_identity_error,
+                repo_id=self.repo_id,
                 dispatcher_id=dispatcher_id,
                 claim_lease_s=dispatch_claim_lease_s,
             )
