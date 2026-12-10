@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 
+from orchestrator.asyncio_runtime import run_async
 from orchestrator.memory.postgres_checkpointer import open_postgres_checkpointer
 
 
@@ -21,6 +22,7 @@ def test_postgres_checkpoint_survives_reopen_with_stable_thread_id() -> None:
     if not dsn:
         pytest.skip("TEST_POSTGRES_DSN is not configured")
     pytest.importorskip("langgraph.checkpoint.postgres")
+    pytest.importorskip("psycopg")
     pytest.importorskip("psycopg_pool")
 
     from langgraph.constants import END, START
@@ -50,4 +52,38 @@ def test_postgres_checkpoint_survives_reopen_with_stable_thread_id() -> None:
             async with open_postgres_checkpointer(dsn) as checkpointer:
                 await checkpointer.adelete_thread(thread_id)
 
-    asyncio.run(verify_restart())
+    run_async(verify_restart(), selector_loop=True)
+
+
+def test_concurrent_checkpoint_migrations_are_serialized() -> None:
+    dsn = os.environ.get("TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("TEST_POSTGRES_DSN is not configured")
+    pytest.importorskip("langgraph.checkpoint.postgres")
+    pytest.importorskip("psycopg_pool")
+    psycopg = pytest.importorskip("psycopg")
+    from psycopg import conninfo, sql
+
+    schema = f"anc8_checkpoint_{uuid4().hex}"
+    with psycopg.connect(dsn, autocommit=True) as connection:
+        connection.execute(
+            sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema))
+        )
+    isolated_dsn = conninfo.make_conninfo(
+        dsn, options=f"-csearch_path={schema}"
+    )
+
+    async def initialize() -> None:
+        async with open_postgres_checkpointer(isolated_dsn):
+            return
+
+    async def initialize_concurrently() -> None:
+        await asyncio.gather(initialize(), initialize())
+
+    try:
+        run_async(initialize_concurrently(), selector_loop=True)
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as connection:
+            connection.execute(
+                sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema))
+            )

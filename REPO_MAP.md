@@ -21,6 +21,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/scripts/fake_worker.py` — fake worker command for demos/manual testing: failure, fail-until-feedback (Phase 10 loop proof), sleep, target/content, role modes, TOKENS_USED reporting, reconciler self-labeling from '-reconcile-' prompt ids, {prompt}-placeholder flag parsing (dev utility, not imported by the package).
 - `orchestrator/scripts/token_report.py` — per-level token burn report from a run database (Phase 8 budget tuning; dev utility).
 - `orchestrator/orchestrator/__init__.py` — package marker + version.
+- `orchestrator/orchestrator/asyncio_runtime.py` — portable coroutine runner that selects Windows' selector loop for async Psycopg while preserving threaded worker subprocesses.
 - `orchestrator/orchestrator/cli_eval.py` — Phase 12 eval CLI: replays level-0 tasks through one invocation-scoped LocalExecutor in namespaced eval worktrees, prints the old-vs-new comparison, optional JSON --out.
 - `orchestrator/orchestrator/eval/__init__.py` — package marker for eval replay (Phase 12).
 - `orchestrator/orchestrator/eval/source.py` — read-only (SQLite mode=ro) snapshot of a past run: level-0 tasks + latest reports; task selection with id/limit filters.
@@ -134,12 +135,12 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/memory/store_factory.py` — selects the configured SQLite or PostgreSQL shared-state backend and validates the PostgreSQL DSN.
 - `orchestrator/orchestrator/memory/postgres_store.py` — shared PostgreSQL task/report/token/vector store with transactional writes, row-locked status updates, and LangGraph checkpoint lifecycle.
 - `orchestrator/orchestrator/memory/postgres_state_schema.py` — versioned, advisory-locked PostgreSQL migrations for shared task/report state.
-- `orchestrator/orchestrator/memory/postgres_checkpointer.py` — async lifecycle for the official LangGraph PostgreSQL saver and its connection pool.
+- `orchestrator/orchestrator/memory/postgres_checkpointer.py` — async lifecycle for the official LangGraph PostgreSQL saver and its connection pool, with a PostgreSQL advisory lock around checkpoint migrations.
 - `orchestrator/orchestrator/memory/checkpointer.py` — async LangGraph checkpointer facade over sync SqliteSaver on StateStore's single connection.
 - `orchestrator/tests/memory/test_store.py` — schema, WAL mode, round-trip and thread-safety tests.
 - `orchestrator/tests/memory/test_store_factory.py` — configured backend factory and local SQLite default tests.
 - `orchestrator/tests/memory/test_postgres_store.py` — real-PostgreSQL state migration, restart, concurrent updates, and schema-version integration tests.
-- `orchestrator/tests/memory/test_postgres_checkpointer.py` — real-PostgreSQL checkpoint persistence across saver restart with stable thread IDs.
+- `orchestrator/tests/memory/test_postgres_checkpointer.py` — opt-in real-PostgreSQL checkpoint persistence and concurrent migration serialization tests.
 - `orchestrator/orchestrator/memory/vector.py` — Tier-3 semantic memory (Phase 7): VectorMemory upsert/search over SQLite BLOB embeddings, numpy cosine ranking, lazy fastembed embedder, auto_memory detection with ORCHESTRATOR_SEMANTIC kill-switch, recall_context planning seam.
 - `orchestrator/tests/memory/test_vector.py` — vector tests: blob codec, zero-norm-safe cosine, ranking/top-k/dim filter, lazy model load, seam helpers; real-model search behind the slow marker.
 - `orchestrator/orchestrator/memory/knowledge_docs.py` — Tier-1 markdown knowledge docs: read_latest + append-only UTC-timestamped sections + parse_sections for Tier-3 indexing.
@@ -163,6 +164,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/test_token_report.py` — token report utility tests: per-level table, empty/missing databases.
 - `orchestrator/tests/test_logging_setup.py` — RunLogger tests: timestamped file, JSON line format, ordering, thread-safety, idempotent close.
 - `orchestrator/tests/test_cross_platform_audit.py` — suite-enforced portability audit (plan §7): no shell spawns/string commands/os.path, psutil-only kills, lightweight deps.
+- `orchestrator/tests/test_asyncio_runtime.py` — verifies the Windows async PostgreSQL entry point selects a selector event loop.
 - `orchestrator/tests/graph/test_merge_gate.py` — reviewed-tip gate: passing reports without a commit SHA gain a blocker; others unchanged.
 - `orchestrator/tests/graph/test_worker.py` — Executor-backed Worker tests for reports/retries, exact-once accounting, critics, budgets, concurrency, and unknown-outcome propagation.
 - `orchestrator/tests/graph/test_decompose.py` — StaticDecomposer and StaticDomainDecomposer child-task tests.

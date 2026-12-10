@@ -26,6 +26,8 @@ class VectorRow:
 class PostgresStateStore:
     """Persist task and report state in a shared PostgreSQL database."""
 
+    requires_selector_event_loop = True
+
     def __init__(self, dsn: str) -> None:
         if not isinstance(dsn, str) or not dsn.strip():
             raise ValueError("PostgreSQL DSN must be a nonempty string")

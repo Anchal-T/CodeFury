@@ -9,10 +9,10 @@ checkpointed threads after a killed session (Phase 5).
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from typing import Any, Callable
 
+from orchestrator.asyncio_runtime import run_async
 from orchestrator.contracts import Report, Task
 from orchestrator.graph.decompose import EpicDecomposer
 from orchestrator.memory.knowledge_docs import KnowledgeDocs
@@ -144,16 +144,15 @@ def run_approved_leads(
     ``pending_approval`` leads are skipped by query — the gate is enforced
     here, not by convention.
 
-    The driver owns the checkpointer lifecycle (AsyncSqliteSaver on the
-    store's db file — langgraph 1.x requires async checkpointers and a
-    running loop at construction). A lead left ``in_progress`` by a killed
-    session whose thread holds a checkpoint resumes it (``ainvoke(None,
-    ...)``) instead of restarting; without a checkpoint an interrupted lead
-    is reset to ``pending`` and started fresh, so a kill can never deadlock
-    the epic. After each run the driver reconciles the lead's stored status
-    from the returned outcome, closing the crash window where the graph
-    finished but the terminal status never reached SQLite. Returns one
-    outcome dict per executed lead.
+    The driver owns the configured async checkpointer lifecycle — LangGraph
+    requires an active loop for async checkpointers. A lead left
+    ``in_progress`` by a killed session whose thread holds a checkpoint
+    resumes it (``ainvoke(None, ...)``) instead of restarting; without a
+    checkpoint an interrupted lead is reset to ``pending`` and started fresh,
+    so a kill can never deadlock the epic. After each run the driver reconciles
+    the lead's stored status from the returned outcome, closing the crash
+    window where the graph finished but the terminal status never reached
+    SQLite. Returns one outcome dict per executed lead.
     """
     children = store.tasks_by_parent(epic.id)
     if not any(lead.status in ("pending", "in_progress") for lead in children):
@@ -185,7 +184,9 @@ def run_approved_leads(
                 outcomes.append(outcome)
         return outcomes
 
-    return asyncio.run(_run())
+    return run_async(
+        _run(), selector_loop=getattr(store, "requires_selector_event_loop", False)
+    )
 
 
 def _reconcile_status(store: StateStore, lead: Task, outcome: dict) -> None:

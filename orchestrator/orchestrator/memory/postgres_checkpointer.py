@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+
+_CHECKPOINT_MIGRATION_LOCK_KEY = 0x434F444546554C47
 
 
 @asynccontextmanager
@@ -17,6 +20,7 @@ async def open_postgres_checkpointer(
     """
     try:
         from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+        from psycopg import AsyncConnection
         from psycopg_pool import AsyncConnectionPool
     except ImportError as exc:
         raise RuntimeError(
@@ -28,5 +32,20 @@ async def open_postgres_checkpointer(
         kwargs={"autocommit": True},
     ) as pool:
         checkpointer = AsyncPostgresSaver(pool)
-        await checkpointer.setup()
+        # LangGraph's own migration table has no cross-process lock. Poll with
+        # try-lock in autocommit mode: a blocked advisory-lock query would keep
+        # a virtual transaction open, which can deadlock a concurrent index build.
+        async with await AsyncConnection.connect(
+            dsn,
+            autocommit=True,
+        ) as migration_lock:
+            while True:
+                result = await migration_lock.execute(
+                    "SELECT pg_try_advisory_lock(%s)",
+                    (_CHECKPOINT_MIGRATION_LOCK_KEY,),
+                )
+                if (await result.fetchone())[0]:
+                    break
+                await asyncio.sleep(0.1)
+            await checkpointer.setup()
         yield checkpointer
