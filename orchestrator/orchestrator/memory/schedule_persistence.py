@@ -140,6 +140,19 @@ def insert_schedule_event(
     return cursor.rowcount == 1
 
 
+def fetch_report_count(
+    execute: Executor, placeholder: str, task_id: str
+) -> int:
+    """Number of reports persisted for ``task_id`` (all attempts)."""
+    row = _execute(
+        execute,
+        f"SELECT COUNT(*) AS report_count FROM reports"
+        f" WHERE task_id = {placeholder}",
+        (task_id,),
+    ).fetchone()
+    return int(row["report_count"])
+
+
 def fetch_schedule_events(
     execute: Executor, placeholder: str, task_ids: Sequence[str]
 ) -> list[dict[str, Any]]:

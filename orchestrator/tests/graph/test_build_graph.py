@@ -780,12 +780,17 @@ def test_persisted_crash_resume_never_redispatches_done_child(
     assert len(store.tasks_by_parent("m-1")) == 2
 
 
-def test_resume_surfaces_persisted_blockers_of_already_failed_child(
+def test_resume_surfaces_persisted_blockers_of_terminally_failed_child(
     git_repo: Path, store: StateStore, python_bin: str
 ) -> None:
+    # Terminal failure = durable completion event with outcome "failed"
+    # (a manager decision), not merely a worker attempt's failed status.
     store.save_task(make_parent())
     store.save_task(
         _make_child("m-1", "child-failed", "fail_goal", status="failed")
+    )
+    assert store.record_dispatch_attempt(
+        "child-failed", 1, _git(["rev-parse", "HEAD"], cwd=git_repo).strip()
     )
     store.save_report(
         Report(
@@ -797,6 +802,7 @@ def test_resume_surfaces_persisted_blockers_of_already_failed_child(
             blockers=["tests failed in worktree: alpha"],
         )
     )
+    assert store.record_completion_event("child-failed", 1, "failed")
 
     worktrees = WorktreeManager(git_repo, git_repo / "workspaces")
     runner = _InProcessRunner()
@@ -888,3 +894,107 @@ def test_reinvoking_finalized_parent_does_not_append_duplicate_report(
     assert len(second["merged"]) == 1
     assert runner.count("only_goal") == 1
     assert manager_report_count() == 1
+
+
+def test_resume_recovers_unreviewed_failing_report_and_retries(
+    git_repo: Path, store: StateStore, python_bin: str
+) -> None:
+    # Worker persisted a failing attempt-1 report (task status "failed")
+    # but the manager crashed before review: no completion event exists,
+    # so the report must be reviewed (retry), not treated as terminal.
+    head = _git(["rev-parse", "HEAD"], cwd=git_repo).strip()
+    store.save_task(make_parent())
+    store.save_task(
+        _make_child("m-1", "child-a", "alpha", status="failed")
+    )
+    store.save_task(
+        _make_child("m-1", "child-c", "gamma", dependencies=["child-a"])
+    )
+    assert store.record_dispatch_attempt("child-a", 1, head)
+    store.save_report(
+        Report(
+            task_id="child-a",
+            agent="worker:child-a",
+            summary="attempt failed",
+            tests_passed=False,
+            tokens_used=1,
+            blockers=["tests failed in worktree"],
+        )
+    )
+
+    worktrees = WorktreeManager(git_repo, git_repo / "workspaces")
+    runner = _InProcessRunner()
+    graph = build_graph(
+        store=store,
+        worktrees=worktrees,
+        runner=runner,
+        decomposer=StaticDecomposer(["minted-should-not-run"]),
+        retry_policy=RetryPolicy(max_worker_retries=2, max_manager_escalations=1),
+        test_command=_test_command(python_bin),
+        max_workers=2,
+    )
+
+    result = _run_graph(graph)
+
+    assert result["final_status"] == "review"
+    assert runner.count("alpha") == 1
+    assert runner.count("gamma") == 1
+    assert (git_repo / "alpha.txt").is_file()
+    assert (git_repo / "gamma.txt").is_file()
+    assert set(result["merged"]) == {"child-a", "child-c"}
+    assert result["blocked"] == []
+
+
+def test_resume_recovers_unreviewed_passing_report_without_rerun(
+    git_repo: Path, store: StateStore, python_bin: str
+) -> None:
+    # Worker persisted a passing attempt-1 report (task status "review")
+    # but the manager crashed before review/merge: resume must review and
+    # merge that report, never re-dispatch the worker as attempt 2.
+    head = _git(["rev-parse", "HEAD"], cwd=git_repo).strip()
+    seeding_worktrees = WorktreeManager(git_repo, git_repo / "workspaces")
+    child_path = seeding_worktrees.create("child-a", head)
+    (child_path / "alpha.txt").write_text("alpha\n", encoding="utf-8")
+    assert seeding_worktrees.commit("child-a", "worker(child-a): alpha")
+    a_commit = seeding_worktrees.branch_tip("child-a")
+
+    store.save_task(make_parent())
+    store.save_task(
+        _make_child("m-1", "child-a", "alpha", status="review")
+    )
+    store.save_task(
+        _make_child("m-1", "child-c", "gamma", dependencies=["child-a"])
+    )
+    assert store.record_dispatch_attempt("child-a", 1, head)
+    store.save_report(
+        Report(
+            task_id="child-a",
+            agent="worker:child-a",
+            summary="done",
+            diff_ref="child-a",
+            commit_sha=a_commit,
+            tests_passed=True,
+            tokens_used=1,
+            blockers=[],
+        )
+    )
+
+    worktrees = WorktreeManager(git_repo, git_repo / "workspaces")
+    runner = _InProcessRunner()
+    graph = build_graph(
+        store=store,
+        worktrees=worktrees,
+        runner=runner,
+        decomposer=StaticDecomposer(["minted-should-not-run"]),
+        retry_policy=RetryPolicy(max_worker_retries=2, max_manager_escalations=1),
+        test_command=_test_command(python_bin),
+        max_workers=2,
+    )
+
+    result = _run_graph(graph)
+
+    assert result["final_status"] == "review"
+    assert runner.count("alpha") == 0
+    assert runner.count("gamma") == 1
+    assert "alpha.txt" in runner.files_before("gamma")
+    assert set(result["merged"]) == {"child-a", "child-c"}

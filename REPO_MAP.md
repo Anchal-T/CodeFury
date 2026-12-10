@@ -183,7 +183,11 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/e2e/test_epic_end_to_end.py` — Phase 8 end-to-end: full Architect→Lead→Manager→Worker hierarchy via real CLI, plus concurrency soak and zombie hygiene.
 - `orchestrator/tests/graph/test_build_graph.py` — end-to-end graph tests: fan-out merge, retry-cap termination, empty decomposition, manager_results contract.
 - `orchestrator/tests/graph/test_dependency_scheduler.py` — scheduler tests: validation errors, readiness/newly-ready, dispatch pinning, transitive blocking, external statuses, dynamic add_task/add_tasks.
-- `orchestrator/tests/graph/test_dag_driver.py` — DAG driver tests: dependency-ordered dispatch without batch barrier, retries, unknown outcomes, dynamic task admission, and duplicate dispatch/completion dedupe.
+- `orchestrator/tests/graph/dag_driver_support.py` — shared DAG driver test support: fake worktrees/merge double, driver factory, task/report builders, store fixture.
+- `orchestrator/tests/graph/test_dag_driver.py` — DAG driver ordering tests: dependency-ordered dispatch without batch barrier, diamond fan-out/fan-in base SHA pinning.
+- `orchestrator/tests/graph/test_dag_driver_blocking.py` — DAG driver blocking/dedupe tests: failed/unknown prerequisites, duplicate dispatch/completion dedupe, never-dispatched rejection.
+- `orchestrator/tests/graph/test_dag_driver_dynamic.py` — DAG driver dynamic/retry tests: retry feedback keeping dependents pending, mid-run dynamic insertion, last-worker queue drain.
+- `orchestrator/tests/graph/test_dag_driver_recovery.py` — DAG driver recovery tests: prior/outstanding attempt resume, recovered report review/retry.
 - `orchestrator/orchestrator/graph/worker_attempts.py` — process-local exact-once coordination for Worker attempt report finalization.
 - `.cursor/skills/verify-codefury/SKILL.md` — verification workflow for the CodeFury CLI, its isolated driver, evidence, and feature map.
 - `.cursor/skills/verify-codefury/scripts/drive_cli.py` — disposable Git fixture driver for the public run, manager, lead, epic, and eval CLI journeys.

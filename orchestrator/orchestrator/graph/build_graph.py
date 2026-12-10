@@ -134,17 +134,46 @@ def build_graph(
 
     def _resume_plan(
         children: list[Task],
-    ) -> tuple[list[Task], DependencyScheduler, dict[str, int], list[Report], list[str]]:
-        """Seed a scheduler from persisted children after a crash/kill-9."""
+    ) -> tuple[
+        list[Task],
+        DependencyScheduler,
+        dict[str, int],
+        list[Report],
+        list[str],
+        dict[str, tuple[int, str]],
+        dict[str, tuple[int, str, Report]],
+    ]:
+        """Seed a scheduler from persisted children after a crash/kill-9.
+
+        Terminal partitions come from durable decisions, never from a
+        worker's per-attempt task status alone: ``done`` means the manager
+        merged the child, and a ``failed`` completion event means the
+        manager terminally failed it. A child whose worker merely
+        persisted a failing report (status ``failed``, retries possibly
+        remaining, no completion event) is schedulable again: its report
+        is recovered for review, or its undecided dispatch is re-executed
+        at the same attempt with the pinned base_sha.
+        """
         events = store.schedule_events_for_tasks([c.id for c in children])
         prior_attempts: dict[str, int] = {}
+        dispatches: dict[str, list[tuple[int, str]]] = {}
+        completions: dict[str, dict[int, str]] = {}
         for event in events:
+            tid = event["task_id"]
             if event["event_type"] == "dispatch":
-                tid = event["task_id"]
                 prior_attempts[tid] = max(prior_attempts.get(tid, 0), event["attempt"])
+                dispatches.setdefault(tid, []).append(
+                    (event["attempt"], event["base_sha"] or "")
+                )
+            elif event["event_type"] == "completion":
+                completions.setdefault(tid, {})[event["attempt"]] = (
+                    event["outcome"] or ""
+                )
         unknown_ids = {
-            e["task_id"] for e in events
-            if e["event_type"] == "completion" and e["outcome"] == "unknown"
+            tid for tid, outcomes in completions.items() if "unknown" in outcomes.values()
+        }
+        terminal_failed_ids = {
+            tid for tid, outcomes in completions.items() if "failed" in outcomes.values()
         }
         already_merged = [c.id for c in children if c.status == "done"]
         merged_set = set(already_merged)
@@ -155,7 +184,7 @@ def build_graph(
         already_failed = [
             c.id
             for c in children
-            if c.status == "failed"
+            if c.id in terminal_failed_ids
             and c.id not in merged_set
             and c.id not in unknown_set
         ]
@@ -167,6 +196,27 @@ def build_graph(
             already_failed=already_failed,
             already_unknown=already_unknown,
         )
+        outstanding_attempts: dict[str, tuple[int, str]] = {}
+        recovered_reports: dict[str, tuple[int, str, Report]] = {}
+        for child in schedulable:
+            completed = completions.get(child.id, {})
+            pending = [
+                (attempt, base_sha)
+                for attempt, base_sha in sorted(dispatches.get(child.id, []))
+                if attempt not in completed and base_sha
+            ]
+            if not pending:
+                continue
+            attempt, base_sha = pending[-1]
+            # A persisted report beyond the completed attempts belongs to
+            # the outstanding dispatch: recover it for review instead of
+            # re-running (and discarding) completed worker output.
+            if store.count_reports(child.id) > len(completed):
+                report = store.latest_report(child.id)
+                if report is not None:
+                    recovered_reports[child.id] = (attempt, base_sha, report)
+                    continue
+            outstanding_attempts[child.id] = (attempt, base_sha)
         persisted_reports: list[Report] = []
         for child in children:
             if child.id in known_terminal:
@@ -182,10 +232,22 @@ def build_graph(
                 persisted_blockers.extend(latest.blockers)
             else:
                 persisted_blockers.append(f"worker {tid} failed")
-        return children, scheduler, prior_attempts, persisted_reports, persisted_blockers
+        return (
+            children,
+            scheduler,
+            prior_attempts,
+            persisted_reports,
+            persisted_blockers,
+            outstanding_attempts,
+            recovered_reports,
+        )
 
     async def _run_scheduler(
-        scheduler: DependencyScheduler, prior_attempts: dict[str, int]
+        scheduler: DependencyScheduler,
+        prior_attempts: dict[str, int],
+        *,
+        outstanding_attempts: dict[str, tuple[int, str]] | None = None,
+        recovered_reports: dict[str, tuple[int, str, Report]] | None = None,
     ) -> ScheduleRunResult:
         return await DependencyScheduleDriver(
             scheduler=scheduler,
@@ -199,6 +261,8 @@ def build_graph(
             review_resolver=review_resolver,
             dynamic_tasks=dynamic_tasks,
             prior_attempts=prior_attempts,
+            outstanding_attempts=outstanding_attempts,
+            recovered_reports=recovered_reports,
         ).run()
 
     def _stored_final_state(parent: Task) -> dict | None:
@@ -310,6 +374,8 @@ def build_graph(
         prior_attempts: dict[str, int] = {}
         persisted_reports: list[Report] = []
         persisted_blockers: list[str] = []
+        outstanding_attempts: dict[str, tuple[int, str]] = {}
+        recovered_reports: dict[str, tuple[int, str, Report]] = {}
         if persisted:
             (
                 children,
@@ -317,6 +383,8 @@ def build_graph(
                 prior_attempts,
                 persisted_reports,
                 persisted_blockers,
+                outstanding_attempts,
+                recovered_reports,
             ) = _resume_plan(persisted)
         else:
             children = decomposer.decompose(parent)
@@ -328,7 +396,12 @@ def build_graph(
                 return _fail_fast(parent, [f"invalid task dependency graph: {exc}"])
             for child in children:
                 store.save_task(child)
-        result = await _run_scheduler(scheduler, prior_attempts)
+        result = await _run_scheduler(
+            scheduler,
+            prior_attempts,
+            outstanding_attempts=outstanding_attempts,
+            recovered_reports=recovered_reports,
+        )
         return _finalize_and_build_state(
             parent,
             children,

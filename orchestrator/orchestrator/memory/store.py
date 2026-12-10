@@ -359,6 +359,13 @@ class StateStore:
 
             _with_lock_retry(_insert)
 
+    def count_reports(self, task_id: str) -> int:
+        """Number of reports persisted for ``task_id`` (all attempts)."""
+        with self._lock:
+            return schedule_persistence.fetch_report_count(
+                self.connection().execute, "?", task_id
+            )
+
     def latest_report(self, task_id: str) -> Report | None:
         with self._lock:
             row = self.connection().execute(

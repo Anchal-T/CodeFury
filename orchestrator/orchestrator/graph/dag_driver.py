@@ -73,6 +73,8 @@ class DependencyScheduleDriver:
         review_resolver: Callable[[str, int, bool], None] | None = None,
         dynamic_tasks: asyncio.Queue[Task | None] | None = None,
         prior_attempts: dict[str, int] | None = None,
+        outstanding_attempts: dict[str, tuple[int, str]] | None = None,
+        recovered_reports: dict[str, tuple[int, str, Report]] | None = None,
     ) -> None:
         self._scheduler = scheduler
         self._worker_runner = worker_runner
@@ -86,6 +88,18 @@ class DependencyScheduleDriver:
         self._dynamic_tasks = dynamic_tasks
         self._queue_closed = dynamic_tasks is None
         self._prior_attempts: dict[str, int] = dict(prior_attempts or {})
+        # Crash recovery: dispatch recorded but no completion recorded.
+        # ``outstanding_attempts`` re-executes that same attempt (pinned
+        # base_sha) because the worker died before persisting a report;
+        # ``recovered_reports`` re-reviews the persisted report instead of
+        # re-running the worker, so completed work is never discarded and
+        # no attempt is ever incremented past an undecided dispatch.
+        self._outstanding: dict[str, tuple[int, str]] = dict(
+            outstanding_attempts or {}
+        )
+        self._recovered: dict[str, tuple[int, str, Report]] = dict(
+            recovered_reports or {}
+        )
         self._reports: list[Report] = []
         self._attempts: dict[str, int] = dict(self._prior_attempts)
         self._dispatched: list[str] = []
@@ -95,6 +109,7 @@ class DependencyScheduleDriver:
     async def run(self) -> ScheduleRunResult:
         """Drive the scheduler to a terminal state and return its outcome."""
         self._mark_initially_blocked()
+        self._recover_reports()
         in_flight: _InFlight = {}
         queue_task: asyncio.Task[Task | None] | None = None
         try:
@@ -214,7 +229,56 @@ class DependencyScheduleDriver:
         if self._scheduler.status(task.id) is TaskScheduleStatus.BLOCKED:
             self._store.set_task_status(task.id, "failed")
 
+    def _recover_reports(self) -> None:
+        """Review reports persisted before a crash, without re-running workers.
+
+        Each recovered attempt is pinned via ``mark_dispatched`` first, so
+        the normal completion path (durable dedupe, review, scheduler
+        record) applies exactly as if the worker had just returned.
+        """
+        for task_id, (attempt, base_sha, report) in self._recovered.items():
+            try:
+                task = self._scheduler.get_task(task_id)
+            except KeyError:
+                continue
+            if not self._scheduler.mark_dispatched(task_id, attempt, base_sha):
+                continue
+            self._prior_attempts[task_id] = attempt
+            self._attempts[task_id] = max(self._attempts.get(task_id, 0), attempt)
+            if task_id not in self._dispatched:
+                self._dispatched.append(task_id)
+            self.handle_report_completion(task, attempt, report)
+
+    def _dispatch_outstanding(self, in_flight: _InFlight) -> None:
+        """Re-execute undecided dispatched attempts at their pinned base."""
+        for task_id, (attempt, base_sha) in list(self._outstanding.items()):
+            del self._outstanding[task_id]
+            try:
+                task = self._scheduler.get_task(task_id)
+            except KeyError:
+                continue
+            if self._scheduler.status(task_id) is not TaskScheduleStatus.PENDING:
+                continue
+            if not self._scheduler.mark_dispatched(task_id, attempt, base_sha):
+                continue
+            self._launch(task, attempt, base_sha, in_flight)
+
+    def _launch(
+        self, task: Task, attempt: int, base_sha: str, in_flight: _InFlight
+    ) -> None:
+        self._prior_attempts[task.id] = attempt
+        feedback = self._feedback.pop(task.id, "")
+        fut = asyncio.create_task(
+            self._worker_runner(
+                task, attempt=attempt, feedback=feedback, base_sha=base_sha
+            )
+        )
+        in_flight[fut] = (task, attempt)
+        self._dispatched.append(task.id)
+        self._attempts[task.id] = max(self._attempts.get(task.id, 0), attempt)
+
     def _dispatch_ready(self, in_flight: _InFlight) -> None:
+        self._dispatch_outstanding(in_flight)
         for task in self._scheduler.ready():
             attempt = max(
                 self._scheduler.attempts_made(task.id),
@@ -225,16 +289,9 @@ class DependencyScheduleDriver:
             base_sha = self._base_sha_provider()
             if not self._store.record_dispatch_attempt(task.id, attempt, base_sha):
                 continue
-            if not self._scheduler.mark_dispatched(task.id, attempt, base_sha):
+            if not self._scheduler.mark_dispatched(task_id=task.id, attempt=attempt, base_sha=base_sha):
                 continue
-            self._prior_attempts[task.id] = attempt
-            feedback = self._feedback.pop(task.id, "")
-            fut = asyncio.create_task(
-                self._worker_runner(task, attempt=attempt, feedback=feedback, base_sha=base_sha)
-            )
-            in_flight[fut] = (task, attempt)
-            self._dispatched.append(task.id)
-            self._attempts[task.id] = max(self._attempts.get(task.id, 0), attempt)
+            self._launch(task, attempt, base_sha, in_flight)
 
     def _await_queue_task(
         self, queue_task: asyncio.Task[Task | None] | None, in_flight: _InFlight
