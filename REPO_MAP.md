@@ -91,6 +91,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/kubernetes_client.py` — bounded kubectl subprocess adapter (apply/get/list/delete with UID-verified deletion/exec/cp/wait) for one context and namespace.
 - `orchestrator/orchestrator/execution/kubernetes_manifests.py` — deterministic Job/PVC naming, identity labels, spec hashing, and hardened Job/PVC manifest builders.
 - `orchestrator/orchestrator/execution/kubernetes_job.py` — Job/PVC ensure (create-or-verify-identity) and ownership-checked lifecycle over the kubectl client.
+- `orchestrator/orchestrator/execution/kubernetes_workspace.py` — per-execution PVC staging (bundle clone + exact-SHA verification via a deleted helper Pod) and output collection via a collector Pod.
+- `orchestrator/orchestrator/execution/kubernetes_artifacts.py` — collected result/bundle validation for Kubernetes Jobs.
 - `orchestrator/orchestrator/execution/worker_service.py` — FastAPI base-sync/execution endpoints, submit-time expected service-identity checks, and health metadata for durable identity, runtime, capacity, and active work.
 - `orchestrator/orchestrator/execution/node_registry.py` — static loopback Worker Node registry with duplicate canonical endpoint rejection, validated health, stable service identity, runtime capabilities, and capacity snapshots.
 - `orchestrator/orchestrator/execution/scheduler.py` — deterministic lowest-relative-utilization selection with runtime, capacity, live-load, and durable-reservation filters.
@@ -143,6 +145,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_dispatch_restart_e2e.py` — real process-level restart: a coordinator subprocess dies after Worker Service acceptance; a fresh coordinator recovers the same remote execution with exactly one physical worker start.
 - `orchestrator/tests/execution/test_kubernetes_client.py` — kubectl client unit tests over an in-memory fake: argv shapes, 404 handling, UID-verified deletes, exec stdin, timeouts.
 - `orchestrator/tests/execution/test_kubernetes_job.py` — deterministic naming, Job/PVC manifest correctness, and ensure/reuse/ownership-conflict tests over an in-memory store.
+- `orchestrator/tests/execution/test_kubernetes_workspace.py` — workspace staging/collection tests over in-memory fakes: argv sequence, bundle fetch/checkout verification, StorageClass prevalidation, output clearing.
+- `orchestrator/tests/execution/test_kubernetes_artifacts.py` — collected result/bundle validation tests.
 - `orchestrator/tests/graph/test_dag_driver_outbox.py` — DependencyScheduleDriver over PostgreSQL dispatching through the outbox (dependent only after prerequisite merge, Manager review gates intact) and expired attempt-lease publication refusal.
 - `orchestrator/tests/execution/test_git_bundle.py` — incoming base synchronization and trusted container-result bundle verification tests.
 - `orchestrator/tests/execution/test_docker_runtime.py` — Docker limits/lifecycle, object formats, blocked-marker propagation, and in-container supervisor tests.
