@@ -114,6 +114,9 @@ class CountingRemote:
             raise RuntimeError("connection lost after acceptance")
         return ExecutionHandle(remote_id)
 
+    def remote_id_for(self, task_id: str, attempt: int = 1) -> str:
+        return self._by_identity[("repo-dispatch-test", task_id, attempt)][1]
+
     def status(self, handle):
         result = self.results.get(handle.execution_id)
         return result.state if result else "running"
@@ -271,7 +274,7 @@ def test_lost_response_recovers_same_execution_after_restart(harness: Harness) -
     assert event.assignment_id is not None
     pinned_node = event.node_id
     assert pinned_node == "worker-a"
-    remote_id = remote_a._by_identity[("repo-dispatch-test", task_id, 1)][1]
+    remote_id = remote_a.remote_id_for(task_id)
 
     remote_a.mode = "ok"
     _make_due(harness, task_id)
@@ -430,9 +433,11 @@ def test_rejected_event_reports_rejected_not_claimed(harness: Harness) -> None:
         executor.submit(_request(task_id))
     event = harness.outbox.event_for_request(_request(task_id))
     assert event is not None
+    calls_before = sum(r.submit_calls for r in harness.remotes.values())
     outcome = executor._dispatcher.deliver_event(event.event_id)
     assert outcome.state == "REJECTED"
     assert isinstance(outcome.error, ExecutionRequestError)
+    assert sum(r.submit_calls for r in harness.remotes.values()) == calls_before
 
 
 def test_reconcile_delivers_prior_review_before_retry_binding(harness: Harness) -> None:
@@ -513,10 +518,10 @@ def test_replayed_dispatch_does_not_consume_another_logical_attempt(harness: Har
     harness.save_task(task_id)
     executor = harness.executor()
     request = _request(task_id, attempt=1)
-    executor.submit(request)
-    executor.submit(request)
+    first = executor.submit(request)
+    second = executor.submit(request)
     executor.reconcile_dispatch_outbox()
-    event = harness.outbox.event_for_request(request)
-    assert event is not None and event.attempt == 1
+    assert second == first
     assert harness.assignments.get_for_request("repo-dispatch-test", task_id, 2) is None
     assert sum(r.physical_starts for r in harness.remotes.values()) == 1
+    assert sum(r.submit_calls for r in harness.remotes.values()) == 1

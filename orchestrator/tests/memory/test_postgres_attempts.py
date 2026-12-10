@@ -11,6 +11,9 @@ from uuid import uuid4
 import pytest
 
 from orchestrator.contracts import Report, Task
+from orchestrator.execution.attempt_heartbeat import AttemptLeaseLostError
+from orchestrator.execution.executor import ExecutionHandle, ExecutionResult
+from orchestrator.graph.worker import run_worker_task
 from orchestrator.memory.postgres_store import AttemptLease, PostgresStateStore
 
 
@@ -167,3 +170,54 @@ def test_separate_stores_allow_exactly_one_concurrent_claim(
     finally:
         for store in stores:
             store.close()
+
+
+class _ExpireLeaseExecutor:
+    """Executor stub that expires the attempt lease mid-wait."""
+
+    def __init__(self, dsn: str, task_id: str) -> None:
+        self._dsn = dsn
+        self._task_id = task_id
+
+    def submit(self, request):
+        return ExecutionHandle("exec-1")
+
+    def wait(self, handle):
+        psycopg = pytest.importorskip("psycopg")
+        with psycopg.connect(self._dsn, autocommit=True) as connection:
+            connection.execute(
+                "UPDATE task_attempts SET lease_expires_at=clock_timestamp() "
+                "- INTERVAL '1 second' WHERE task_id=%s AND state='leased'",
+                (self._task_id,),
+            )
+        time.sleep(1.2)
+        return ExecutionResult(
+            execution_id=handle.execution_id, state="succeeded", worker_exit_code=0,
+            test_exit_code=0, worker_timed_out=False, test_timed_out=False,
+            worker_duration_s=0.1, tests_passed=True, blocked_marker=False,
+            stdout="", stderr="", test_output="", diff_ref="branch", commit_sha="f" * 40,
+        )
+
+
+def test_expired_task_lease_cannot_publish_result(postgres_dsn: str) -> None:
+    """A lease lost mid-execution fences the worker pipeline's report."""
+    task_id = _task_id()
+    _seed_task(postgres_dsn, task_id)
+    store = PostgresStateStore(postgres_dsn)
+    try:
+        with pytest.raises(AttemptLeaseLostError):
+            run_worker_task(
+                _task(task_id),
+                store=store,  # type: ignore[arg-type]
+                executor=_ExpireLeaseExecutor(postgres_dsn, task_id),  # type: ignore[arg-type]
+                repo_id="repo-lease-test",
+                base_sha_provider=lambda: "a" * 40,
+                worker_timeout_s=10,
+                test_command=["python", "-c", "pass"],
+                attempt=1,
+                attempt_lease_seconds=2,
+            )
+        assert store.authoritative_report(task_id) is None
+        assert store.count_reports(task_id) == 0
+    finally:
+        store.close()

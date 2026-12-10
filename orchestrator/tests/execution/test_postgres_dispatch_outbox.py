@@ -20,6 +20,7 @@ from orchestrator.execution.node_registry import WorkerNodeStatus
 from orchestrator.execution.postgres_assignment_store import PostgresAssignmentStore
 from orchestrator.execution.postgres_dispatch_outbox import PostgresDispatchOutbox
 from orchestrator.execution.scheduler import NoCapacityError
+from orchestrator.memory.postgres_store import PostgresStateStore
 
 DSN = os.environ.get("TEST_POSTGRES_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="TEST_POSTGRES_DSN is not configured")
@@ -54,10 +55,6 @@ def pg_scope():
 
 
 def _stores(schema: str):
-    from orchestrator.execution.postgres_assignment_store import PostgresAssignmentStore
-    from orchestrator.execution.postgres_dispatch_outbox import PostgresDispatchOutbox
-    from orchestrator.memory.postgres_store import PostgresStateStore
-
     assignments = PostgresAssignmentStore(DSN, schema=schema)
     state = PostgresStateStore(_schema_dsn(schema))
     state.init_schema()

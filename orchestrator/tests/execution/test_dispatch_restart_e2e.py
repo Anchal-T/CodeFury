@@ -57,7 +57,7 @@ assignments = PostgresAssignmentStore(dsn, schema=schema)
 outbox = PostgresDispatchOutbox(assignments)
 
 
-def build_executor():
+def build_executor(remote=None):
     from orchestrator.config_models import WorkerNodeConfig
 
     return DistributedExecutor(
@@ -71,26 +71,25 @@ def build_executor():
         dispatch_outbox=outbox,
         dispatcher_id=f"coordinator-{mode}",
         worker_timeout_s=60,
+        remote_executors={"worker-a": remote} if remote is not None else None,
     )
 
 
 if mode == "crash":
-    from orchestrator.config_models import WorkerNodeConfig
-    from orchestrator.execution.node_registry import NodeRegistry
     from orchestrator.execution.remote_executor import RemoteExecutor
 
-    event = outbox.prepare_intent(request)
-    claim = outbox.claim_specific(event.event_id, "coordinator-crash", lease_s=120)
-    assert claim is not None
-    node = WorkerNodeConfig("worker-a", base_url)
-    registry = NodeRegistry((node,), timeout_s=5)
-    remote = RemoteExecutor(
+    class CrashAfterAccept(RemoteExecutor):
+        def submit(self, request, *, expected_service_id=None):
+            handle = super().submit(request, expected_service_id=expected_service_id)
+            print(handle.execution_id, flush=True)
+            os._exit(3)
+
+    remote = CrashAfterAccept(
         base_url=base_url, worktrees=worktrees, repo_id=repo_root, worker_timeout_s=60
     )
-    assignment, effective = outbox.reserve_and_bind(claim, registry.probe(), "process")
-    handle = remote.submit(effective, expected_service_id=assignment.service_id)
-    print(handle.execution_id, flush=True)
-    os._exit(3)
+    executor = build_executor(remote=remote)
+    executor.submit(request)
+    os._exit(4)
 elif mode == "recover":
     connection = assignments.raw_connection()
     with assignments.lock:
@@ -262,13 +261,12 @@ def test_coordinator_crash_after_acceptance_recovers_same_execution(
                     text=True,
                 )
                 try:
-                    _wait_until(
-                        lambda: counter.read_text().count("started") == 1,
-                        "duplicate worker start detected during recovery",
-                        timeout_s=10,
-                    )
-                    time.sleep(2)
-                    assert counter.read_text().count("started") == 1
+                    deadline = time.monotonic() + 10
+                    while recover.poll() is None and time.monotonic() < deadline:
+                        assert counter.read_text().count("started") == 1, (
+                            "duplicate worker start detected during recovery"
+                        )
+                        time.sleep(0.2)
                 finally:
                     release.touch()
                 stdout, stderr = recover.communicate(timeout=90)

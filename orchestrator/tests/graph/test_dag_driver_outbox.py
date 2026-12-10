@@ -11,7 +11,6 @@ import asyncio
 import os
 import subprocess
 import threading
-import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -19,7 +18,6 @@ import pytest
 
 from orchestrator.config_models import WorkerNodeConfig
 from orchestrator.contracts import Task
-from orchestrator.execution.attempt_heartbeat import AttemptLeaseLostError
 from orchestrator.execution.distributed_executor import DistributedExecutor
 from orchestrator.execution.executor import (
     ExecutionHandle,
@@ -35,7 +33,6 @@ from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.retry_policy import RetryPolicy
 from orchestrator.graph.dag_driver import DependencyScheduleDriver
 from orchestrator.graph.dependency_scheduler import DependencyScheduler
-from orchestrator.graph.worker import run_worker_task
 from orchestrator.graph.worker_node import make_worker_runner
 from orchestrator.memory.postgres_store import PostgresStateStore
 
@@ -226,48 +223,3 @@ def test_dependency_ready_tasks_dispatch_through_outbox_and_merge(
     events = state.schedule_events_for_tasks(["task-a", "task-b"])
     completions = {e["task_id"]: e["outcome"] for e in events if e["event_type"] == "completion"}
     assert completions == {"task-a": "merged", "task-b": "merged"}
-
-
-class _ExpireLeaseExecutor:
-    def __init__(self, schema: str, task_id: str) -> None:
-        self._schema = schema
-        self._task_id = task_id
-
-    def submit(self, request):
-        return ExecutionHandle("exec-1")
-
-    def wait(self, handle):
-        psycopg = pytest.importorskip("psycopg")
-        with psycopg.connect(_schema_dsn(self._schema), autocommit=True) as connection:
-            connection.execute(
-                "UPDATE task_attempts SET lease_expires_at=clock_timestamp() "
-                "- INTERVAL '1 second' WHERE task_id=%s AND state='leased'",
-                (self._task_id,),
-            )
-        time.sleep(1.2)
-        return ExecutionResult(
-            execution_id=handle.execution_id, state="succeeded", worker_exit_code=0,
-            test_exit_code=0, worker_timed_out=False, test_timed_out=False,
-            worker_duration_s=0.1, tests_passed=True, blocked_marker=False,
-            stdout="", stderr="", test_output="", diff_ref="branch", commit_sha="f" * 40,
-        )
-
-
-def test_expired_task_lease_cannot_publish_result(pg_env) -> None:
-    schema, _assignments, _outbox, state = pg_env
-    task_id = f"lease-{uuid4().hex}"
-    state.save_task(_task(task_id))
-    with pytest.raises(AttemptLeaseLostError):
-        run_worker_task(
-            _task(task_id),
-            store=state,  # type: ignore[arg-type]
-            executor=_ExpireLeaseExecutor(schema, task_id),  # type: ignore[arg-type]
-            repo_id="repo-lease-test",
-            base_sha_provider=lambda: "a" * 40,
-            worker_timeout_s=10,
-            test_command=["python", "-c", "pass"],
-            attempt=1,
-            attempt_lease_seconds=2,
-        )
-    assert state.authoritative_report(task_id) is None
-    assert state.count_reports(task_id) == 0
