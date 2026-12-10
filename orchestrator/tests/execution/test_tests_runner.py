@@ -4,7 +4,7 @@ exception, so a Report can always be persisted."""
 
 from pathlib import Path
 
-from orchestrator.config import PYTEST_NO_TESTS_EXIT_CODE
+from orchestrator.config_models import PYTEST_NO_TESTS_EXIT_CODE
 from orchestrator.execution import tests_runner
 
 
