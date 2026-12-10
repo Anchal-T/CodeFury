@@ -18,6 +18,8 @@ from orchestrator.execution.cli_runner import AgentCliRunner
 from orchestrator.execution.executor import (
     ExecutionHandle,
     ExecutionOutcomeUnknownError,
+    ExecutionRequest,
+    ExecutionResult,
 )
 from orchestrator.execution.local_executor import LocalExecutor
 from orchestrator.execution.runner import RunnerResult
@@ -30,6 +32,7 @@ from orchestrator.graph.worker_node import (
 from orchestrator.graph.worker_node import (
     run_worker_task as _run_worker_task,
 )
+from orchestrator.graph.worker_node import make_worker_runner
 from orchestrator.memory.store import StateStore
 
 FAKE_WORKER = Path(__file__).resolve().parents[2] / "scripts" / "fake_worker.py"
@@ -1039,3 +1042,219 @@ def test_unknown_submission_is_not_converted_to_a_failed_report(pipeline) -> Non
         )
     assert raised.value.handle is None
     assert store.latest_report(task.id) is None
+
+
+# -- ANC-106: pinned base_sha + reusable worker runner ------------------------
+
+
+class _RecordingExecutor:
+    """Fake Executor capturing requests and returning a succeeded result."""
+
+    def __init__(self, *, hold_s: float = 0.0, unknown: bool = False) -> None:
+        self.requests: list[ExecutionRequest] = []
+        self.hold_s = hold_s
+        self.unknown = unknown
+        self.active = 0
+        self.max_active = 0
+        self._lock = threading.Lock()
+
+    def submit(self, request: ExecutionRequest) -> ExecutionHandle:
+        with self._lock:
+            self.requests.append(request)
+        return ExecutionHandle(f"exec-{request.task_id}-{request.attempt}")
+
+    def wait(self, handle: ExecutionHandle) -> ExecutionResult:
+        if self.unknown:
+            raise ExecutionOutcomeUnknownError(
+                handle, "Worker Service is unreachable"
+            )
+        with self._lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            if self.hold_s:
+                time.sleep(self.hold_s)
+            return ExecutionResult(
+                execution_id=handle.execution_id,
+                state="succeeded",
+                worker_exit_code=0,
+                test_exit_code=0,
+                worker_timed_out=False,
+                test_timed_out=False,
+                worker_duration_s=0.0,
+                tests_passed=True,
+                blocked_marker=False,
+                stdout="ok",
+                stderr="",
+                test_output="",
+                diff_ref="orchestrator/worker-t-42",
+                commit_sha="abc123",
+                changed_files=(),
+            )
+        finally:
+            with self._lock:
+                self.active -= 1
+
+
+class _CountingProvider:
+    """base_sha_provider double recording how often HEAD was consulted."""
+
+    def __init__(self, sha: str = "provider-sha") -> None:
+        self.sha = sha
+        self.calls = 0
+
+    def __call__(self) -> str:
+        self.calls += 1
+        return self.sha
+
+
+def _base_sha_store(tmp_path: Path) -> StateStore:
+    store = StateStore(tmp_path / "data" / "orchestrator.db")
+    store.init_schema()
+    return store
+
+
+def test_run_worker_task_pinned_base_sha_skips_provider(tmp_path: Path) -> None:
+    store = _base_sha_store(tmp_path)
+    try:
+        executor = _RecordingExecutor()
+        provider = _CountingProvider()
+        task = make_task()
+        store.save_task(task)
+
+        report = _run_worker_task(
+            task,
+            store=store,
+            executor=executor,  # type: ignore[arg-type] — same submit/wait interface
+            repo_id="repo",
+            base_sha_provider=provider,
+            worker_timeout_s=10.0,
+            test_command=["pass"],
+            base_sha="pinned-sha",
+        )
+
+        assert report.tests_passed
+        assert executor.requests[0].base_sha == "pinned-sha"
+        assert provider.calls == 0
+    finally:
+        store.close()
+
+
+def test_run_worker_task_none_base_sha_falls_back_to_provider(
+    tmp_path: Path,
+) -> None:
+    store = _base_sha_store(tmp_path)
+    try:
+        executor = _RecordingExecutor()
+        provider = _CountingProvider()
+        task = make_task()
+        store.save_task(task)
+
+        report = _run_worker_task(
+            task,
+            store=store,
+            executor=executor,  # type: ignore[arg-type]
+            repo_id="repo",
+            base_sha_provider=provider,
+            worker_timeout_s=10.0,
+            test_command=["pass"],
+            base_sha=None,
+        )
+
+        assert report.tests_passed
+        assert executor.requests[0].base_sha == "provider-sha"
+        assert provider.calls == 1
+    finally:
+        store.close()
+
+
+def test_make_worker_runner_passes_base_sha_and_feedback(tmp_path: Path) -> None:
+    store = _base_sha_store(tmp_path)
+    try:
+        executor = _RecordingExecutor()
+        provider = _CountingProvider()
+        runner = make_worker_runner(
+            store=store,
+            executor=executor,  # type: ignore[arg-type]
+            repo_id="repo",
+            base_sha_provider=provider,
+            worker_timeout_s=10.0,
+            test_command=["pass"],
+        )
+        task = make_task()
+        store.save_task(task)
+
+        report = asyncio.run(
+            runner(task, attempt=2, feedback="fix the flub", base_sha="pinned-sha")
+        )
+
+        assert report.tests_passed
+        assert executor.requests[0].base_sha == "pinned-sha"
+        assert executor.requests[0].attempt == 2
+        assert "fix the flub" in executor.requests[0].prompt
+        assert provider.calls == 0
+    finally:
+        store.close()
+
+
+def test_make_worker_runner_enforces_shared_semaphore_cap(tmp_path: Path) -> None:
+    store = _base_sha_store(tmp_path)
+    try:
+
+        async def scenario(max_workers: int) -> _RecordingExecutor:
+            executor = _RecordingExecutor(hold_s=0.3)
+            runner = make_worker_runner(
+                store=store,
+                executor=executor,  # type: ignore[arg-type]
+                repo_id="repo",
+                base_sha_provider=_CountingProvider(),
+                worker_timeout_s=10.0,
+                test_command=["pass"],
+                max_workers=max_workers,
+            )
+            tasks = [
+                make_task().model_copy(
+                    update={"id": f"t-runner-{max_workers}-{n}"}
+                )
+                for n in range(3)
+            ]
+            for task in tasks:
+                store.save_task(task)
+            reports = await asyncio.gather(*(runner(task) for task in tasks))
+            assert all(report.tests_passed for report in reports)
+            return executor
+
+        capped = asyncio.run(scenario(max_workers=1))
+        assert capped.max_active == 1, "cap of 1 must serialize worker execution"
+
+        wide = asyncio.run(scenario(max_workers=3))
+        assert wide.max_active >= 2, "cap of 3 must allow actual parallelism"
+    finally:
+        store.close()
+
+
+def test_make_worker_runner_propagates_unknown_outcome_untouched(
+    tmp_path: Path,
+) -> None:
+    store = _base_sha_store(tmp_path)
+    try:
+        executor = _RecordingExecutor(unknown=True)
+        runner = make_worker_runner(
+            store=store,
+            executor=executor,  # type: ignore[arg-type]
+            repo_id="repo",
+            base_sha_provider=_CountingProvider(),
+            worker_timeout_s=10.0,
+            test_command=["pass"],
+        )
+        task = make_task()
+        store.save_task(task)
+
+        with pytest.raises(ExecutionOutcomeUnknownError) as raised:
+            asyncio.run(runner(task))
+
+        assert raised.value.execution_id == "exec-t-42-1"
+        assert store.latest_report(task.id) is None
+        assert store.get_task(task.id).status == "in_progress"
+    finally:
+        store.close()

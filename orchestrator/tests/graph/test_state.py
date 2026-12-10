@@ -30,3 +30,9 @@ def test_state_has_scalar_fields() -> None:
     hints = get_type_hints(OrchestratorState)
     for field in ("manager_task", "final_status", "dispatched"):
         assert field in hints
+
+
+def test_state_failed_and_blocked_use_append_reducer() -> None:
+    hints = get_type_hints(OrchestratorState, include_extras=True)
+    assert get_args(hints["failed"])[1] is operator.add
+    assert get_args(hints["blocked"])[1] is operator.add

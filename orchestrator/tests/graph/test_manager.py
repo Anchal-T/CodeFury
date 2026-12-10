@@ -6,10 +6,17 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.contracts import Report, Task
+from orchestrator.config import CriticConfig
+from orchestrator.contracts import CONFLICT_BLOCKER_PREFIX, Report, Task
 from orchestrator.execution.worktree_manager import WorktreeManager
+from orchestrator.governance.budget import BUDGET_EXHAUSTED_PREFIX
 from orchestrator.governance.retry_policy import RetryPolicy
-from orchestrator.graph.manager import review_reports, finalize_parent
+from orchestrator.graph.manager import (
+    ReviewDecision,
+    finalize_parent,
+    review_reports,
+    review_single_report,
+)
 from orchestrator.memory.store import StateStore
 
 
@@ -454,3 +461,252 @@ def test_passed_report_without_reviewed_sha_is_not_merged(
     assert not (git_repo / "feature.txt").exists()
     assert [t["id"] for t in decision.retry] == ["w-1"]
     assert "reviewed commit SHA missing" in decision.retry[0]["feedback"]
+
+
+def test_review_single_report_merges_passing_report(
+    deps, store: StateStore, git_repo: Path
+) -> None:
+    worktrees, policy = deps
+    task = make_worker_task("w-1")
+    store.save_task(task)
+    worktree = worktrees.create("w-1")
+    (worktree / "feature.txt").write_text("done\n", encoding="utf-8")
+    worktrees.commit("w-1", "worker change")
+
+    outcome = review_single_report(
+        task=task,
+        report=passed_report(worktrees, "w-1"),
+        attempt=1,
+        worktrees=worktrees,
+        retry_policy=policy,
+        store=store,
+    )
+
+    assert outcome.status == "merged"
+    assert outcome.task_id == "w-1"
+    assert outcome.blockers == ()
+    assert outcome.retry_payload is None
+    assert outcome.feedback == ""
+    assert (git_repo / "feature.txt").read_text(encoding="utf-8") == "done\n"
+    assert store.get_task("w-1").status == "done"
+
+
+def test_review_single_report_retries_failed_report_with_feedback(
+    deps, store: StateStore
+) -> None:
+    worktrees, policy = deps
+    task = make_worker_task("w-1", status="failed")
+    store.save_task(task)
+    released: list[tuple[str, int, bool]] = []
+
+    outcome = review_single_report(
+        task=task,
+        report=make_report("w-1", passed=False),
+        attempt=1,
+        worktrees=worktrees,
+        retry_policy=policy,
+        store=store,
+        review_resolver=lambda tid, attempt, retry: released.append((tid, attempt, retry)),
+    )
+
+    assert outcome.status == "retry"
+    assert outcome.task_id == "w-1"
+    assert outcome.blockers == ()
+    assert outcome.retry_payload is not None
+    assert outcome.retry_payload["id"] == "w-1"
+    assert "Previous attempt feedback" in outcome.feedback
+    assert "tests failed in worktree" in outcome.feedback
+    assert outcome.retry_payload["feedback"] == outcome.feedback
+    assert released == [("w-1", 1, True)]
+    assert store.get_task("w-1").status == "pending"
+
+
+def test_review_single_report_exhausted_retries_fail(deps, store: StateStore) -> None:
+    worktrees, policy = deps
+    task = make_worker_task("w-1", status="failed")
+    store.save_task(task)
+
+    outcome = review_single_report(
+        task=task,
+        report=make_report("w-1", passed=False),
+        attempt=3,
+        worktrees=worktrees,
+        retry_policy=policy,
+        store=store,
+    )
+
+    assert outcome.status == "failed"
+    assert outcome.task_id == "w-1"
+    assert outcome.blockers == ("worker w-1 exhausted retries",)
+    assert outcome.retry_payload is None
+    assert store.get_task("w-1").status == "failed"
+
+
+def test_review_single_report_conflict_fails_without_retry(
+    deps, store: StateStore, git_repo: Path
+) -> None:
+    worktrees, policy = deps
+    task = make_worker_task("w-1")
+    store.save_task(task)
+    worktree = worktrees.create("w-1")
+    (worktree / "conflict.txt").write_text("worker version\n", encoding="utf-8")
+    worktrees.commit("w-1", "worker change")
+    (git_repo / "conflict.txt").write_text("base version\n", encoding="utf-8")
+    _git(["add", "-A"], cwd=git_repo)
+    _git(["commit", "-m", "base change"], cwd=git_repo)
+
+    outcome = review_single_report(
+        task=task,
+        report=passed_report(worktrees, "w-1"),
+        attempt=1,
+        worktrees=worktrees,
+        retry_policy=policy,
+        store=store,
+    )
+
+    assert outcome.status == "failed"
+    assert outcome.task_id == "w-1"
+    assert outcome.retry_payload is None
+    assert len(outcome.blockers) == 1
+    assert outcome.blockers[0].startswith(CONFLICT_BLOCKER_PREFIX)
+    assert store.get_task("w-1").status == "failed"
+
+
+def test_review_single_report_budget_blocker_fails_without_retry(
+    deps, store: StateStore
+) -> None:
+    worktrees, policy = deps
+    task = make_worker_task("w-1", status="failed")
+    store.save_task(task)
+    report = make_report("w-1", passed=False).model_copy(
+        update={
+            "summary": "skipped: level token budget exhausted",
+            "blockers": [f"{BUDGET_EXHAUSTED_PREFIX} for level 0 (worker): 10/10 tokens used"],
+        }
+    )
+
+    outcome = review_single_report(
+        task=task,
+        report=report,
+        attempt=1,
+        worktrees=worktrees,
+        retry_policy=policy,
+        store=store,
+    )
+
+    assert outcome.status == "failed"
+    assert outcome.task_id == "w-1"
+    assert outcome.retry_payload is None
+    assert outcome.blockers == tuple(report.blockers)
+    assert store.get_task("w-1").status == "failed"
+
+
+def test_review_single_report_stale_tip_fails_and_releases_review(
+    deps, store: StateStore, git_repo: Path
+) -> None:
+    worktrees, policy = deps
+    task = make_worker_task("w-1")
+    store.save_task(task)
+    worktree = worktrees.create("w-1")
+    (worktree / "feature.txt").write_text("reviewed\n", encoding="utf-8")
+    worktrees.commit("w-1", "reviewed change")
+    reviewed_sha = worktrees.branch_tip("w-1")
+    (worktree / "feature.txt").write_text("late\n", encoding="utf-8")
+    worktrees.commit("w-1", "unreviewed change")
+    report = make_report("w-1", passed=True).model_copy(
+        update={"commit_sha": reviewed_sha}
+    )
+    released: list[tuple[str, int, bool]] = []
+
+    outcome = review_single_report(
+        task=task,
+        report=report,
+        attempt=1,
+        worktrees=worktrees,
+        retry_policy=policy,
+        store=store,
+        review_resolver=lambda tid, attempt, retry: released.append((tid, attempt, retry)),
+    )
+
+    assert outcome.status == "failed"
+    assert outcome.task_id == "w-1"
+    assert outcome.retry_payload is None
+    assert len(outcome.blockers) == 1
+    assert "merge failed for w-1" in outcome.blockers[0]
+    assert "branch changed after review" in outcome.blockers[0]
+    assert released == [("w-1", 1, False)]
+    assert store.get_task("w-1").status == "failed"
+    assert not (git_repo / "feature.txt").exists()
+
+
+def test_review_single_report_missing_reviewed_sha_is_not_merged(
+    deps, store: StateStore, git_repo: Path
+) -> None:
+    worktrees, policy = deps
+    task = make_worker_task("w-1")
+    store.save_task(task)
+    worktree = worktrees.create("w-1")
+    (worktree / "feature.txt").write_text("unverified\n", encoding="utf-8")
+    worktrees.commit("w-1", "worker change")
+
+    outcome = review_single_report(
+        task=task,
+        report=make_report("w-1", passed=True),
+        attempt=1,
+        worktrees=worktrees,
+        retry_policy=policy,
+        store=store,
+    )
+
+    assert outcome.status == "retry"
+    assert outcome.task_id == "w-1"
+    assert outcome.retry_payload is not None
+    assert "reviewed commit SHA missing" in outcome.feedback
+    assert outcome.retry_payload["feedback"] == outcome.feedback
+    assert store.get_task("w-1").status == "pending"
+    assert not (git_repo / "feature.txt").exists()
+
+
+def test_review_single_report_strict_critic_promotes_warnings(
+    deps, store: StateStore
+) -> None:
+    worktrees, policy = deps
+    task = make_worker_task("w-1", status="review")
+    store.save_task(task)
+    report = make_report("w-1", passed=True).model_copy(
+        update={"warnings": ["critic: worker modified test files: tests/test_x.py"]}
+    )
+
+    outcome = review_single_report(
+        task=task,
+        report=report,
+        attempt=1,
+        worktrees=worktrees,
+        retry_policy=policy,
+        store=store,
+        critic=CriticConfig(strict=True),
+    )
+
+    assert outcome.status == "retry"
+    assert outcome.task_id == "w-1"
+    assert outcome.retry_payload is not None
+    assert "critic: worker modified test files: tests/test_x.py" in outcome.feedback
+    assert store.get_task("w-1").status == "pending"
+
+
+def test_finalize_parent_fails_when_decision_blocked(store: StateStore) -> None:
+    parent = Task(
+        id="m-1", parent_id=None, level=1, goal="g", deliverable="d",
+        dependencies=[], status="in_progress", assigned_to=None,
+    )
+    store.save_task(parent)
+    decision = ReviewDecision(
+        merged=["w-1"], retry=[], failed=[], blocked=["w-2"], blockers=[], all_done=True,
+    )
+
+    report = finalize_parent(
+        parent=parent, decision=decision, reports=[make_report("w-1")], store=store
+    )
+
+    assert not report.tests_passed
+    assert store.get_task("m-1").status == "failed"

@@ -43,6 +43,29 @@ _MIGRATIONS = (
         UNIQUE(source, ref)
     );
     """,
+    """
+    CREATE TABLE task_dependencies (
+        task_id TEXT NOT NULL,
+        depends_on_id TEXT NOT NULL,
+        PRIMARY KEY (task_id, depends_on_id)
+    );
+    CREATE INDEX idx_task_dependencies_depends_on ON task_dependencies(depends_on_id);
+    CREATE TABLE task_schedule_events (
+        task_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        event_type TEXT NOT NULL,
+        outcome TEXT,
+        base_sha TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (task_id, attempt, event_type)
+    );
+    INSERT INTO task_dependencies (task_id, depends_on_id)
+    SELECT t.id, dep.value FROM tasks t
+    CROSS JOIN LATERAL jsonb_array_elements_text(
+        COALESCE(t.payload::jsonb -> 'dependencies', '[]'::jsonb)
+    ) AS dep(value)
+    ON CONFLICT (task_id, depends_on_id) DO NOTHING;
+    """,
 )
 
 

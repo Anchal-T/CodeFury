@@ -91,6 +91,7 @@ def run_worker_task(
     memory: "VectorMemory | None" = None,
     critic: "CriticConfig | None" = None,
     attempt_registry: WorkerAttemptRegistry | None = None,
+    base_sha: str | None = None,
 ) -> Report:
     """Submit one attempt and persist its report exactly once in this process."""
     registry = attempt_registry or WorkerAttemptRegistry()
@@ -109,6 +110,7 @@ def run_worker_task(
             tests_timeout=tests_timeout,
             knowledge_context=knowledge_context,
             feedback=feedback,
+            base_sha=base_sha,
             budget=budget,
             runlog=runlog,
             memory=memory,
@@ -134,6 +136,7 @@ def _run_worker_attempt(
     runlog: "RunLogger | None",
     memory: "VectorMemory | None",
     critic: "CriticConfig | None",
+    base_sha: str | None = None,
 ) -> Report:
     task.status = "in_progress"
     store.save_task(task)
@@ -154,6 +157,7 @@ def _run_worker_attempt(
             runlog=runlog,
             memory=memory,
             critic=critic,
+            base_sha=base_sha,
         )
     except ExecutionOutcomeUnknownError:
         raise
@@ -190,6 +194,7 @@ def _run_pipeline(
     runlog: "RunLogger | None" = None,
     memory: "VectorMemory | None" = None,
     critic: "CriticConfig | None" = None,
+    base_sha: str | None = None,
 ) -> Report:
     if runlog is not None:
         runlog.event("task_start", task_id=task.id, level=task.level)
@@ -214,11 +219,12 @@ def _run_pipeline(
             return report
 
         prompt = build_worker_prompt(task, knowledge_context, feedback)
+        resolved_base_sha = base_sha if base_sha is not None else base_sha_provider()
         request = ExecutionRequest(
             repo_id=repo_id,
             task_id=task.id,
             attempt=attempt,
-            base_sha=base_sha_provider(),
+            base_sha=resolved_base_sha,
             prompt=prompt,
             test_command=tuple(test_command),
             worker_timeout_s=worker_timeout_s,

@@ -14,6 +14,7 @@ deterministic fakes accept and ignore it.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Protocol
 from uuid import uuid4
 
@@ -30,6 +31,21 @@ class DomainDecomposer(Decomposer, Protocol):
     """Turns a domain-lead Task into its level-1 manager Tasks."""
 
 
+def _validate_dependency_indexes(
+    dependency_indexes: Sequence[Sequence[int]], goal_count: int
+) -> None:
+    if len(dependency_indexes) != goal_count:
+        raise ValueError("dependency_indexes length must match goals length")
+    for idx, indexes in enumerate(dependency_indexes):
+        for dep_idx in indexes:
+            if dep_idx == idx:
+                raise ValueError(f"goal index {idx} cannot depend on itself")
+            if not 0 <= dep_idx < goal_count:
+                raise ValueError(
+                    f"dependency index {dep_idx} out of range for {goal_count} goals"
+                )
+
+
 def _children(
     task: Task,
     *,
@@ -37,21 +53,37 @@ def _children(
     goals: list[str],
     status: str = "pending",
     domains: list[str] | None = None,
+    dependency_indexes: Sequence[Sequence[int]] | None = None,
 ) -> list[Task]:
+    if domains is not None and len(domains) != len(goals):
+        raise ValueError("domains length must match goals length")
+    if dependency_indexes is not None:
+        _validate_dependency_indexes(dependency_indexes, len(goals))
+    child_ids = [
+        f"{task.id}-{index + 1}-{uuid4().hex[:6]}" for index in range(len(goals))
+    ]
     domains = domains or [task.domain] * len(goals)
     return [
         Task(
-            id=f"{task.id}-{index + 1}-{uuid4().hex[:6]}",
+            id=child_id,
             parent_id=task.id,
             level=level,
             goal=goal,
             deliverable=goal,
-            dependencies=[],
+            dependencies=(
+                list(
+                    dict.fromkeys(
+                        child_ids[dep_idx] for dep_idx in dependency_indexes[index]
+                    )
+                )
+                if dependency_indexes is not None
+                else []
+            ),
             status=status,  # type: ignore[arg-type]
             assigned_to=None,
             domain=domain,
         )
-        for index, (goal, domain) in enumerate(zip(goals, domains))
+        for index, (goal, domain, child_id) in enumerate(zip(goals, domains, child_ids))
     ]
 
 
@@ -66,11 +98,26 @@ class StaticDecomposer:
 
     child_level = 0
 
-    def __init__(self, sub_goals: list[str]) -> None:
+    def __init__(
+        self,
+        sub_goals: list[str],
+        *,
+        dependencies: Sequence[Sequence[int]] | None = None,
+    ) -> None:
         self.sub_goals = list(sub_goals)
+        if dependencies is None:
+            self._dependencies: tuple[tuple[int, ...], ...] | None = None
+        else:
+            _validate_dependency_indexes(dependencies, len(self.sub_goals))
+            self._dependencies = tuple(tuple(deps) for deps in dependencies)
 
     def decompose(self, task: Task, context: str = "") -> list[Task]:
-        return _children(task, level=self.child_level, goals=self.sub_goals)
+        return _children(
+            task,
+            level=self.child_level,
+            goals=self.sub_goals,
+            dependency_indexes=self._dependencies,
+        )
 
 
 class StaticDomainDecomposer(StaticDecomposer):

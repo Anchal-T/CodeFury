@@ -1,5 +1,7 @@
 """Tests for orchestrator.graph.decompose."""
 
+import pytest
+
 from orchestrator.contracts import Task
 from orchestrator.graph.decompose import (
     DomainDecomposer,
@@ -7,6 +9,7 @@ from orchestrator.graph.decompose import (
     StaticDecomposer,
     StaticDomainDecomposer,
     StaticEpicDecomposer,
+    _children,
 )
 
 
@@ -161,3 +164,53 @@ def test_all_static_decomposers_accept_optional_planning_context() -> None:
     manager_children = SingleManagerDecomposer().decompose(make_lead(), context=context)
     assert len(worker_children) == 1
     assert len(manager_children) == 1
+
+
+def test_static_decomposer_default_has_no_dependencies() -> None:
+    children = StaticDecomposer(["a", "b"]).decompose(make_parent())
+    assert [child.dependencies for child in children] == [[], []]
+
+
+def test_static_decomposer_resolves_diamond_dependency_indexes() -> None:
+    decomposer = StaticDecomposer(
+        ["a", "b", "c", "d"], dependencies=[[], [], [0, 1], [2]]
+    )
+    children = decomposer.decompose(make_parent())
+    assert children[0].dependencies == []
+    assert children[1].dependencies == []
+    assert children[2].dependencies == [children[0].id, children[1].id]
+    assert children[3].dependencies == [children[2].id]
+
+
+def test_static_decomposer_deduplicates_dependency_indexes() -> None:
+    decomposer = StaticDecomposer(["a", "b"], dependencies=[[], [0, 0]])
+    children = decomposer.decompose(make_parent())
+    assert children[1].dependencies == [children[0].id]
+
+
+def test_static_decomposer_rejects_mismatched_dependencies_length() -> None:
+    with pytest.raises(
+        ValueError, match="dependency_indexes length must match goals length"
+    ):
+        StaticDecomposer(["a", "b"], dependencies=[[]])
+
+
+def test_static_decomposer_rejects_out_of_range_dependency_indexes() -> None:
+    with pytest.raises(ValueError, match="dependency index 2 out of range for 2 goals"):
+        StaticDecomposer(["a", "b"], dependencies=[[], [2]])
+    with pytest.raises(
+        ValueError, match="dependency index -1 out of range for 2 goals"
+    ):
+        StaticDecomposer(["a", "b"], dependencies=[[], [-1]])
+
+
+def test_static_decomposer_rejects_self_dependency_index() -> None:
+    with pytest.raises(ValueError, match="goal index 1 cannot depend on itself"):
+        StaticDecomposer(["a", "b"], dependencies=[[], [1]])
+
+
+def test_children_rejects_mismatched_domains_length() -> None:
+    with pytest.raises(ValueError, match="domains length must match goals length"):
+        _children(
+            make_parent(), level=0, goals=["a", "b"], domains=["backend"]
+        )

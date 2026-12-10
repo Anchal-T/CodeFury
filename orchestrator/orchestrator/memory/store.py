@@ -18,14 +18,16 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator, Callable, TypeVar
+from typing import Any, AsyncIterator, Callable, TypeVar
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from orchestrator.contracts import Report, Task
+from orchestrator.memory import schedule_persistence
 from orchestrator.memory.checkpointer import SharedConnectionCheckpointer
 
 T = TypeVar("T")
@@ -110,6 +112,22 @@ CREATE TABLE IF NOT EXISTS vector_entries (
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE(source, ref)
 );
+CREATE TABLE IF NOT EXISTS task_dependencies (
+    task_id       TEXT NOT NULL,
+    depends_on_id TEXT NOT NULL,
+    PRIMARY KEY (task_id, depends_on_id)
+);
+CREATE INDEX IF NOT EXISTS idx_task_dependencies_depends_on
+    ON task_dependencies(depends_on_id);
+CREATE TABLE IF NOT EXISTS task_schedule_events (
+    task_id    TEXT NOT NULL,
+    attempt    INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    outcome    TEXT,
+    base_sha   TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (task_id, attempt, event_type)
+);
 """
 
 class StateStore:
@@ -135,7 +153,9 @@ class StateStore:
         Pre-Phase-5 databases carry a stub ``checkpoints`` table (thread_id +
         payload) that collides with SqliteSaver's own schema; it is dropped —
         but only in that exact legacy shape, never once the saver owns the
-        table.
+        table. Dependencies recorded only in older tasks' JSON payloads are
+        reconciled into ``task_dependencies`` (idempotently; see
+        ``_backfill_task_dependencies_locked``).
         """
         with self._lock:
             conn = self.connection()
@@ -151,8 +171,26 @@ class StateStore:
                     if "checkpoint_ns" not in columns:
                         conn.execute("DROP TABLE checkpoints")
                         conn.commit()
+                self._backfill_task_dependencies_locked()
 
             _with_lock_retry(_migrate)
+
+    def _backfill_task_dependencies_locked(self) -> None:
+        """Reconcile ``task_dependencies`` with every task's JSON payload;
+        caller must hold ``self._lock``.
+
+        Runs on every ``init_schema`` as one transaction (one commit below):
+        each task's rows are deleted and re-inserted from its payload, so
+        legacy payload-only dependencies are backfilled AND stale rows for
+        dependencies removed from a payload outside ``save_task`` are
+        cleaned up. A fresh database has no tasks, so this is a no-op.
+        """
+        conn = self.connection()
+        rows = conn.execute("SELECT id, payload FROM tasks").fetchall()
+        schedule_persistence.reconcile_task_dependencies(
+            conn.execute, "?", [(row["id"], row["payload"]) for row in rows]
+        )
+        conn.commit()
 
     def close(self) -> None:
         with self._lock:
@@ -171,13 +209,17 @@ class StateStore:
     # -- tasks -------------------------------------------------------------
 
     def _save_task_locked(self, task: Task) -> None:
-        """Persist one task row; caller must hold self._lock."""
-        self.connection().execute(
+        """Persist one task row and its dependencies; caller holds the lock."""
+        conn = self.connection()
+        conn.execute(
             "INSERT OR REPLACE INTO tasks (id, parent_id, level, status, assigned_to, payload)"
             " VALUES (?, ?, ?, ?, ?, ?)",
             (task.id, task.parent_id, task.level, task.status, task.assigned_to, task.model_dump_json()),
         )
-        self.connection().commit()
+        schedule_persistence.sync_task_dependencies(
+            conn.execute, "?", task.id, task.dependencies
+        )
+        conn.commit()
 
     def _get_task_locked(self, task_id: str) -> Task | None:
         """Load one task; caller must hold self._lock."""
@@ -228,6 +270,73 @@ class StateStore:
                 "SELECT payload FROM tasks WHERE status = ? ORDER BY rowid", (status,)
             ).fetchall()
         return [Task.model_validate_json(row["payload"]) for row in rows]
+
+    def task_dependencies(self, task_id: str) -> list[str]:
+        """Task ids ``task_id`` depends on, sorted by dependency id."""
+        with self._lock:
+            return schedule_persistence.fetch_task_dependencies(
+                self.connection().execute, "?", task_id
+            )
+
+    def dependents_of(self, task_id: str) -> list[str]:
+        """Task ids that depend on ``task_id``, sorted by task id."""
+        with self._lock:
+            return schedule_persistence.fetch_dependents_of(
+                self.connection().execute, "?", task_id
+            )
+
+    def ready_tasks(self, parent_id: str | None = None) -> list[Task]:
+        """Pending tasks whose dependencies are all done, in save order.
+
+        A dependency that is missing (or not yet ``done``) blocks readiness.
+        """
+        with self._lock:
+            payloads = schedule_persistence.fetch_ready_payloads(
+                self.connection().execute, "?", parent_id, order_by="t.rowid"
+            )
+        return [Task.model_validate_json(payload) for payload in payloads]
+
+    # -- schedule events (durable dispatch/completion dedupe) ----------------
+
+    def _record_schedule_event(
+        self, task_id: str, attempt: int, event_type: str,
+        outcome: str | None, base_sha: str | None,
+    ) -> bool:
+        """Insert one schedule event iff absent; return True iff inserted."""
+        inserted = False
+        with self._lock:
+
+            def _insert() -> None:
+                nonlocal inserted
+                # Accumulate BEFORE commit: if this INSERT landed but the
+                # commit hits lock contention, the retry's DO NOTHING insert
+                # reports rowcount 0 and must not flip True back to False.
+                inserted = schedule_persistence.insert_schedule_event(
+                    self.connection().execute, "?", task_id, attempt,
+                    event_type, outcome, base_sha,
+                ) or inserted
+                self.connection().commit()
+
+            _with_lock_retry(_insert)
+        return inserted
+
+    def record_dispatch_attempt(self, task_id: str, attempt: int, base_sha: str) -> bool:
+        """Record the dispatch of ``attempt`` once; False if already recorded."""
+        return self._record_schedule_event(task_id, attempt, "dispatch", None, base_sha)
+
+    def record_completion_event(self, task_id: str, attempt: int, outcome: str) -> bool:
+        """Record the completion of ``attempt`` once; False if already recorded."""
+        return self._record_schedule_event(task_id, attempt, "completion", outcome, None)
+
+    def schedule_events_for_tasks(
+        self, task_ids: Sequence[str]
+    ) -> list[dict[str, Any]]:
+        """Recorded schedule events for ``task_ids``, ordered by
+        (task_id, attempt, event_type)."""
+        with self._lock:
+            return schedule_persistence.fetch_schedule_events(
+                self.connection().execute, "?", task_ids
+            )
 
     # -- reports -----------------------------------------------------------
 
