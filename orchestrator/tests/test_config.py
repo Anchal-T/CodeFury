@@ -14,6 +14,8 @@ def _no_worker_cmd_env(monkeypatch: pytest.MonkeyPatch) -> None:
     file-loading tests."""
     monkeypatch.delenv("WORKER_CMD", raising=False)
     monkeypatch.delenv("ZCODE_CMD", raising=False)
+    monkeypatch.delenv("CODEFURY_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
 
 
 def test_committed_config_parses() -> None:
@@ -77,11 +79,50 @@ def test_missing_file_falls_back_to_defaults() -> None:
     assert config.paths.db == Path("./data/orchestrator.db")
     assert config.paths.execution_db == Path("./data/worker-executions.db")
     assert config.paths.assignment_db == Path("./data/worker-assignments.db")
+    assert config.storage.backend == "sqlite"
+    assert config.storage.postgres_dsn is None
     assert config.paths.logs == Path("./logs")
     assert config.budgets.worker_tokens == 50000
     assert config.budgets.manager_tokens == 150000
     assert config.budgets.domain_lead_tokens == 300000
     assert config.budgets.architect_tokens == 500000
+
+
+def test_postgres_storage_uses_configured_connection_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CODEFURY_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "storage:\n  backend: postgres\n  postgres_dsn: 'postgresql://db/app'\n",
+        encoding="utf-8",
+    )
+    config = load_config(config_file)
+    assert config.storage.backend == "postgres"
+    assert config.storage.postgres_dsn == "postgresql://db/app"
+
+
+def test_postgres_storage_reads_connection_url_from_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CODEFURY_DATABASE_URL", "postgresql://env/db")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("storage:\n  backend: postgres\n", encoding="utf-8")
+    config = load_config(config_file)
+    assert config.storage.postgres_dsn == "postgresql://env/db"
+
+
+def test_postgres_storage_requires_connection_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CODEFURY_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("storage:\n  backend: postgres\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="CODEFURY_DATABASE_URL"):
+        load_config(config_file)
 
 
 def test_budgets_load_from_yaml(tmp_path: Path) -> None:
@@ -395,11 +436,20 @@ def test_non_mapping_top_level_rejected(tmp_path: Path) -> None:
         load_config(config_file)
 
 
-@pytest.mark.parametrize("section", ["paths", "execution", "concurrency", "retries"])
+@pytest.mark.parametrize(
+    "section", ["paths", "storage", "execution", "concurrency", "retries"]
+)
 def test_non_mapping_section_rejected(tmp_path: Path, section: str) -> None:
     config_file = tmp_path / "config.yaml"
     config_file.write_text(f"{section}: just-a-string\n", encoding="utf-8")
     with pytest.raises(ValueError, match=section):
+        load_config(config_file)
+
+
+def test_unknown_storage_backend_is_rejected(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("storage:\n  backend: mysql\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="storage.backend"):
         load_config(config_file)
 
 

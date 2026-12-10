@@ -6,8 +6,19 @@ retrieve the reviewed result. The service owns its SQLite execution database,
 workspaces, runtime, artifacts, and repository clone; the Manager imports and
 reviews the returned Git bundle through the existing merge path.
 
-This is a single-service design, not distributed scheduling. It uses SQLite and
-Docker only; it does not require PostgreSQL, Kubernetes, or a separate queue.
+This is a single-service design, not distributed scheduling. The Worker Service
+keeps its execution journal in SQLite and does not require PostgreSQL, Kubernetes,
+or a separate queue. A coordinator may separately use PostgreSQL for shared
+orchestrator state and LangGraph checkpoints.
+
+## Shared orchestrator state
+
+The coordinator defaults to SQLite for local runs. To share task, report,
+assignment, and LangGraph checkpoint state across coordinator processes, set
+`storage.backend: postgres` in its config and provide a PostgreSQL connection URL
+through `CODEFURY_DATABASE_URL` (or `storage.postgres_dsn`). PostgreSQL schemas
+are created and migrated on startup. The Worker Service's `paths.execution_db`
+remains a node-local SQLite journal and is not moved to the coordinator database.
 
 ## Prepare the worker repository
 

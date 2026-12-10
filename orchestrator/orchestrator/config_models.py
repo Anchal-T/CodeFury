@@ -17,6 +17,7 @@ DEFAULT_FORBIDDEN_GLOBS = [".env*", "*secret*", "config.yaml"]
 
 RuntimeKind = Literal["process", "docker"]
 DockerNetwork = Literal["none"]
+StorageBackend = Literal["sqlite", "postgres"]
 
 
 @dataclass
@@ -84,6 +85,14 @@ class PathsConfig:
 
 
 @dataclass
+class StorageConfig:
+    """Backend for shared orchestrator state; SQLite remains the local default."""
+
+    backend: StorageBackend = "sqlite"
+    postgres_dsn: str | None = None
+
+
+@dataclass
 class ConcurrencyConfig:
     max_workers: int = 3
 
@@ -119,6 +128,7 @@ class CriticConfig:
 
 @dataclass
 class Config:
+    storage: StorageConfig = field(default_factory=StorageConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     concurrency: ConcurrencyConfig = field(default_factory=ConcurrencyConfig)
