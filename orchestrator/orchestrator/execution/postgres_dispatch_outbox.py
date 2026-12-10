@@ -41,7 +41,6 @@ from orchestrator.memory import schedule_persistence
 class PostgresDispatchOutbox(DispatchTransitionOperations):
     """Outbox persistence sharing the PostgreSQL assignment connection."""
 
-    # -- Stage A: prepare -------------------------------------------------
 
     def prepare_intent(self, request: ExecutionRequest) -> StoredDispatchEvent:
         """Atomically record the dispatch schedule event and intent once."""
@@ -104,7 +103,6 @@ class PostgresDispatchOutbox(DispatchTransitionOperations):
             "dispatch", None, request.base_sha,
         )
 
-    # -- Stage B: reserve and bind ----------------------------------------
 
     def reserve_and_bind(
         self,
@@ -130,14 +128,10 @@ class PostgresDispatchOutbox(DispatchTransitionOperations):
                         json.loads(row["effective_payload"])
                     )
                     return assignment, effective
-                authorized, previous_sha = self._assignments._retry_context_on(
-                    connection, request.repo_id, request.task_id, request.attempt
+                effective, effective_payload, effective_hash = self._freeze_effective(
+                    connection, request
                 )
-                effective = request
-                if authorized and previous_sha is not None:
-                    effective = replace(request, base_sha=previous_sha)
-                effective_payload, effective_hash = canonical_request(effective)
-                connection.execute(
+                cursor = connection.execute(
                     "UPDATE dispatch_outbox SET effective_payload=?, "
                     "effective_payload_hash=?, updated_at=clock_timestamp() "
                     "WHERE event_id=? AND claim_owner=? AND claim_generation=? "
@@ -150,16 +144,16 @@ class PostgresDispatchOutbox(DispatchTransitionOperations):
                         claim.generation,
                     ),
                 )
+                if cursor.rowcount != 1:
+                    raise StaleDispatchClaimError(
+                        f"dispatch claim for event {claim.event.event_id!r} is stale"
+                    )
                 return assignment, effective
-            authorized, previous_sha = self._assignments._retry_context_on(
-                connection, request.repo_id, request.task_id, request.attempt
+            effective, effective_payload, effective_hash = self._freeze_effective(
+                connection, request
             )
-            effective = request
-            if authorized and previous_sha is not None:
-                effective = replace(request, base_sha=previous_sha)
-            effective_payload, effective_hash = canonical_request(effective)
             eligible = [c for c in candidates if c.node_id not in excluded_nodes]
-            assignment = self._assignments._reserve_or_get_on(
+            assignment = self._assignments.reserve_or_get_on(
                 connection, request, eligible, runtime
             )
             cursor = connection.execute(
@@ -186,7 +180,17 @@ class PostgresDispatchOutbox(DispatchTransitionOperations):
                 )
             return assignment, effective
 
-    # -- Claims ------------------------------------------------------------
+    def _freeze_effective(
+        self, connection, request: ExecutionRequest
+    ) -> tuple[ExecutionRequest, str, str]:
+        authorized, previous_sha = self._assignments.retry_context_on(
+            connection, request.repo_id, request.task_id, request.attempt
+        )
+        effective = request
+        if authorized and previous_sha is not None:
+            effective = replace(request, base_sha=previous_sha)
+        payload, payload_hash = canonical_request(effective)
+        return effective, payload, payload_hash
 
     def get_event(self, event_id: str) -> StoredDispatchEvent | None:
         connection = self._assignments.raw_connection()
@@ -204,9 +208,6 @@ class PostgresDispatchOutbox(DispatchTransitionOperations):
                 "SELECT * FROM dispatch_outbox WHERE idempotency_key=%s", (key,)
             ).fetchone()
         return _from_row(row) if row is not None else None
-
-    def has_completion_event(self, task_id: str, attempt: int) -> bool:
-        return self.completion_outcome(task_id, attempt) is not None
 
     def completion_outcome(self, task_id: str, attempt: int) -> str | None:
         connection = self._assignments.raw_connection()
@@ -230,5 +231,5 @@ class PostgresDispatchOutbox(DispatchTransitionOperations):
         ).fetchone()
         if row is None:
             raise RuntimeError(f"assignment {execution_id!r} not found for bound event")
-        return self._assignments._from_row(row)
+        return self._assignments.from_row(row)
 

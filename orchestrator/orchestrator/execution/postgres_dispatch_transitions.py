@@ -9,9 +9,11 @@ only the current claimant may modify its event.
 from __future__ import annotations
 
 import json
+from typing import cast
 
 from orchestrator.execution.dispatch_outbox import (
     DispatchClaim,
+    DispatchState,
     StaleDispatchClaimError,
     StoredDispatchEvent,
 )
@@ -47,15 +49,14 @@ class DispatchTransitionOperations:
             return [self._claim_row(connection, row, owner, lease_s) for row in rows]
 
     def claim_specific(
-        self, event_id: str, owner: str, *, lease_s: float = 120.0,
-        ignore_due: bool = True,
+        self, event_id: str, owner: str, *, lease_s: float = 120.0
     ) -> DispatchClaim | None:
+        """Claim one event now, regardless of its available_at backoff."""
         connection = self._assignments.raw_connection()
-        due = "" if ignore_due else " AND available_at <= clock_timestamp()"
         with self._assignments.lock, connection.transaction():
             row = connection.execute(
                 "SELECT * FROM dispatch_outbox WHERE event_id=%s AND ("
-                f"(state IN ('PENDING', 'RETRY_WAIT', 'UNKNOWN'){due}) "
+                "(state IN ('PENDING', 'RETRY_WAIT', 'UNKNOWN')) "
                 "OR (state = 'CLAIMED' AND claim_expires_at <= clock_timestamp())) "
                 "FOR UPDATE SKIP LOCKED",
                 (event_id,),
@@ -77,7 +78,6 @@ class DispatchTransitionOperations:
         event = _from_row(updated)
         return DispatchClaim(event=event, owner=owner, generation=event.claim_generation)
 
-    # -- Transitions (current claimant only) -------------------------------
 
     def acknowledge(
         self, claim: DispatchClaim, remote_execution_id: str
@@ -121,7 +121,7 @@ class DispatchTransitionOperations:
                     "WHERE execution_id=?",
                     (
                         remote_execution_id,
-                        self._assignments._utc_now(),
+                        self._assignments.utc_now(),
                         row["assignment_id"],
                     ),
                 )
@@ -206,7 +206,6 @@ class DispatchTransitionOperations:
                     f"dispatch claim for event {claim.event.event_id!r} is stale"
                 )
 
-    # -- Reads --------------------------------------------------------------
 
 
     def renew_claim(self, claim: DispatchClaim, lease_s: float) -> bool:
@@ -222,7 +221,6 @@ class DispatchTransitionOperations:
             )
         return cursor.rowcount == 1
 
-    # -- Helpers ------------------------------------------------------------
 
     def _claimed_row(self, connection, claim: DispatchClaim):
         row = connection.execute(
@@ -258,7 +256,7 @@ def dispatch_event_from_row(row) -> StoredDispatchEvent:
         base_url=row["base_url"],
         service_id=row["service_id"],
         remote_execution_id=row["remote_execution_id"],
-        state=row["state"],
+        state=cast(DispatchState, row["state"]),
         claim_owner=row["claim_owner"],
         claim_generation=int(row["claim_generation"]),
         claim_expires_at=row["claim_expires_at"],
@@ -272,5 +270,4 @@ def dispatch_event_from_row(row) -> StoredDispatchEvent:
     )
 
 
-# Internal alias used by the operations above.
 _from_row = dispatch_event_from_row

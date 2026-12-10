@@ -155,9 +155,9 @@ class AssignmentStore:
         runtime: str,
     ) -> StoredAssignment:
         with self._transaction() as connection:
-            return self._reserve_or_get_on(connection, request, candidates, runtime)
+            return self.reserve_or_get_on(connection, request, candidates, runtime)
 
-    def _reserve_or_get_on(
+    def reserve_or_get_on(
         self, connection,
         request: ExecutionRequest,
         candidates: Sequence[WorkerNodeStatus],
@@ -175,7 +175,7 @@ class AssignmentStore:
                     "an assignment already exists for this repository, task, and "
                     "attempt with different inputs"
                 )
-            return self._from_row(existing)
+            return self.from_row(existing)
 
         if request.attempt > 1:
             authorization = connection.execute(
@@ -197,7 +197,7 @@ class AssignmentStore:
             )
 
         execution_id = str(uuid4())
-        now = self._utc_now()
+        now = self.utc_now()
         connection.execute(
             "INSERT INTO distributed_assignments("
             "execution_id, repo_id, task_id, attempt, request_json, request_hash, "
@@ -222,7 +222,7 @@ class AssignmentStore:
             (execution_id,),
         ).fetchone()
         assert row is not None
-        return self._from_row(row)
+        return self.from_row(row)
 
     def get_by_id(self, execution_id: str) -> StoredAssignment | None:
         with self._lock:
@@ -234,7 +234,7 @@ class AssignmentStore:
                 )
                 .fetchone()
             )
-        return self._from_row(row) if row is not None else None
+        return self.from_row(row) if row is not None else None
 
     def get_for_request(
         self, repo_id: str, task_id: str, attempt: int
@@ -249,7 +249,7 @@ class AssignmentStore:
                 )
                 .fetchone()
             )
-        return self._from_row(row) if row is not None else None
+        return self.from_row(row) if row is not None else None
 
     def get_existing(self, request: ExecutionRequest) -> StoredAssignment | None:
         """Return a prior request assignment or reject changed inputs."""
@@ -334,7 +334,7 @@ class AssignmentStore:
                 connection.execute(
                     "UPDATE distributed_assignments SET remote_execution_id=?, "
                     "updated_at=? WHERE execution_id=?",
-                    (remote_id, self._utc_now(), execution_id),
+                    (remote_id, self.utc_now(), execution_id),
                 )
 
     def set_state(
@@ -362,7 +362,7 @@ class AssignmentStore:
             if result is not None
             else None
         )
-        now = self._utc_now()
+        now = self.utc_now()
         with self._transaction() as connection:
             row = connection.execute(
                 "SELECT state, result_json, remote_execution_id "
@@ -460,7 +460,7 @@ class AssignmentStore:
                         "review decision conflicts with persisted decision"
                     )
                 return
-            now = self._utc_now()
+            now = self.utc_now()
             connection.execute(
                 "INSERT INTO assignment_reviews("
                 "repo_id, task_id, attempt, retry, previous_commit_sha, created_at) "
@@ -496,12 +496,12 @@ class AssignmentStore:
         if next_attempt <= 1:
             return False, None
         with self._lock:
-            return self._retry_context_on(
+            return self.retry_context_on(
                 self._conn(), repo_id, task_id, next_attempt
             )
 
     @staticmethod
-    def _retry_context_on(
+    def retry_context_on(
         connection, repo_id: str, task_id: str, next_attempt: int
     ) -> tuple[bool, str | None]:
         if next_attempt <= 1:
@@ -543,7 +543,7 @@ class AssignmentStore:
         return {row["node_id"]: row["assignment_count"] for row in rows}
 
     @staticmethod
-    def _from_row(row: sqlite3.Row) -> StoredAssignment:
+    def from_row(row: sqlite3.Row) -> StoredAssignment:
         result = (
             execution_result_from_json(json.loads(row["result_json"]))
             if row["result_json"]
@@ -571,7 +571,7 @@ class AssignmentStore:
         return self._connection
 
     @staticmethod
-    def _utc_now() -> str:
+    def utc_now() -> str:
         return datetime.now(UTC).isoformat(timespec="milliseconds")
 
     def close(self) -> None:

@@ -2,10 +2,11 @@
 
 Delivery always uses the frozen effective request and the pinned
 assignment (node + Worker Service identity) created by Stage B. An
-ambiguous transport outcome moves the event to UNKNOWN and is reconciled
-by repeating the idempotent submission against the same service; it never
-fails the task or selects another node. Definitive 409/422 rejections
-from a never-submitted reservation move the event to REJECTED.
+ambiguous transport outcome or a Worker Service 409 moves the event to
+UNKNOWN and is reconciled by repeating the idempotent submission against
+the same service; it never fails the task or selects another node. Only
+a definitive 422 rejection from a never-submitted reservation moves the
+event to REJECTED (and releases the reservation).
 """
 
 from __future__ import annotations
@@ -14,17 +15,17 @@ import json
 import logging
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
 from uuid import uuid4
 
+from orchestrator.config_models import WorkerNodeConfig
 from orchestrator.execution.assignment_store import (
     AssignmentStore,
-    PendingReviewDelivery,
     StoredAssignment,
 )
 from orchestrator.execution.dispatch_outbox import (
     DeliveryOutcome,
     DispatchClaim,
+    DispatchOutbox,
     StaleDispatchClaimError,
     StoredDispatchEvent,
 )
@@ -35,10 +36,14 @@ from orchestrator.execution.executor import (
     ExecutionRequestError,
 )
 from orchestrator.execution.node_registry import WorkerNodeStatus
-from orchestrator.execution.postgres_dispatch_outbox import PostgresDispatchOutbox
 from orchestrator.execution.remote_executor import RemoteExecutor
-from orchestrator.execution.serialization import execution_request_from_json
+from orchestrator.execution.review_delivery import (
+    NodeRegistryLike,
+    ReviewDeliverer,
+    pinned_remote,
+)
 from orchestrator.execution.scheduler import NoCapacityError
+from orchestrator.execution.serialization import execution_request_from_json
 
 logger = logging.getLogger(__name__)
 
@@ -55,12 +60,12 @@ class DispatchDispatcher:
     def __init__(
         self,
         *,
-        outbox: PostgresDispatchOutbox,
+        outbox: DispatchOutbox,
         assignments: AssignmentStore,
         remotes: Mapping[str, RemoteExecutor],
-        nodes_by_id: Mapping[str, object],
+        nodes_by_id: Mapping[str, WorkerNodeConfig],
         runtime: str,
-        registry: object,
+        registry: NodeRegistryLike,
         identity_verifier: IdentityVerifier,
         dispatcher_id: str | None = None,
         claim_lease_s: float = 120.0,
@@ -71,6 +76,12 @@ class DispatchDispatcher:
         self._nodes_by_id = dict(nodes_by_id)
         self._runtime = runtime
         self._registry = registry
+        self._reviews = ReviewDeliverer(
+            assignments=assignments,
+            remotes=self._remotes,
+            nodes_by_id=self._nodes_by_id,
+            registry=registry,
+        )
         self._verify_identity = identity_verifier
         self.dispatcher_id = dispatcher_id or uuid4().hex
         if claim_lease_s <= 0:
@@ -102,7 +113,6 @@ class DispatchDispatcher:
         *,
         candidates: Sequence[WorkerNodeStatus] | None = None,
         excluded_nodes: frozenset[str] = frozenset(),
-        ignore_due: bool = True,
     ) -> DeliveryOutcome:
         event = self._outbox.get_event(event_id)
         if event is None:
@@ -129,8 +139,7 @@ class DispatchDispatcher:
                 message=event.last_error,
             )
         claim = self._outbox.claim_specific(
-            event_id, self.dispatcher_id,
-            lease_s=self._claim_lease_s, ignore_due=ignore_due,
+            event_id, self.dispatcher_id, lease_s=self._claim_lease_s
         )
         if claim is None:
             return DeliveryOutcome(
@@ -215,56 +224,16 @@ class DispatchDispatcher:
         candidates: Sequence[WorkerNodeStatus] | None,
         excluded_nodes: frozenset[str],
     ) -> DeliveryOutcome:
-        event = claim.event
-        assignment: StoredAssignment
-        effective: ExecutionRequest
-        if event.assignment_id is not None:
-            stored = self._assignments.get_by_id(event.assignment_id)
-            if stored is None:
-                return self._unknown(
-                    claim, "bound assignment no longer exists; outcome retained as unknown"
-                )
-            assignment = stored
-            effective = self._effective_request(event, assignment.request)
-            if assignment.remote_execution_id is not None:
-                return self._ack_bound(claim, assignment)
-            excluded_node = self._sync_prior_review(event)
-            if excluded_node is not None and excluded_node == assignment.node_id:
-                return self._unknown(
-                    claim,
-                    "prior Manager review is not confirmed at the pinned worker; "
-                    "the retry remains reserved without submission",
-                    assignment,
-                )
-        else:
-            completion = self._outbox.completion_outcome(event.task_id, event.attempt)
-            if completion in {"merged", "failed", "retry"}:
-                self._outbox.mark_rejected(
-                    claim, "attempt already has a durable completion event",
-                    error_kind="superseded",
-                    release_assignment_id=event.assignment_id,
-                )
-                return DeliveryOutcome(
-                    state="REJECTED", event=event, error_kind="superseded"
-                )
-            excluded = set(excluded_nodes)
-            prior_node = self._sync_prior_review(event)
-            if prior_node is not None:
-                excluded.add(prior_node)
-            probe = candidates if candidates is not None else self._registry.probe()  # type: ignore[attr-defined]
-            assignment, effective = self._outbox.reserve_and_bind(
-                claim, probe, self._runtime, excluded_nodes=frozenset(excluded)
-            )
-            event = self._outbox.get_event(event.event_id) or event
-
+        resolved = self._resolve_assignment(claim, candidates, excluded_nodes)
+        if isinstance(resolved, DeliveryOutcome):
+            return resolved
+        assignment, effective = resolved
         if assignment.remote_execution_id is not None:
-            return self._ack_bound(claim, assignment)
-
+            return self._acknowledge(claim, assignment, assignment.remote_execution_id)
         identity_error = self._verify_identity(assignment)
         if identity_error is not None:
             return self._unknown(claim, identity_error, assignment)
-
-        remote = self._remote_for(assignment)
+        remote = pinned_remote(assignment, self._nodes_by_id, self._remotes)
         if remote is None:
             return self._unknown(
                 claim,
@@ -272,6 +241,82 @@ class DispatchDispatcher:
                 "configured at its pinned URL",
                 assignment,
             )
+        return self._submit_and_ack(claim, assignment, effective, remote)
+
+    def _resolve_assignment(
+        self,
+        claim: DispatchClaim,
+        candidates: Sequence[WorkerNodeStatus] | None,
+        excluded_nodes: frozenset[str],
+    ) -> tuple[StoredAssignment, ExecutionRequest] | DeliveryOutcome:
+        event = claim.event
+        if event.assignment_id is not None:
+            return self._resolve_bound(claim, event)
+        completion = self._outbox.completion_outcome(event.task_id, event.attempt)
+        if completion in {"merged", "failed", "retry"}:
+            self._outbox.mark_rejected(
+                claim, "attempt already has a durable completion event",
+                error_kind="superseded",
+                release_assignment_id=event.assignment_id,
+            )
+            return DeliveryOutcome(state="REJECTED", event=event, error_kind="superseded")
+        excluded = set(excluded_nodes)
+        prior_node = self._sync_prior_review(event)
+        if prior_node is not None:
+            excluded.add(prior_node)
+        probe = candidates if candidates is not None else self._registry.probe()
+        assignment, effective = self._outbox.reserve_and_bind(
+            claim, probe, self._runtime, excluded_nodes=frozenset(excluded)
+        )
+        return assignment, effective
+
+    def _resolve_bound(
+        self, claim: DispatchClaim, event: StoredDispatchEvent
+    ) -> tuple[StoredAssignment, ExecutionRequest] | DeliveryOutcome:
+        stored = self._assignments.get_by_id(event.assignment_id or "")
+        if stored is None:
+            return self._unknown(
+                claim, "bound assignment no longer exists; outcome retained as unknown"
+            )
+        assignment = stored
+        if assignment.remote_execution_id is not None:
+            return self._acknowledge(claim, assignment, assignment.remote_execution_id)
+        if event.effective_payload is None:
+            assignment, effective = self._outbox.reserve_and_bind(
+                claim, [], self._runtime
+            )
+        else:
+            effective = self._verified_effective(event)
+        excluded_node = self._sync_prior_review(event)
+        if excluded_node is not None and excluded_node == assignment.node_id:
+            return self._unknown(
+                claim,
+                "prior Manager review is not confirmed at the pinned worker; "
+                "the retry remains reserved without submission",
+                assignment,
+            )
+        return assignment, effective
+
+    def _verified_effective(self, event: StoredDispatchEvent) -> ExecutionRequest:
+        if event.effective_payload is None:
+            raise RuntimeError("bound dispatch event has no effective payload")
+        effective = execution_request_from_json(json.loads(event.effective_payload))
+        if event.effective_payload_hash is not None:
+            _, verified_hash = canonical_request(effective)
+            if verified_hash != event.effective_payload_hash:
+                raise ExecutionConflictError(
+                    "stored effective dispatch payload does not match its hash"
+                )
+        return effective
+
+    def _submit_and_ack(
+        self,
+        claim: DispatchClaim,
+        assignment: StoredAssignment,
+        effective: ExecutionRequest,
+        remote: RemoteExecutor,
+    ) -> DeliveryOutcome:
+        event = self._outbox.get_event(claim.event.event_id) or claim.event
         try:
             handle = remote.submit(effective, expected_service_id=assignment.service_id)
         except ExecutionConflictError as exc:
@@ -303,9 +348,13 @@ class DispatchDispatcher:
                 f"Worker Service submission outcome is unknown: {exc}",
                 assignment,
             )
+        return self._acknowledge(claim, assignment, handle.execution_id)
 
+    def _acknowledge(
+        self, claim: DispatchClaim, assignment: StoredAssignment, remote_id: str
+    ) -> DeliveryOutcome:
         try:
-            acked = self._outbox.acknowledge(claim, handle.execution_id)
+            acked = self._outbox.acknowledge(claim, remote_id)
         except ExecutionConflictError as exc:
             return self._unknown(claim, str(exc), assignment)
         except StaleDispatchClaimError:
@@ -316,33 +365,15 @@ class DispatchDispatcher:
                     assignment_id=assignment.execution_id,
                     remote_execution_id=current.remote_execution_id,
                 )
-            return self._unknown(
-                claim, "dispatch claim changed during acknowledgement", assignment
+            return DeliveryOutcome(
+                state="CLAIMED", event=claim.event,
+                assignment_id=assignment.execution_id,
+                message="dispatch claim changed during acknowledgement",
             )
         return DeliveryOutcome(
             state="ACKNOWLEDGED", event=acked,
             assignment_id=assignment.execution_id,
-            remote_execution_id=handle.execution_id,
-        )
-
-    def _ack_bound(self, claim: DispatchClaim, assignment: StoredAssignment) -> DeliveryOutcome:
-        if assignment.remote_execution_id is None:
-            raise RuntimeError("cannot acknowledge an assignment without a remote ID")
-        try:
-            acked = self._outbox.acknowledge(claim, assignment.remote_execution_id)
-        except StaleDispatchClaimError:
-            current = self._outbox.get_event(claim.event.event_id)
-            if current is not None and current.state == "ACKNOWLEDGED":
-                return DeliveryOutcome(
-                    state="ACKNOWLEDGED", event=current,
-                    assignment_id=assignment.execution_id,
-                    remote_execution_id=current.remote_execution_id,
-                )
-            raise
-        return DeliveryOutcome(
-            state="ACKNOWLEDGED", event=acked,
-            assignment_id=assignment.execution_id,
-            remote_execution_id=assignment.remote_execution_id,
+            remote_execution_id=remote_id,
         )
 
     def _sync_prior_review(self, event: StoredDispatchEvent) -> str | None:
@@ -352,73 +383,11 @@ class DispatchDispatcher:
         pending = self._assignments.pending_review(
             event.repo_id, event.task_id, event.attempt - 1
         )
-        if pending is None or self._try_deliver_review(pending):
+        if pending is None:
+            return None
+        if self._reviews.deliver(pending, probe_if_missing=True):
             return None
         return pending.node_id
-
-    def _try_deliver_review(self, pending: PendingReviewDelivery) -> bool:
-        node = self._nodes_by_id.get(pending.node_id)
-        remote = self._remotes.get(pending.node_id)
-        if (
-            node is None
-            or remote is None
-            or getattr(node, "base_url", "").rstrip("/") != pending.base_url.rstrip("/")
-        ):
-            return False
-        try:
-            status = self._registry.probe_node(pending.node_id)  # type: ignore[attr-defined]
-        except Exception:
-            return False
-        if (
-            status.node_id != pending.node_id
-            or status.base_url.rstrip("/") != pending.base_url.rstrip("/")
-            or not status.online
-            or status.service_id != pending.service_id
-        ):
-            return False
-        try:
-            remote.resolve_review(
-                pending.task_id,
-                pending.attempt,
-                pending.retry,
-                expected_service_id=pending.service_id,
-            )
-        except Exception:
-            return False
-        try:
-            return self._assignments.mark_review_delivered(
-                pending.repo_id, pending.task_id, pending.attempt
-            )
-        except Exception:
-            return False
-
-    def _effective_request(
-        self, event: StoredDispatchEvent, original: ExecutionRequest
-    ) -> ExecutionRequest:
-        if event.effective_payload:
-            effective = execution_request_from_json(json.loads(event.effective_payload))
-            if event.effective_payload_hash is not None:
-                _, verified_hash = canonical_request(effective)
-                if verified_hash != event.effective_payload_hash:
-                    raise ExecutionConflictError(
-                        "stored effective dispatch payload does not match its hash"
-                    )
-            return effective
-        authorized, previous_sha = self._assignments.retry_context(
-            original.repo_id, original.task_id, original.attempt
-        )
-        if authorized and previous_sha is not None:
-            return replace(original, base_sha=previous_sha)
-        return original
-
-    def _remote_for(self, assignment: StoredAssignment):
-        node = self._nodes_by_id.get(assignment.node_id)
-        remote = self._remotes.get(assignment.node_id)
-        if node is None or remote is None:
-            return None
-        if getattr(node, "base_url", "").rstrip("/") != assignment.base_url.rstrip("/"):
-            return None
-        return remote
 
     def _unknown(
         self, claim: DispatchClaim, message: str,

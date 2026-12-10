@@ -31,9 +31,16 @@ from orchestrator.execution.executor import (
     ExecutionState,
 )
 from orchestrator.execution.dispatch_dispatcher import DispatchDispatcher
+from orchestrator.execution.dispatch_outbox import (
+    DeliveryOutcome,
+    StoredDispatchEvent,
+    request_identity_without_prompt,
+)
 from orchestrator.execution.node_registry import NodeRegistry, WorkerNodeStatus
+from orchestrator.execution.postgres_assignment_store import PostgresAssignmentStore
 from orchestrator.execution.postgres_dispatch_outbox import PostgresDispatchOutbox
 from orchestrator.execution.remote_executor import RemoteExecutor
+from orchestrator.execution.review_delivery import ReviewDeliverer, pinned_remote
 from orchestrator.execution.scheduler import NoCapacityError
 from orchestrator.execution.serialization import execution_request_from_json
 from orchestrator.execution.worktree_manager import WorktreeManager
@@ -127,6 +134,19 @@ class DistributedExecutor:
         if dispatch_recovery_deadline_s <= 0:
             raise ValueError("dispatch_recovery_deadline_s must be positive")
         self._dispatch_recovery_deadline_s = float(dispatch_recovery_deadline_s)
+        if isinstance(self._assignments, PostgresAssignmentStore) and (
+            dispatch_outbox is None
+        ):
+            raise ValueError(
+                "PostgreSQL assignments require a dispatch outbox; "
+                "pass dispatch_outbox (see build_executor)"
+            )
+        self._reviews = ReviewDeliverer(
+            assignments=self._assignments,
+            remotes=self._remotes,
+            nodes_by_id=self._nodes_by_id,
+            registry=self._registry,
+        )
         self._outbox = dispatch_outbox
         self._dispatcher: DispatchDispatcher | None = None
         if dispatch_outbox is not None:
@@ -162,12 +182,15 @@ class DistributedExecutor:
             existing = self._assignments.get_for_request(
                 request.repo_id, request.task_id, request.attempt
             )
-            if existing is None or replace(request, prompt="") != replace(
-                existing.request, prompt=""
-            ):
+            if existing is None or request_identity_without_prompt(
+                request
+            ) != request_identity_without_prompt(existing.request):
                 raise
             request = existing.request
         if existing is not None:
+            prepared_event: StoredDispatchEvent | None = None
+            if self._dispatcher is not None:
+                request, prepared_event = self._prepare_for_submit(request)
             prior_review = (
                 self._assignments.pending_review(
                     request.repo_id, request.task_id, request.attempt - 1
@@ -193,6 +216,7 @@ class DistributedExecutor:
                     existing=existing,
                     candidates=None,
                     excluded_nodes=frozenset(),
+                    event=prepared_event,
                 )
             if existing.remote_execution_id is None:
                 self._ensure_remote_execution(
@@ -201,6 +225,9 @@ class DistributedExecutor:
             return ExecutionHandle(existing.execution_id)
 
         candidates = self._registry.probe()
+        prepared_fresh: StoredDispatchEvent | None = None
+        if self._dispatcher is not None:
+            request, prepared_fresh = self._prepare_for_submit(request)
         excluded_nodes: set[str] = set()
         skipped_reviews: set[tuple[str, str, int]] = set()
         if request.attempt > 1:
@@ -222,6 +249,7 @@ class DistributedExecutor:
                 existing=None,
                 candidates=candidates,
                 excluded_nodes=frozenset(excluded_nodes),
+                event=prepared_fresh,
             )
         eligible = [node for node in candidates if node.node_id not in excluded_nodes]
         assignment = self._assignments.reserve_or_get(request, eligible, self.runtime)
@@ -239,10 +267,12 @@ class DistributedExecutor:
         existing: StoredAssignment | None,
         candidates,
         excluded_nodes: frozenset[str],
+        event: StoredDispatchEvent | None = None,
     ) -> ExecutionHandle:
         if self._dispatcher is None or self._outbox is None:
             raise RuntimeError("dispatch outbox is not configured")
-        request, event = self._prepare_for_submit(request)
+        if event is None:
+            request, event = self._prepare_for_submit(request)
         outcome = self._dispatcher.deliver_event(
             event.event_id, candidates=candidates, excluded_nodes=excluded_nodes
         )
@@ -272,25 +302,44 @@ class DistributedExecutor:
                     None, "acknowledged dispatch has no assignment", request=request
                 )
             return ExecutionHandle(assignment.execution_id)
-        if outcome.state == "RETRY_WAIT" and isinstance(outcome.error, NoCapacityError):
-            raise outcome.error
+        error = self._outcome_error(outcome, assignment=assignment, request=request)
+        if error is not None:
+            raise error
+        raise ExecutionOutcomeUnknownError(
+            None, "dispatch outcome is unknown", request=request
+        )
+
+    def _outcome_error(
+        self,
+        outcome: DeliveryOutcome,
+        *,
+        assignment: StoredAssignment | None,
+        request: ExecutionRequest,
+    ) -> BaseException | None:
+        if outcome.state == "ACKNOWLEDGED":
+            return None
+        if outcome.state == "RETRY_WAIT" and isinstance(
+            outcome.error, NoCapacityError
+        ):
+            return outcome.error
         if outcome.state == "REJECTED":
             if outcome.error is not None:
-                raise outcome.error
-            raise ExecutionRequestError(
+                return outcome.error
+            return ExecutionRequestError(
                 outcome.message or "dispatch intent was definitively rejected"
             )
         message = outcome.message or "dispatch outcome is unknown"
         if outcome.state == "CLAIMED":
-            handle_id = assignment.execution_id if assignment is not None else None
-            raise ExecutionOutcomeUnknownError(
-                ExecutionHandle(handle_id) if handle_id else None,
+            return ExecutionOutcomeUnknownError(
+                ExecutionHandle(assignment.execution_id)
+                if assignment is not None
+                else None,
                 message,
                 request=request,
             )
         if assignment is not None:
-            raise self._unknown(assignment, message)
-        raise ExecutionOutcomeUnknownError(None, message, request=request)
+            return self._unknown(assignment, message)
+        return ExecutionOutcomeUnknownError(None, message, request=request)
 
     def _prepare_for_submit(self, request: ExecutionRequest):
         """Prepare Stage A, recovering the stored payload on benign replay.
@@ -309,7 +358,9 @@ class DistributedExecutor:
             if event is None:
                 raise
             stored = execution_request_from_json(json.loads(event.immutable_payload))
-            if replace(request, prompt="") != replace(stored, prompt=""):
+            if request_identity_without_prompt(
+                request
+            ) != request_identity_without_prompt(stored):
                 raise
             return stored, self._outbox.prepare_intent(stored)
 
@@ -317,7 +368,13 @@ class DistributedExecutor:
         """Deliver/reconcile all due durable dispatch intents (startup path)."""
         if self._dispatcher is None:
             return []
-        return self._dispatcher.deliver_available(limit=limit)
+        outcomes: list = []
+        for _ in range(10):
+            batch = self._dispatcher.deliver_available(limit=limit)
+            outcomes.extend(batch)
+            if len(batch) < limit:
+                break
+        return outcomes
 
     def _frozen_effective_request(
         self, request: ExecutionRequest
@@ -517,20 +574,11 @@ class DistributedExecutor:
                 self._remote_for_assignment(target),
                 ExecutionHandle(outcome.remote_execution_id),
             )
-        if outcome.state == "RETRY_WAIT" and isinstance(outcome.error, NoCapacityError):
-            raise outcome.error
-        if outcome.state == "REJECTED":
-            if outcome.error is not None:
-                raise outcome.error
-            raise ExecutionRequestError(
-                outcome.message or "dispatch intent was definitively rejected"
-            )
-        if outcome.state == "CLAIMED":
-            raise ExecutionOutcomeUnknownError(
-                ExecutionHandle(target.execution_id),
-                outcome.message or "dispatch event is claimed by another dispatcher",
-                request=target.request,
-            )
+        error = self._outcome_error(
+            outcome, assignment=target, request=target.request
+        )
+        if error is not None:
+            raise error
         raise self._unknown(
             target, outcome.message or "dispatch outcome is unknown"
         )
@@ -597,13 +645,8 @@ class DistributedExecutor:
         return assignment
 
     def _remote_for_assignment(self, assignment: StoredAssignment) -> RemoteExecutor:
-        node = self._nodes_by_id.get(assignment.node_id)
-        remote = self._remotes.get(assignment.node_id)
-        if (
-            node is None
-            or remote is None
-            or node.base_url.rstrip("/") != assignment.base_url.rstrip("/")
-        ):
+        remote = pinned_remote(assignment, self._nodes_by_id, self._remotes)
+        if remote is None:
             raise self._unknown(
                 assignment,
                 f"assigned worker node {assignment.node_id!r} is no longer configured at its pinned URL",
@@ -673,54 +716,9 @@ class DistributedExecutor:
         *,
         probe_if_missing: bool = False,
     ) -> bool:
-        node = self._nodes_by_id.get(review.node_id)
-        remote = self._remotes.get(review.node_id)
-        if (
-            node is None
-            or remote is None
-            or node.base_url.rstrip("/") != review.base_url.rstrip("/")
-        ):
-            return False
-        if status is None and probe_if_missing:
-            try:
-                status = self._registry.probe_node(review.node_id)
-            except Exception as exc:
-                logger.info(
-                    "Review delivery probe failed for %s: %s", review.node_id, exc
-                )
-                return False
-        if (
-            status is None
-            or status.node_id != review.node_id
-            or status.base_url.rstrip("/") != review.base_url.rstrip("/")
-            or not status.online
-            or status.service_id != review.service_id
-        ):
-            return False
-        try:
-            remote.resolve_review(
-                review.task_id,
-                review.attempt,
-                review.retry,
-                expected_service_id=review.service_id,
-            )
-        except Exception as exc:
-            logger.info(
-                "Review delivery remains pending for %s/%s attempt %d: %s",
-                review.repo_id,
-                review.task_id,
-                review.attempt,
-                exc,
-            )
-            return False
-        try:
-            self._assignments.mark_review_delivered(
-                review.repo_id, review.task_id, review.attempt
-            )
-        except Exception as exc:
-            logger.warning("Could not acknowledge review delivery: %s", exc)
-            return False
-        return True
+        return self._reviews.deliver(
+            review, status, probe_if_missing=probe_if_missing
+        )
 
     def _review_delivery_unknown(
         self, assignment: StoredAssignment, message: str
