@@ -35,6 +35,8 @@ from orchestrator.config_models import (
     PathsConfig,
     RetryConfig,
     RuntimeKind,
+    StorageBackend,
+    StorageConfig,
     WorkerNodeConfig,
     canonical_worker_endpoint_key,
 )
@@ -216,6 +218,7 @@ def load_config(path: Path | None = None) -> Config:
         return raw or {}
 
     paths_raw = _section("paths")
+    storage_raw = _section("storage")
     exec_raw = _section("execution")
     health_timeout_raw = exec_raw.get("health_timeout_s", 2.0)
     if isinstance(health_timeout_raw, bool):
@@ -233,7 +236,32 @@ def load_config(path: Path | None = None) -> Config:
     budgets_raw = _section("budgets")
     critic_raw = _section("critic")
 
+    storage_backend_raw = str(storage_raw.get("backend", "sqlite")).lower()
+    if storage_backend_raw not in {"sqlite", "postgres"}:
+        raise ValueError(
+            "storage.backend must be 'sqlite' or 'postgres', "
+            f"got {storage_backend_raw!r}"
+        )
+    postgres_dsn_raw = storage_raw.get("postgres_dsn")
+    if postgres_dsn_raw is None or postgres_dsn_raw == "":
+        postgres_dsn_raw = os.environ.get("CODEFURY_DATABASE_URL") or os.environ.get(
+            "DATABASE_URL"
+        )
+    if postgres_dsn_raw is not None and not isinstance(postgres_dsn_raw, str):
+        raise ValueError("storage.postgres_dsn must be a string")
+    postgres_dsn = postgres_dsn_raw.strip() if postgres_dsn_raw else None
+    if storage_backend_raw == "postgres" and not postgres_dsn:
+        raise ValueError(
+            "storage.backend is 'postgres' but no DSN was provided; set "
+            "storage.postgres_dsn, CODEFURY_DATABASE_URL, or DATABASE_URL"
+        )
+    storage_backend = cast(StorageBackend, storage_backend_raw)
+
     config = Config(
+        storage=StorageConfig(
+            backend=storage_backend,
+            postgres_dsn=postgres_dsn,
+        ),
         paths=PathsConfig(
             workspaces=Path(paths_raw.get("workspaces", PathsConfig.workspaces)),
             domains=Path(paths_raw.get("domains", PathsConfig.domains)),

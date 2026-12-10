@@ -27,6 +27,11 @@ critic:
     max_changed_files: 20
     forbidden_globs: [".env*", "*secret*", "config.yaml"]
 
+storage:
+    # SQLite is the local default; set backend: postgres and provide
+    # CODEFURY_DATABASE_URL to share task/report/assignment state and checkpoints.
+    backend: sqlite
+
 execution:
     # Dispatch with LocalExecutor by default; use `remote` for the local-only
     # Worker Service started with `python -m orchestrator.execution.worker_service`.

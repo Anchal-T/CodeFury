@@ -1,6 +1,8 @@
 # Core
 langgraph
 langgraph-checkpoint-sqlite==3.1.1   # SqliteSaver checkpointer for LangGraph
+langgraph-checkpoint-postgres==3.2.1 # Shared PostgreSQL LangGraph checkpoints
+psycopg[binary]>=3.2.0,<4             # Shared PostgreSQL state and assignments
 pydantic
 pyyaml
 psutil

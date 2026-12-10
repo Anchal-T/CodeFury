@@ -42,6 +42,7 @@ from orchestrator.graph.worker import run_worker_task
 from orchestrator.logging_setup import setup_logging
 from orchestrator.memory.knowledge_docs import KnowledgeDocs, parse_sections
 from orchestrator.memory.store import StateStore
+from orchestrator.memory.store_factory import create_state_store
 from orchestrator.memory.vector import auto_memory, recall_context
 
 
@@ -97,7 +98,7 @@ def run(
     worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
     executor = build_executor(config, worktrees, repo_root, config_base=base)
     runlog = setup_logging(base / config.paths.logs)
-    with runlog, StateStore(base / config.paths.db) as store, executor:
+    with runlog, create_state_store(config, base) as store, executor:
         store.init_schema()
         memory = auto_memory(store)
         click.echo(f"[run] task {task.id} → worker loop (repo: {repo_root})")
@@ -168,7 +169,7 @@ def manage(
     runlog = setup_logging(base / config.paths.logs)
     worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
     executor = build_executor(config, worktrees, repo_root, config_base=base)
-    with runlog, StateStore(base / config.paths.db) as store, executor:
+    with runlog, create_state_store(config, base) as store, executor:
         store.init_schema()
         memory = auto_memory(store)
         graph = build_graph(
@@ -255,7 +256,7 @@ def lead(
     runlog = setup_logging(base / config.paths.logs)
     worktrees = WorktreeManager(repo_root, base / config.paths.workspaces)
     executor = build_executor(config, worktrees, repo_root, config_base=base)
-    with runlog, StateStore(base / config.paths.db) as store, executor:
+    with runlog, create_state_store(config, base) as store, executor:
         store.init_schema()
         memory = auto_memory(store)
         graph = build_lead_graph(
@@ -304,14 +305,15 @@ def lead(
     help="Path to config.yaml.",
 )
 def status(config_path: Path) -> None:
-    """Pretty-print the current task tree from SQLite."""
+    """Pretty-print the current task tree from the configured store."""
     config = load_config(config_path)
     base = config_path.resolve().parent
     db = base / config.paths.db
-    if not db.exists():
+    if config.storage.backend == "sqlite" and not db.exists():
         click.echo(f"[status] no database at {db} — nothing has run yet")
         return
-    with StateStore(db) as store:
+    with create_state_store(config, base) as store:
+        store.init_schema()
         tasks = store.all_tasks()
         if not tasks:
             click.echo("[status] no tasks recorded yet")
@@ -393,11 +395,11 @@ def recall(query: str, top_k: int, config_path: Path) -> None:
     config = load_config(config_path)
     base = config_path.resolve().parent
     db = base / config.paths.db
-    if not db.exists():
+    if config.storage.backend == "sqlite" and not db.exists():
         raise click.ClickException(
             f"no database at {db} — run something first, or seed with `orchestrator reindex`"
         )
-    with StateStore(db) as store:
+    with create_state_store(config, base) as store:
         store.init_schema()
         memory = auto_memory(store)
         if memory is None:
@@ -437,10 +439,10 @@ def reindex(config_path: Path) -> None:
     base = config_path.resolve().parent
     db = base / config.paths.db
     domains_dir = base / config.paths.domains
-    if not db.exists():
+    if config.storage.backend == "sqlite" and not db.exists():
         raise click.ClickException(f"no database at {db}")
     indexed = 0
-    with StateStore(db) as store:
+    with create_state_store(config, base) as store:
         store.init_schema()
         memory = auto_memory(store)
         if memory is None:

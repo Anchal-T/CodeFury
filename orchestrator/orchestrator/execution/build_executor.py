@@ -12,6 +12,7 @@ from orchestrator.execution.remote_executor import RemoteExecutor
 from orchestrator.execution.runner import build_runner
 from orchestrator.execution.runtime_factory import build_runtime
 from orchestrator.execution.worktree_manager import WorktreeManager
+from orchestrator.memory.store_factory import require_postgres_dsn
 
 if TYPE_CHECKING:
     from orchestrator.config import Config
@@ -59,12 +60,25 @@ def build_executor(
         assignment_db = config.paths.assignment_db
         if config_base is not None and not assignment_db.is_absolute():
             assignment_db = config_base / assignment_db
+        assignment_store = None
+        owns_assignment_store = None
+        if config.storage.backend == "postgres":
+            from orchestrator.execution.postgres_assignment_store import (
+                PostgresAssignmentStore,
+            )
+
+            assignment_store = PostgresAssignmentStore(
+                require_postgres_dsn(config.storage)
+            )
+            owns_assignment_store = True
         return DistributedExecutor(
             nodes=config.execution.nodes,
             worktrees=worktrees,
             repo_id=str(repo_root.resolve()),
             runtime=config.execution.runtime,
             assignment_db=assignment_db,
+            assignment_store=assignment_store,
+            owns_assignment_store=owns_assignment_store,
             health_timeout_s=config.execution.health_timeout_s,
             worker_timeout_s=config.execution.worker_timeout_s,
             request_timeout_s=config.execution.remote_request_timeout_s,

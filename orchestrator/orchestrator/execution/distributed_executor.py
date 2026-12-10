@@ -61,6 +61,7 @@ class DistributedExecutor:
         max_backoff_s: float = 5.0,
         registry: NodeRegistry | None = None,
         assignment_store: AssignmentStore | None = None,
+        owns_assignment_store: bool | None = None,
         remote_executors: Mapping[str, RemoteExecutor] | None = None,
     ) -> None:
         self.nodes = tuple(nodes)
@@ -85,7 +86,11 @@ class DistributedExecutor:
         )
         self._owns_registry = registry is None
         self._assignments = assignment_store or AssignmentStore(assignment_db)
-        self._owns_assignments = assignment_store is None
+        self._owns_assignments = (
+            assignment_store is None
+            if owns_assignment_store is None
+            else owns_assignment_store
+        )
 
         if remote_executors is None:
             self._remotes = {

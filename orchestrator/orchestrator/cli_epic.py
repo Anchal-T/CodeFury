@@ -23,6 +23,7 @@ from orchestrator.graph.worker_attempts import WorkerAttemptRegistry
 from orchestrator.logging_setup import setup_logging
 from orchestrator.memory.knowledge_docs import KnowledgeDocs
 from orchestrator.memory.store import StateStore
+from orchestrator.memory.store_factory import create_state_store
 from orchestrator.memory.vector import auto_memory, recall_context
 
 
@@ -64,7 +65,7 @@ def start(
         return
 
     repo_root = find_repo_root(Path.cwd())
-    with StateStore(base / config.paths.db) as store:
+    with create_state_store(config, base) as store:
         store.init_schema()
         epic = _latest_unfinished_epic(store)
         if epic is None:
@@ -167,7 +168,7 @@ def approve(task_id: str, config_path: Path) -> None:
     """Approve a pending_approval task at the human checkpoint."""
     config = load_config(config_path)
     base = config_path.resolve().parent
-    with StateStore(base / config.paths.db) as store:
+    with create_state_store(config, base) as store:
         store.init_schema()
         task = store.get_task(task_id)
         if task is None:
@@ -211,7 +212,7 @@ def _start_plan_mode(
         status="pending",
         assigned_to=None,
     )
-    with StateStore(base / config.paths.db) as store:
+    with create_state_store(config, base) as store:
         store.init_schema()
         existing = store.get_task(task_id) if task_id is not None else None
         if existing is not None:
