@@ -18,6 +18,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/logs/` — JSONL run logs, one run_<ts>.jsonl per invocation (gitignored).
 - `orchestrator/pytest.ini` — scopes pytest collection to tests/ and defines slow/Docker markers.
 - `orchestrator/requirements.txt` — core/dev dependencies plus FastAPI, HTTPX, Uvicorn, psycopg, and PostgreSQL LangGraph checkpoint support.
+- `orchestrator/requirements-kafka.txt` — optional Kafka client for the local execution timeline.
+- `orchestrator/EXECUTION_TIMELINE.md` — local KRaft setup, timeline inspection, replay, lag and recovery checks.
 - `orchestrator/scripts/fake_worker.py` — fake worker command for demos/manual testing: failure, fail-until-feedback (Phase 10 loop proof), sleep, target/content, role modes, TOKENS_USED reporting, reconciler self-labeling from '-reconcile-' prompt ids, {prompt}-placeholder flag parsing (dev utility, not imported by the package).
 - `orchestrator/scripts/token_report.py` — per-level token burn report from a run database (Phase 8 budget tuning; dev utility).
 - `orchestrator/orchestrator/__init__.py` — package marker + version.
@@ -87,6 +89,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/postgres_dispatch_outbox.py` — PostgreSQL dispatch outbox (assignment schema v2): atomic Stage A intent+schedule-event prepare, Stage B assignment reserve/bind with frozen effective request and payload-hash re-verification, and outbox reads.
 - `orchestrator/orchestrator/execution/postgres_dispatch_transitions.py` — dispatch outbox claim/transition operations mixed into the outbox store: SKIP LOCKED generation-fenced claims, claim renewal, atomic remote-handle bind+ack, and conditional retry/unknown/rejected transitions.
 - `orchestrator/orchestrator/execution/dispatch_dispatcher.py` — claim-fenced outbox dispatcher: pinned-service identity verification, idempotent resubmission for lost acknowledgements, UNKNOWN retention, capacity RETRY_WAIT, and definitive-rejection release.
+- `orchestrator/orchestrator/execution/timeline.py` — optional lifecycle publisher, replay consumer and CLI for PostgreSQL-backed distributed execution.
+- `orchestrator/orchestrator/execution/timeline_store.py` — committed lifecycle facts, publication receipts, wire validation and deduplicated timeline views.
 - `orchestrator/orchestrator/execution/review_delivery.py` — shared Manager-review delivery to pinned Worker Services and pinned-remote resolution, used by both the executor and the dispatch dispatcher.
 - `orchestrator/orchestrator/execution/kubernetes_client.py` — bounded kubectl subprocess adapter (apply/get/list/delete with UID-verified deletion/exec/cp) for one context and namespace.
 - `orchestrator/orchestrator/execution/kubernetes_manifests.py` — deterministic Job naming, identity labels, spec hashing, hardened Job manifest builder (emptyDir volumes, in-pod unpack script), quantity canonicalization, and effective resource-limit clamping.
@@ -142,6 +146,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_docker_recovery.py` — exact service-label cleanup and unrelated/mismatched container preservation tests.
 - `orchestrator/tests/execution/test_remote_executor_e2e.py` — separate Worker Service process executes a Manager task, transfers its commit bundle, and merges only passing work.
 - `orchestrator/tests/execution/test_postgres_dispatch_outbox.py` — real-PostgreSQL dispatch outbox: atomic prepare/rollback, concurrent idempotent prepare, frozen retry effective request, and payload immutability.
+- `orchestrator/tests/execution/test_timeline.py` — offline, PostgreSQL and opt-in Kafka tests for publication, crash boundaries and replay.
 - `orchestrator/tests/execution/test_postgres_dispatch_claims.py` — dispatch outbox claim lifecycle against real PostgreSQL: generation fencing, expired-claim recovery, claim renewal, and capacity retention.
 - `orchestrator/tests/execution/dispatch_dispatcher_support.py` — shared harness and counting Worker-Service double for the dispatch dispatcher/recovery test suites.
 - `orchestrator/tests/execution/test_dispatch_dispatcher.py` — core dispatch delivery tests against real PostgreSQL: submit through the outbox, pre-HTTP crash, capacity, definitive rejection, changed-payload rejection, prior-review binding, and repository-scoped claims.
