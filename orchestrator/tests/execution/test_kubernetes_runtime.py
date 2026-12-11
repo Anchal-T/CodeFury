@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import subprocess
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from orchestrator.execution.kubernetes_client import (
     KubernetesError,
     KubernetesTimeoutError,
 )
+from orchestrator.execution.kubernetes_cache import repo_cache_key as _repo_cache_key
 from orchestrator.execution.kubernetes_manifests import job_name_for, safe_label_value
 from orchestrator.execution.kubernetes_runtime import (
     KubernetesRuntime,
@@ -104,7 +106,6 @@ def test_prepare_and_run_happy_path(tmp_path: Path, git_init: Any) -> None:
 
     assert captured == [(f"uid-{session.job_name}", f"{_NAMESPACE}/{session.job_name}")]
     assert captured[0][0] == session.job_uid
-    # Bundle copied in, then a single in-pod unpack exec verified the SHA.
     assert [call[2] for call in client.cp_to_calls] == ["/tmp/base.bundle"]
     assert client.cp_to_calls[0][1].is_file()
     unpack_pod, unpack_argv, unpack_input, _timeout = client.exec_calls[-1]
@@ -461,8 +462,6 @@ def test_collect_refuses_pod_swapped_during_supervisor(
 
 
 def _seed_cache(client: FakeClient, *, token: str = "test-token", with_secret: bool = True) -> None:
-    import base64
-
     if with_secret:
         client.objects[("Secret", "codefury-cache-token")] = {
             "metadata": {"name": "codefury-cache-token", "namespace": _NAMESPACE},
@@ -514,7 +513,6 @@ def _prepare_with_cache(
 
 
 def _fetch_argv(request: ExecutionRequest) -> tuple[str, ...]:
-    from orchestrator.execution.kubernetes_runtime import _repo_cache_key
 
     return (
         "python", "-",
@@ -529,20 +527,15 @@ def _fetch_argv(request: ExecutionRequest) -> tuple[str, ...]:
 
 def test_prepare_cache_hit_skips_bundle_copy(tmp_path: Path, git_init: Any) -> None:
     _runtime, client, session, request = _prepare_with_cache(tmp_path, git_init)
-    # Fetch exec ran against the seeded cache pod IP with the bundle key.
     fetch_calls = [c for c in client.exec_calls if c[1][2:3] and str(c[1][2]).startswith("http://10.0.0.9")]
     assert len(fetch_calls) == 1
     assert _fetch_argv(request)[:3] == tuple(fetch_calls[0][1][:3])
-    # No bundle copy to the worker pod and no populate on a hit
-    # (the only copy-in is the short-lived token file).
     assert [c[2] for c in client.cp_to_calls] == ["/tmp/.cache-token"]
 
 
 def test_prepare_cache_miss_falls_back_and_populates(tmp_path: Path, git_init: Any) -> None:
     runtime, client, session, request = _prepare_with_cache(tmp_path, git_init)
-    # (session already prepared via hit path in helper — redo with miss override)
     del runtime, session
-    # Rebuild manually with the fetch exec overridden to exit 2 (miss).
     repo = tmp_path / "repo"
     base_sha = _git(["rev-parse", "HEAD"], cwd=repo)
     client2 = FakeClient()
@@ -565,9 +558,7 @@ def test_prepare_cache_miss_falls_back_and_populates(tmp_path: Path, git_init: A
         service_id="svc1",
     )
     assert isinstance(session2, _KubernetesSession)
-    # Direct bundle copy to the worker pod happened (fallback).
     assert any(remote == "/tmp/base.bundle" for _pod, _local, remote in client2.cp_to_calls)
-    # Populate: bundle also copied to the cache pod and published.
     assert any(str(remote).startswith("/cache/.tmp/") for _p, _l, remote in client2.cp_to_calls)
     assert any("publish" in argv for _pod, argv, _i, _t in client2.exec_calls)
 

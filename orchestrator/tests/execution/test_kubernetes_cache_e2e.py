@@ -7,6 +7,7 @@ fixture when absent.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -18,7 +19,7 @@ import httpx
 import pytest
 import yaml
 
-from orchestrator.execution.kubernetes_runtime import _repo_cache_key
+from orchestrator.execution.kubernetes_cache import repo_cache_key as _repo_cache_key
 from test_kubernetes_e2e import (
     _executor,
     _repo,
@@ -188,7 +189,6 @@ def test_corrupt_entry_falls_back_and_repopulates(
                 )
                 assert corrupt.returncode == 0, corrupt.stderr[:300]
                 assert _submit_and_wait(executor, repo, base_sha, "cache-repaired") == "succeeded"
-                # Repopulated: a further submit now hits the repaired entry.
                 hits_before = _cache_health(cache_setup)["hits"]
                 assert _submit_and_wait(executor, repo, base_sha, "cache-repaired-2") == "succeeded"
                 assert _cache_health(cache_setup)["hits"] > hits_before
@@ -217,8 +217,6 @@ def test_cache_pod_deletion_falls_back(
 def test_foreign_key_entry_never_serves_own_task(
     cache_setup, pg_env, tmp_path: Path, git_init, python_bin: str, service_url: str
 ) -> None:
-    import hashlib
-
     _schema, assignments, outbox, _state = pg_env
     repo, _worktrees, base_sha = _repo(tmp_path, git_init)
     config = _service_config(tmp_path, ["python", "/opt/codefury/fake_worker.py"])
@@ -245,7 +243,6 @@ def test_foreign_key_entry_never_serves_own_task(
                 before = _cache_health(cache_setup)
                 assert _submit_and_wait(executor, repo, base_sha, "cache-iso-second") == "succeeded"
                 after = _cache_health(cache_setup)
-                # Second submit hit its OWN repo entry; foreign entry untouched.
                 assert after["hits"] > before["hits"]
                 check = cache_setup.exec(
                     _cache_pod_name(cache_setup),

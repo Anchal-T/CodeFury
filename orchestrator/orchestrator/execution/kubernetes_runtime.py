@@ -10,9 +10,7 @@ validate before anything is reported.
 
 from __future__ import annotations
 
-import base64
 import hashlib
-import hmac
 import json
 import logging
 import re
@@ -35,9 +33,9 @@ from orchestrator.execution.kubernetes_client import (
     OwnershipConflictError,
     decode_output,
 )
+from orchestrator.execution.kubernetes_cache import NodeCacheStager
 from orchestrator.execution.kubernetes_job import KubernetesJobManager
 from orchestrator.execution.kubernetes_manifests import (
-    FETCH_UNPACK_SCRIPT,
     UNPACK_SCRIPT,
     build_job_manifest,
     effective_resource_limits,
@@ -65,8 +63,7 @@ _WRITE_CONFIG_SCRIPT = (
 _FULL_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 
 
-def _repo_cache_key(repo_id: str) -> str:
-    return hashlib.sha256(repo_id.encode("utf-8")).hexdigest()[:32]
+
 
 
 @dataclass
@@ -112,6 +109,7 @@ class KubernetesRuntime:
         self._recovery = KubernetesRecovery(
             self._jobs, self._client, poll_interval_s=config.poll_interval_s
         )
+        self._cache = NodeCacheStager(self._client, config)
 
     def prepare(
         self,
@@ -199,9 +197,13 @@ class KubernetesRuntime:
                 )
             session.pod_uid = str((pod_obj.get("metadata") or {}).get("uid") or "")
             discovered = (
-                self._discover_cache_pod(session) if self.config.cache_enabled else None
+                self._cache.discover(session.pod_name)
+                if self.config.cache_enabled
+                else None
             )
-            handled, discovered = self._try_cache_stage(session, request, discovered)
+            handled, discovered = self._cache.try_stage(
+                session.pod_name, session.artifact_dir, request, discovered
+            )
             if handled:
                 return session
             bundle_bytes = create_base_git_bundle(repo_root, request.base_sha)
@@ -217,8 +219,8 @@ class KubernetesRuntime:
                 input_bytes=UNPACK_SCRIPT.encode("utf-8"),
                 timeout_s=300,
             )
-            self._populate_cache(
-                session, request, bundle_path, digest=bundle_digest, discovered=discovered
+            self._cache.populate(
+                session.pod_name, request, bundle_path, digest=bundle_digest, discovered=discovered
             )
             return session
         except Exception:
@@ -392,161 +394,6 @@ class KubernetesRuntime:
             raise KubernetesError(
                 f"exec {' '.join(argv[:2])} failed in pod {pod} "
                 f"(exit {result.returncode}): {detail}"
-            )
-
-    def _discover_cache_pod(
-        self, session: _KubernetesSession
-    ) -> tuple[str, str] | None:
-        try:
-            worker = self._client.get("pod", session.pod_name)
-            worker_node = ""
-            if worker is not None:
-                worker_node = str((worker.get("spec") or {}).get("nodeName") or "")
-            if not worker_node:
-                return None
-            candidates = self._client.list(
-                "pod", selector="app=codefury-git-cache"
-            )
-        except KubernetesError:
-            return None
-        for pod in candidates:
-            metadata = pod.get("metadata") or {}
-            if metadata.get("deletionTimestamp"):
-                continue
-            if str((pod.get("status") or {}).get("phase") or "") != "Running":
-                continue
-            if str((pod.get("spec") or {}).get("nodeName") or "") != worker_node:
-                continue
-            pod_ip = str((pod.get("status") or {}).get("podIP") or "")
-            pod_name = str(metadata.get("name") or "")
-            if not pod_ip or not pod_name:
-                continue
-            return pod_name, f"http://{pod_ip}:{self.config.cache_port}"
-        return None
-
-    def _cache_token(self) -> str | None:
-        try:
-            secret = self._client.get("secret", self.config.cache_secret_name)
-            if secret is None:
-                return None
-            raw = (secret.get("data") or {}).get("token")
-            if not isinstance(raw, str) or not raw:
-                return None
-            decoded = base64.b64decode(raw, validate=True).decode("utf-8").strip()
-        except Exception:
-            return None
-        return decoded or None
-
-    def _try_cache_stage(
-        self,
-        session: _KubernetesSession,
-        request: ExecutionRequest,
-        discovered: tuple[str, str] | None,
-    ) -> tuple[bool, tuple[str, str] | None]:
-        if not self.config.cache_enabled:
-            return False, discovered
-        token_copied = False
-        try:
-            if discovered is None:
-                discovered = self._discover_cache_pod(session)
-            if discovered is None:
-                return False, None
-            shared_token = self._cache_token()
-            if shared_token is None:
-                return False, discovered
-            _cache_pod_name, url = discovered
-            key = _repo_cache_key(request.repo_id)
-            derived = hmac.new(
-                shared_token.encode("utf-8"), key.encode("utf-8"), hashlib.sha256
-            ).hexdigest()
-            token_file = session.artifact_dir / "cache-token"
-            token_file.write_text(derived, encoding="utf-8")
-            try:
-                self._client.cp_to_pod(
-                    session.pod_name, token_file, "/tmp/.cache-token", timeout_s=30
-                )
-                token_copied = True
-                result = self._client.exec(
-                    session.pod_name,
-                    [
-                        "python",
-                        "-",
-                        url,
-                        "/tmp/.cache-token",
-                        key,
-                        request.base_sha,
-                        _BUNDLE_REMOTE,
-                        _WORKSPACE,
-                    ],
-                    input_bytes=FETCH_UNPACK_SCRIPT.encode("utf-8"),
-                    timeout_s=300,
-                )
-            finally:
-                token_file.unlink(missing_ok=True)
-                if token_copied:
-                    try:
-                        self._client.exec(
-                            session.pod_name,
-                            ["rm", "-f", "/tmp/.cache-token"],
-                            timeout_s=30,
-                        )
-                    except Exception:
-                        pass
-            return result.returncode == 0, discovered
-        except Exception:
-            logger.debug(
-                "cache stage failed; falling back to local bundle", exc_info=True
-            )
-            return False, discovered
-
-    def _populate_cache(
-        self,
-        session: _KubernetesSession,
-        request: ExecutionRequest,
-        bundle_path: Path,
-        *,
-        digest: str,
-        discovered: tuple[str, str] | None,
-    ) -> None:
-        if not self.config.cache_enabled:
-            return
-        try:
-            if discovered is None:
-                return
-            cache_pod_name, _url = discovered
-            key = _repo_cache_key(request.repo_id)
-            tmp_remote = f"/cache/.tmp/{uuid4().hex}.bundle"
-            self._client.cp_to_pod(
-                cache_pod_name, bundle_path, tmp_remote, timeout_s=300
-            )
-            result = self._client.exec(
-                cache_pod_name,
-                [
-                    "python",
-                    "/opt/codefury/cache_server.py",
-                    "publish",
-                    tmp_remote,
-                    key,
-                    request.base_sha,
-                    digest,
-                ],
-                timeout_s=300,
-            )
-            if result.returncode != 0:
-                detail = decode_output(result.stderr).strip()[-500:]
-                logger.warning(
-                    "cache publish failed for repo %s sha %s (exit %s): %s",
-                    request.repo_id,
-                    request.base_sha,
-                    result.returncode,
-                    detail,
-                )
-        except Exception:
-            logger.warning(
-                "cache populate failed for repo %s sha %s",
-                request.repo_id,
-                request.base_sha,
-                exc_info=True,
             )
 
     def _cleanup_failed_prepare(

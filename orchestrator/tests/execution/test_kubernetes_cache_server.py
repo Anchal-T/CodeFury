@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import os
+import time
 import importlib.util
 import json
 import subprocess
@@ -15,6 +18,9 @@ from uuid import uuid4
 import pytest
 
 _CACHE_SERVER = Path(__file__).resolve().parents[3] / "docker" / "cache_server.py"
+import sys as _sys
+
+_sys.path.insert(0, str(_CACHE_SERVER.parent))
 _spec = importlib.util.spec_from_file_location("cache_server", _CACHE_SERVER)
 assert _spec is not None and _spec.loader is not None
 cache_server = importlib.util.module_from_spec(_spec)
@@ -61,13 +67,12 @@ def test_publish_lookup_and_health(tmp_path: Path, bundle_path: tuple[Path, str]
         key=_KEY, sha=sha, expected_sha256=_digest(bundle), tmp_path=_copy_of(bundle, tmp_path)
     )
     assert stored == bundle.stat().st_size
-    found = store.lookup(_KEY, sha)
-    assert found is not None and found.read_bytes() == bundle.read_bytes()
+    found = store.entry_path(_KEY, sha)
+    assert found.is_file() and found.read_bytes() == bundle.read_bytes()
     health = store.health()
     assert health["entries"] == 1 and health["bytes"] == stored
-    assert health["hits"] == 1 and health["misses"] == 0 and "puts" not in health
-    assert store.lookup(_KEY, "0" * 40) is None
-    assert store.health()["misses"] == 1
+    assert health["hits"] == 0 and health["misses"] == 0 and "puts" not in health
+    assert not store.entry_path(_KEY, "0" * 40).is_file()
 
 
 def test_publish_rejects_bad_digest_and_corrupt_bundle(
@@ -99,15 +104,21 @@ def test_eviction_keeps_newest_within_capacity(
     tmp_path: Path, bundle_path: tuple[Path, str]
 ) -> None:
     bundle, sha = bundle_path
-    size = bundle.stat().st_size
+    repo = tmp_path / "repo"
+    (repo / "second.txt").write_text("second\n", encoding="utf-8")
+    _git(["add", "second.txt"], cwd=repo)
+    _git(["commit", "-m", "second"], cwd=repo)
+    other_sha = _git(["rev-parse", "HEAD"], cwd=repo)
+    bundle2 = tmp_path / "base2.bundle"
+    _git(["bundle", "create", str(bundle2), "HEAD"], cwd=repo)
+    size = max(bundle.stat().st_size, bundle2.stat().st_size)
     store = cache_server.CacheStore(
         cache_dir=tmp_path / "cache", max_bytes=size + 16, token="t"
     )
-    other_sha = "cd" * 20
     store.publish(key=_KEY, sha=sha, expected_sha256=_digest(bundle), tmp_path=_copy_of(bundle, tmp_path))
-    store.publish(key=_KEY, sha=other_sha, expected_sha256=_digest(bundle), tmp_path=_copy_of(bundle, tmp_path))
-    assert store.lookup(_KEY, sha) is None
-    assert store.lookup(_KEY, other_sha) is not None
+    store.publish(key=_KEY, sha=other_sha, expected_sha256=_digest(bundle2), tmp_path=_copy_of(bundle2, tmp_path))
+    assert not store.entry_path(_KEY, sha).is_file()
+    assert store.entry_path(_KEY, other_sha).is_file()
     assert store.health()["bytes"] <= size + 16
 
 
@@ -133,8 +144,8 @@ def test_concurrent_publish_same_key_is_atomic(
     for t in threads:
         t.join(timeout=30)
     assert errors == []
-    found = store.lookup(_KEY, sha)
-    assert found is not None and _digest(found) == digest
+    found = store.entry_path(_KEY, sha)
+    assert found.is_file() and _digest(found) == digest
     assert store.health()["entries"] == 1
 
 
@@ -175,14 +186,19 @@ def test_http_health_hit_miss_and_auth(http_server) -> None:
     status, _h, _b = _get(f"{base}/bundles/{_KEY}/{sha}", token="wrong")
     assert status == 401
 
-    status, headers, body = _get(f"{base}/bundles/{_KEY}/{sha}", token="sekret")
+    _hmac = hmac
+    derived = _hmac.new(b"sekret", _KEY.encode(), hashlib.sha256).hexdigest()
+    status, _h, _b = _get(f"{base}/bundles/{_KEY}/{sha}", token="sekret")
+    assert status == 401  # master shared token alone no longer authorizes
+    status, headers, body = _get(f"{base}/bundles/{_KEY}/{sha}", token=derived)
     assert status == 200
     assert body == payload
     assert headers.get("X-Content-Sha256") == hashlib.sha256(payload).hexdigest()
 
-    status, _h, _b = _get(f"{base}/bundles/{_KEY}/{'0' * 40}", token="sekret")
+    status, _h, _b = _get(f"{base}/bundles/{_KEY}/{'0' * 40}", token=derived)
     assert status == 404
-    status, _h, _b = _get(f"{base}/bundles/nothex/{sha}", token="sekret")
+    bad_key_token = _hmac.new(b"sekret", b"nothex", hashlib.sha256).hexdigest()
+    status, _h, _b = _get(f"{base}/bundles/nothex/{sha}", token=bad_key_token)
     assert status == 400
 
 
@@ -217,13 +233,10 @@ def test_per_repo_derived_token_isolates_keys(
     derived = hmac_module.new(b"shared-secret", _KEY.encode(), hashlib.sha256).hexdigest()
     assert store.is_authorized(derived, _KEY) is True
     assert store.is_authorized(derived, "cd" * 16) is False
-    assert store.is_authorized("shared-secret", "cd" * 16) is True
+    assert store.is_authorized("shared-secret", _KEY) is False  # master token alone no longer authorizes
 
 
 def test_stale_tmp_swept_on_publish(tmp_path: Path, bundle_path: tuple[Path, str]) -> None:
-    import os
-    import time
-
     bundle, sha = bundle_path
     store = cache_server.CacheStore(cache_dir=tmp_path / "cache", token="t")
     stale = tmp_path / "cache" / ".tmp" / "stale.bundle"
