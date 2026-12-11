@@ -83,6 +83,49 @@ through `CODEFURY_DATABASE_URL` (or `storage.postgres_dsn`). PostgreSQL schemas
 are created and migrated on startup. The Worker Service's `paths.execution_db`
 remains a node-local SQLite journal and is not moved to the coordinator database.
 
+## Shared admission (ANC-15)
+
+For a PostgreSQL **distributed coordinator**, set both limits in its config:
+
+```yaml
+concurrency:
+  max_workers: 6    # local pipeline concurrency on this coordinator
+  global_slots: 5   # active assignments across this PostgreSQL schema
+  project_slots: 3  # active assignments per repo_id, across coordinators
+```
+
+A project is the existing repository ID, not a worker node. Use consistent
+repository IDs and globally distinct task IDs in a shared state schema. Install
+the same version on all coordinators. Assignment schema v3 records one policy
+per schema; new clients inherit the stored policy even if YAML omits the keys.
+Conflicting values fail startup rather than silently loosening limits. To change
+the policy, stop coordinators, drain active work, update the singleton
+`dispatch_admission_limits` row and matching configuration together, then
+restart. Schemas that never enable admission keep their previous behavior.
+
+Set `priority` on a Task (integer, default 0; larger goes first). The DAG
+orders ready tasks by priority and preserves insertion order for ties.
+The durable queue is the existing PostgreSQL dispatch outbox: priority,
+then intent creation time, then event ID. Among due intents, the project
+window is applied before the global one so a full project cannot crowd out
+another. Dependency failures, missing prerequisites, completed or expired
+attempts do not consume new assignment slots. Reservation rechecks the
+window under the existing assignment transaction lock. Reserved, queued,
+running and ambiguous assignments count until resolved; redelivery reuses
+a pinned assignment without consuming another slot. Kubernetes still places
+Pods. There is no extra queue daemon or Kafka dependency.
+
+Temporary capacity pressure reuses the same dispatch intent. If the dispatch
+recovery deadline elapses while still waiting for admission, the run pauses
+with an admission error instead of recording a failed worker result. Restore
+capacity and resume the same run once its attempt lease is reclaimable.
+An already running task is never preempted by a higher priority arrival.
+
+To exercise admission, set `TEST_POSTGRES_DSN` to a disposable local PostgreSQL
+database and run `python -m pytest -q tests/execution/test_postgres_admission.py`
+from `orchestrator/`. These tests use real database transactions with simulated
+worker endpoints; they do not create Pods.
+
 ## Prepare the worker repository
 
 The Worker Service needs an independent clone of the trusted integration

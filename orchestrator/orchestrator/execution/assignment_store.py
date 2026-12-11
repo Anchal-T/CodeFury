@@ -157,6 +157,9 @@ class AssignmentStore:
         with self._transaction() as connection:
             return self.reserve_or_get_on(connection, request, candidates, runtime)
 
+    def _check_admission(self, connection, request: ExecutionRequest) -> None:
+        """Local SQLite has no shared admission policy."""
+
     def reserve_or_get_on(
         self, connection,
         request: ExecutionRequest,
@@ -188,6 +191,7 @@ class AssignmentStore:
                     f"retry for task {request.task_id!r} was not authorized by review"
                 )
 
+        self._check_admission(connection, request)
         selected = NodeScheduler.select(
             candidates, runtime, self._loads_by_node(connection)
         )

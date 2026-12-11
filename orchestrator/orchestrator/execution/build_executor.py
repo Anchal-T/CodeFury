@@ -69,6 +69,15 @@ def build_executor(
             assignment_store = PostgresAssignmentStore(
                 require_postgres_dsn(config.storage)
             )
+            slots = config.concurrency
+            if slots.global_slots is not None or slots.project_slots is not None:
+                try:
+                    if slots.global_slots is None or slots.project_slots is None:
+                        raise ValueError("both shared admission limits are required")
+                    assignment_store.enable_admission(slots.global_slots, slots.project_slots)
+                except Exception:
+                    assignment_store.close()
+                    raise
             owns_assignment_store = True
             dispatch_outbox = PostgresDispatchOutbox(assignment_store)
         return DistributedExecutor(

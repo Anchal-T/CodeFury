@@ -106,7 +106,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/node_registry.py` — static loopback Worker Node registry with duplicate canonical endpoint rejection, validated health, stable service identity, runtime capabilities, and capacity snapshots.
 - `orchestrator/orchestrator/execution/scheduler.py` — deterministic lowest-relative-utilization selection with runtime, capacity, live-load, and durable-reservation filters.
 - `orchestrator/orchestrator/execution/assignment_store.py` — SQLite-backed coordinator assignments, atomic capacity reservations, immutable remote handles/results/review decisions, pending review-delivery outbox, and Manager retry context.
-- `orchestrator/orchestrator/execution/postgres_assignment_store.py` — PostgreSQL coordinator assignments with versioned schema (v2 adds the dispatch outbox table), serialized capacity reservations, immutable reviews, transactional review-delivery outbox, and shared-connection transactions for the dispatch outbox.
+- `orchestrator/orchestrator/execution/postgres_assignment_store.py` — PostgreSQL coordinator assignments with versioned schema (v3 adds shared admission limits), serialized capacity reservations, immutable reviews, transactional review-delivery outbox, and shared-connection transactions for the dispatch outbox.
+- `orchestrator/orchestrator/execution/postgres_admission.py` — shared priority/FIFO outbox window and atomic global/per-project assignment gate.
 - `orchestrator/orchestrator/execution/execution_store.py` — exclusive single-service SQLite store facade with WAL, stable service identity, transaction handling, and lifecycle operations.
 - `orchestrator/orchestrator/execution/execution_store_models.py` — stored execution/reservation models and canonical immutable request hashing.
 - `orchestrator/orchestrator/execution/execution_store_schema.py` — SQLite schema creation and lightweight execution timestamp migration.
@@ -131,6 +132,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_merge_errors.py` — conflicted-file parsing and MergeConflictError shape.
 - `orchestrator/tests/execution/test_build_executor.py` — local/remote/distributed executor factory wiring, config-relative SQLite path resolution, and PostgreSQL assignment-store ownership.
 - `orchestrator/tests/execution/test_postgres_assignment_store.py` — real-PostgreSQL assignment migrations, concurrent idempotency/capacity, restart, review outbox, and rollback integration checks.
+- `orchestrator/tests/execution/test_postgres_admission.py` — 10/50-task pressure, cross-coordinator admission races, lease expiry, blocked DAG tasks and replay.
 - `orchestrator/tests/execution/test_serialization.py` — JSON round-trips for ExecutionRequest and ExecutionResult.
 - `orchestrator/tests/execution/test_worker_service.py` — API/base-commit synchronization, submit-time service-identity preconditions, terminal-result idempotency, duplicate submissions, lost-response retry, and health/capacity reporting tests.
 - `orchestrator/tests/execution/test_worker_service_recovery.py` — service-restart retrieval of persisted execution results, Git bundles, and stable health identity.

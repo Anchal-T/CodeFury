@@ -25,6 +25,7 @@ class Task(BaseModel):
     ]
     assigned_to: str | None = None
     domain: str | None = None
+    priority: int = Field(default=0, strict=True, ge=-2147483648, le=2147483647)
 
 
 class Report(BaseModel):

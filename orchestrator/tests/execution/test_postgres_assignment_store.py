@@ -245,7 +245,7 @@ def test_schema_version_is_persisted_and_rejects_future_version(
         version = store._conn().execute(
             "SELECT version FROM assignment_schema_version WHERE singleton=1"
         ).fetchone()
-        assert version == {"version": 2}
+        assert version == {"version": 3}
 
     dsn, schema = postgres_scope
     with psycopg.connect(dsn) as connection:
