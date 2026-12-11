@@ -68,6 +68,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/build_executor.py` — selects local, remote, or distributed execution and injects the configured shared PostgreSQL assignment store plus dispatch outbox when enabled.
 - `orchestrator/orchestrator/execution/worktree_manager.py` — manages pinned worktrees with collision-resistant sanitized task names, resolves Git object stores for read-only container access, commits changes, verifies merge tips, and reports conflicts.
 - `orchestrator/orchestrator/execution/tests_runner.py` — runs test commands inside worktrees (list-form, shell=False) and returns pass, timeout, output, and exit-code data.
+- `orchestrator/orchestrator/execution/integration_gate.py` — runs coordinator integration checks on the exact proposed SHA in a private temporary checkout.
 - `orchestrator/orchestrator/execution/serialization.py` — converts the existing ExecutionRequest and ExecutionResult contracts to/from JSON.
 - `orchestrator/orchestrator/execution/runtime.py` — WorkerRuntime protocol, reconciliation result, and shared worker/test/bundle metadata.
 - `orchestrator/orchestrator/execution/process_runtime.py` — preserves existing host-process worker and test execution behavior.
@@ -123,6 +124,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/docker_recovery.py` — ownership-checked stop/remove reconciliation for service-labeled Docker containers.
 - `orchestrator/WORKER_SERVICE.md` — Worker Service SQLite journal setup/recovery plus coordinator PostgreSQL shared-state configuration.
 - `orchestrator/tests/execution/test_tests_runner.py` — test-gate tests: pass/fail outputs, exit-code-5 pass, timeout-is-failure contract.
+- `orchestrator/tests/execution/test_integration_gate.py` — checks candidate isolation, cleanup, command failures, empty tests and timeouts.
 - `orchestrator/tests/execution/test_runner.py` — harness contract tests: token convention, RunnerResult defaults, protocol conformance, factory wiring + registry extension.
 - `orchestrator/tests/execution/test_cli_runner.py` — CLI adapter tests: prompt passing (append + {prompt} forms), exit codes, timeout tree-kill.
 - `orchestrator/tests/execution/test_worktree_manager.py` — pinned worktree/reuse/merge-tip lifecycle tests against a temp git repo, including typed merge-conflict errors.
@@ -166,6 +168,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_kubernetes_cache_e2e.py` — real-kind cache E2E (CODEFURY_K8S_E2E=1): miss→hit with transfer counters, concurrent cold publishes, corrupt-entry fallback/repair, cache-Pod deletion fallback.
 - `orchestrator/tests/execution/test_kubernetes_e2e.py` — real-kind E2E (CODEFURY_K8S_E2E=1): Manager-flow merge and cleanup, dependent post-merge base, failed-tests-no-merge, three concurrent Jobs, duplicate submission, service-restart fencing, egress probe.
 - `orchestrator/tests/graph/test_dag_driver_outbox.py` — DependencyScheduleDriver over PostgreSQL dispatching through the outbox (dependent only after prerequisite merge, Manager review gates intact) and expired attempt-lease publication refusal.
+- `orchestrator/tests/graph/test_merge_queue_graph.py` — exercises the Manager graph on a broken combination and interrupted review cleanup or reconciliation.
 - `orchestrator/tests/execution/test_git_bundle.py` — incoming base synchronization and trusted container-result bundle verification tests.
 - `orchestrator/tests/execution/test_repository_service.py` — bare Git and PostgreSQL proofs for branch authority, exact replay, stale reviews and atomic ref races.
 - `orchestrator/tests/execution/test_docker_runtime.py` — Docker limits/lifecycle, object formats, blocked-marker propagation, and in-container supervisor tests.
@@ -181,6 +184,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/memory/postgres_store.py` — shared PostgreSQL task/report/token/vector store with transactional writes, row-locked status updates, persisted task dependencies and schedule dispatch/completion events, durable attempt leases/fencing, and LangGraph checkpoint lifecycle.
 - `orchestrator/orchestrator/memory/schedule_persistence.py` — shared dependency/schedule-event SQL helpers (task_dependencies sync/fetch, ready payloads, dispatch/completion events) parameterized for SQLite/PostgreSQL placeholders.
 - `orchestrator/orchestrator/memory/postgres_attempts.py` — injected PostgreSQL attempt store for task leases, fencing tokens, heartbeats, atomic completion, and authoritative reports.
+- `orchestrator/orchestrator/memory/postgres_merge_queue.py` — persists review tickets and serializes fenced integration per target with replayable decisions.
 - `orchestrator/orchestrator/memory/postgres_state_schema.py` — versioned, advisory-locked PostgreSQL migrations for shared task/report state.
 - `orchestrator/orchestrator/memory/postgres_checkpointer.py` — async lifecycle for the official LangGraph PostgreSQL saver and its connection pool, with a PostgreSQL advisory lock around checkpoint migrations.
 - `orchestrator/orchestrator/memory/checkpointer.py` — async LangGraph checkpointer facade over sync SqliteSaver on StateStore's single connection.
@@ -188,6 +192,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/memory/test_store_factory.py` — configured backend factory and local SQLite default tests.
 - `orchestrator/tests/memory/test_postgres_store.py` — real-PostgreSQL state migration, restart, concurrent updates, and schema-version integration tests.
 - `orchestrator/tests/memory/test_postgres_attempts.py` — real-PostgreSQL attempt lease, fencing, heartbeat, completion, and authoritative report tests.
+- `orchestrator/tests/memory/merge_queue_support.py` — builds real Git proposals and fenced PostgreSQL reports for queue tests.
+- `orchestrator/tests/memory/test_postgres_merge_queue.py` — concurrent integration, stale tickets, rejected tests, reconciliation and real process exit between Git and SQL commits.
 - `orchestrator/tests/memory/test_postgres_checkpointer.py` — opt-in real-PostgreSQL checkpoint persistence and concurrent migration serialization tests.
 - `orchestrator/orchestrator/memory/vector.py` — Tier-3 semantic memory (Phase 7): VectorMemory upsert/search over SQLite BLOB embeddings, numpy cosine ranking, lazy fastembed embedder, auto_memory detection with ORCHESTRATOR_SEMANTIC kill-switch, recall_context planning seam.
 - `orchestrator/tests/memory/test_vector.py` — vector tests: blob codec, zero-norm-safe cosine, ranking/top-k/dim filter, lazy model load, seam helpers; real-model search behind the slow marker.

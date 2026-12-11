@@ -166,7 +166,9 @@ class PostgresAttemptStore:
             return True
 
     @contextmanager
-    def publication_guard(self, report: Report, attempt: int) -> Iterator[Task]:
+    def publication_guard(
+        self, report: Report, attempt: int, *, replay: bool = False
+    ) -> Iterator[Task]:
         """Serialize against claim_attempt, including claims of a different attempt.
 
         Look at the newest fence *before* checking state. A completed report
@@ -186,7 +188,10 @@ class PostgresAttemptStore:
             ).fetchone()
             if (
                 not task
-                or task["status"] not in ("review", "done")
+                or (
+                    task["status"] not in ("review", "done")
+                    and not (replay and task["status"] == "failed")
+                )
                 or not latest
                 or latest["state"] != "completed"
                 or latest["attempt"] != attempt

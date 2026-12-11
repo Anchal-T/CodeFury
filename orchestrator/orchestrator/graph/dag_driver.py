@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from orchestrator.config_models import CriticConfig
 from orchestrator.contracts import Report, Task
 from orchestrator.execution.executor import ExecutionOutcomeUnknownError
+from orchestrator.execution.integration_gate import IntegrationGate
 from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.retry_policy import RetryPolicy
 from orchestrator.graph.dependency_scheduler import (
@@ -71,6 +72,7 @@ class DependencyScheduleDriver:
         runlog: RunLogger | None = None,
         critic: CriticConfig | None = None,
         review_resolver: Callable[[str, int, bool], None] | None = None,
+        integration: IntegrationGate | None = None,
         dynamic_tasks: asyncio.Queue[Task | None] | None = None,
         prior_attempts: dict[str, int] | None = None,
         outstanding_attempts: dict[str, tuple[int, str]] | None = None,
@@ -85,6 +87,7 @@ class DependencyScheduleDriver:
         self._runlog = runlog
         self._critic = critic
         self._review_resolver = review_resolver
+        self._integration = integration
         self._dynamic_tasks = dynamic_tasks
         self._queue_closed = dynamic_tasks is None
         self._prior_attempts: dict[str, int] = dict(prior_attempts or {})
@@ -178,6 +181,7 @@ class DependencyScheduleDriver:
             runlog=self._runlog,
             critic=self._critic,
             review_resolver=self._review_resolver,
+            integration=self._integration,
         )
         if outcome.status == "merged":
             result = self._scheduler.record_merged(task.id, attempt)

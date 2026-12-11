@@ -8,7 +8,7 @@ and routes through the normal retry or failure path instead of merging.
 
 from __future__ import annotations
 
-from orchestrator.contracts import Report
+from orchestrator.contracts import CONFLICT_BLOCKER_PREFIX, Report
 
 MISSING_REVIEWED_SHA_BLOCKER = (
     "reviewed commit SHA missing; cannot verify the branch tip before merge"
@@ -22,3 +22,9 @@ def require_reviewed_tip(report: Report) -> Report:
             update={"blockers": [*report.blockers, MISSING_REVIEWED_SHA_BLOCKER]}
         )
     return report
+
+
+def conflict_blocker(task_id: str, paths: list[str]) -> str:
+    """Keep conflict routing identical across live and recovered decisions."""
+    files = ", ".join(paths) or "unknown files"
+    return f"{CONFLICT_BLOCKER_PREFIX} for {task_id}: files: {files}"

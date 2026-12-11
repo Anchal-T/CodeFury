@@ -254,6 +254,7 @@ def build_lead_graph(
             worktrees=worktrees,
             store=store,
             execution_attempts=dict(state.get("attempts") or {}),
+            integration=IntegrationGate(worktrees.repo_root, test_command, tests_timeout),
             review_resolver=review_resolver,
         )
         # A manager whose reconciliation merged cleanly counts as resolved.
