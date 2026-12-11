@@ -78,6 +78,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/runtime_factory.py` — constructs the process or Docker runtime from execution configuration.
 - `docker/worker.Dockerfile` — worker image with Git, pytest, non-root user, fake worker, and container supervisor.
 - `docker/worker_runtime.py` — runs the agent and tests in-container and exports a transfer bundle.
+- `docker/cache_server.py` — stdlib-only node-local Git bundle cache server: atomic verified publish, LRU eviction, token-gated streaming reads, and a publish CLI used by the runtime.
 - `orchestrator/orchestrator/execution/base_git_bundle.py` — creates and verifies self-contained Git bundles to synchronize exact base commits to the Worker Service.
 - `orchestrator/orchestrator/execution/git_bundle.py` — creates and verifies container-result and reviewed-worker bundles, including trusted service commits.
 - `orchestrator/orchestrator/execution/git_bundle_utils.py` — shared Git bundle errors, revision validation, ancestry checks, and subprocess helpers.
@@ -96,6 +97,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `deploy/kubernetes/namespace.yaml` — codefury-workers namespace for execution resources.
 - `deploy/kubernetes/rbac.yaml` — controller ServiceAccount with namespace-scoped Job/Pod/PVC management plus read-only StorageClass access; worker ServiceAccount with no API permissions and token automount off.
 - `deploy/kubernetes/networkpolicy.yaml` — deny-by-default ingress/egress NetworkPolicies for the worker namespace (DNS egress only).
+- `deploy/kubernetes/git-cache-daemonset.yaml` — per-node Git cache DaemonSet serving immutable bundles from a bounded emptyDir volume.
 - `deploy/kubernetes/README.md` — local kind cluster setup, image loading, RBAC/NetworkPolicy caveats, configuration, and teardown.
 - `orchestrator/orchestrator/execution/worker_service.py` — FastAPI base-sync/execution endpoints, submit-time expected service-identity checks, and health metadata for durable identity, runtime, capacity, and active work.
 - `orchestrator/orchestrator/execution/node_registry.py` — static loopback Worker Node registry with duplicate canonical endpoint rejection, validated health, stable service identity, runtime capabilities, and capacity snapshots.
