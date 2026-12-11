@@ -347,3 +347,114 @@ def test_build_runtime_kubernetes_and_process() -> None:
     built_process = build_runtime(ExecutionConfig(runtime="process"), runner=_Runner())
     assert isinstance(built_kubernetes, KubernetesRuntime) and built_kubernetes.kind == "kubernetes"
     assert isinstance(built_process, ProcessRuntime)
+
+
+def _owned_pod(pod_name: str, execution_id: str, uid: str = "pod-uid-1") -> dict:
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": pod_name,
+            "namespace": _NAMESPACE,
+            "uid": uid,
+            "labels": {
+                "io.codefury.managed": "true",
+                "io.codefury.runtime": "kubernetes",
+                "io.codefury.service_id": safe_label_value("svc1"),
+                "io.codefury.execution_id": safe_label_value(execution_id),
+                "job-name": job_name_for("svc1", execution_id),
+            },
+        },
+        "status": {"phase": "Running"},
+    }
+
+
+def test_reconcile_missing_job_deletes_owned_pods_and_confirms_gone() -> None:
+    runtime, client = _make_runtime()
+    job_name = job_name_for("svc1", "exec-1")
+    pod = _owned_pod(f"{job_name}-abcde", "exec-1")
+    client.objects[("Pod", pod["metadata"]["name"])] = pod
+    record = _Record(
+        execution_id="exec-1", container_id="job-uid-1",
+        container_name=f"{_NAMESPACE}/{job_name}",
+    )
+    result = runtime.reconcile([record], service_id="svc1")
+    assert result.cleaned_execution_ids == frozenset({"exec-1"})
+    assert result.cleanup_errors == {}
+    assert client.get("Pod", pod["metadata"]["name"]) is None
+    assert ("Pod", pod["metadata"]["name"], "pod-uid-1") in client.deleted_calls
+
+
+def test_reconcile_missing_job_foreign_pod_is_kept_and_errors() -> None:
+    runtime, client = _make_runtime()
+    job_name = job_name_for("svc1", "exec-1")
+    pod = _owned_pod(f"{job_name}-abcde", "someone-else")
+    pod["metadata"]["labels"]["job-name"] = job_name
+    client.objects[("Pod", pod["metadata"]["name"])] = pod
+    record = _Record(
+        execution_id="exec-1", container_id="job-uid-1",
+        container_name=f"{_NAMESPACE}/{job_name}",
+    )
+    result = runtime.reconcile([record], service_id="svc1")
+    assert result.cleaned_execution_ids == frozenset()
+    assert set(result.cleanup_errors) == {"exec-1"}
+    assert client.get("Pod", pod["metadata"]["name"]) is not None
+
+
+def test_reconcile_job_without_uid_is_not_deleted() -> None:
+    runtime, client = _make_runtime()
+    job_name = job_name_for("svc1", "exec-1")
+    client.objects[("Job", job_name)] = {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": job_name,
+            "namespace": _NAMESPACE,
+            "labels": {
+                "io.codefury.managed": "true",
+                "io.codefury.runtime": "kubernetes",
+                "io.codefury.service_id": safe_label_value("svc1"),
+                "io.codefury.execution_id": safe_label_value("exec-1"),
+            },
+        },
+        "spec": {},
+    }
+    record = _Record(
+        execution_id="exec-1", container_id="job-uid-1",
+        container_name=f"{_NAMESPACE}/{job_name}",
+    )
+    result = runtime.reconcile([record], service_id="svc1")
+    assert result.cleaned_execution_ids == frozenset()
+    assert set(result.cleanup_errors) == {"exec-1"}
+    assert client.get("Job", job_name) is not None
+
+
+def test_run_refuses_replaced_pod(tmp_path: Path, git_init: Any) -> None:
+    runtime, client, session, request, _captured = _prepared(tmp_path, git_init)
+    original_uid = session.pod_uid
+    assert original_uid
+    replaced = _owned_pod(session.pod_name, "exec-1", uid="replacement-uid")
+    client.objects[("Pod", session.pod_name)] = replaced
+    client.exec_calls.clear()
+    with pytest.raises(KubernetesError, match="identity changed"):
+        runtime.run(session, request, runner=_Runner())
+    assert client.exec_calls == []
+
+
+def test_collect_refuses_pod_swapped_during_supervisor(
+    tmp_path: Path, git_init: Any
+) -> None:
+    runtime, client, session, request, _captured = _prepared(tmp_path, git_init)
+    real_exec = client.exec
+
+    def swapping_exec(pod, argv, **kwargs):
+        result = real_exec(pod, argv, **kwargs)
+        if list(argv) == SUPERVISOR_ARGV:
+            swapped = _owned_pod(session.pod_name, "exec-1", uid="replacement-uid")
+            client.objects[("Pod", session.pod_name)] = swapped
+        return result
+
+    client.exec = swapping_exec  # type: ignore[method-assign]
+    with pytest.raises(KubernetesError, match="identity changed"):
+        runtime.run(session, request, runner=_Runner())
+    assert client.cp_from_calls == []

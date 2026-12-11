@@ -72,6 +72,7 @@ class _KubernetesSession:
     temp_dir: tempfile.TemporaryDirectory[str]
     job_uid: str = ""
     pod_name: str = ""
+    pod_uid: str = ""
     cleaned: bool = False
 
 
@@ -183,6 +184,12 @@ class KubernetesRuntime:
             if on_container_created is not None:
                 on_container_created(session.job_uid, f"{session.namespace}/{job_name}")
             session.pod_name = self._recovery.wait_for_worker_pod(job_name)
+            pod_obj = self._client.get("pod", session.pod_name)
+            if pod_obj is None:
+                raise KubernetesTimeoutError(
+                    f"worker Pod {session.pod_name} disappeared before staging"
+                )
+            session.pod_uid = str((pod_obj.get("metadata") or {}).get("uid") or "")
             bundle_path = artifact_dir / "base.bundle"
             bundle_path.write_bytes(create_base_git_bundle(repo_root, request.base_sha))
             self._client.cp_to_pod(
@@ -212,7 +219,7 @@ class KubernetesRuntime:
             raise KubernetesError(
                 "Kubernetes runtime requires a command-based runner with build_args()"
             )
-        pod = self._recovery.fresh_worker_pod(session.job_name)
+        pod = self._pinned_pod(session)
         session.pod_name = pod
         payload = json.dumps(
             {
@@ -251,7 +258,37 @@ class KubernetesRuntime:
             )
         return self._collect(session, pod)
 
+    def _pinned_pod(self, session: _KubernetesSession) -> str:
+        """Return the prepared Pod only if its UID still matches the pin."""
+        if not session.pod_name:
+            name = self._recovery.fresh_worker_pod(session.job_name)
+            session.pod_name = name
+            obj = self._client.get("pod", name)
+            session.pod_uid = str((obj or {}).get("metadata", {}).get("uid") or "")
+            return name
+        pod = self._client.get("pod", session.pod_name)
+        if pod is None:
+            raise KubernetesError(
+                f"pinned worker Pod {session.pod_name} disappeared before completion"
+            )
+        uid = str((pod.get("metadata") or {}).get("uid") or "")
+        if session.pod_uid and uid != session.pod_uid:
+            raise KubernetesError(
+                f"worker Pod {session.pod_name} identity changed "
+                f"(UID {uid} != pinned {session.pod_uid}); refusing to "
+                "execute or collect from a replacement Pod"
+            )
+        if not session.pod_uid:
+            session.pod_uid = uid
+        phase = str((pod.get("status") or {}).get("phase") or "")
+        if phase != "Running":
+            raise KubernetesError(
+                f"pinned worker Pod {session.pod_name} is not Running (phase={phase or 'unknown'})"
+            )
+        return session.pod_name
+
     def _collect(self, session: _KubernetesSession, pod: str) -> RuntimeResult:
+        self._pinned_pod(session)
         result_path = session.artifact_dir / "result.json"
         self._client.cp_from_pod(
             pod, "/tmp/codefury-result.json", result_path, timeout_s=120
@@ -295,7 +332,11 @@ class KubernetesRuntime:
                 job, service_id=session.service_id, execution_id=session.execution_id
             )
             uid = self._jobs.job_uid(job) or session.job_uid
-            self._jobs.delete_job(session.job_name, uid=uid or None)
+            if not uid:
+                raise OwnershipConflictError(
+                    f"Job {session.job_name} has no UID to verify before deletion"
+                )
+            self._jobs.delete_job(session.job_name, uid=uid)
             session.job_uid = uid
         self._recovery.wait_pods_gone(session.job_name)
 
@@ -356,9 +397,12 @@ class KubernetesRuntime:
                 verify_owned_labels(
                     job, service_id=service_id, execution_id=execution_component
                 )
-                self._jobs.delete_job(
-                    job_name, uid=self._jobs.job_uid(job) or None
-                )
+                failed_uid = self._jobs.job_uid(job)
+                if not failed_uid:
+                    raise OwnershipConflictError(
+                        f"Job {job_name} has no UID to verify before deletion"
+                    )
+                self._jobs.delete_job(job_name, uid=failed_uid)
                 self._recovery.wait_pods_gone(job_name)
         except Exception:
             logger.exception("failed to clean up partially prepared Kubernetes Job")

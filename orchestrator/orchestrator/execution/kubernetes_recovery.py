@@ -113,7 +113,12 @@ class KubernetesRecovery:
                 continue
             try:
                 verify_owned_labels(job, service_id=service_id, execution_id=owner)
-                self._jobs.delete_job(job_name, uid=self._jobs.job_uid(job) or None)
+                orphan_uid = self._jobs.job_uid(job)
+                if not orphan_uid:
+                    raise OwnershipConflictError(
+                        f"Job {job_name} has no UID to verify before deletion"
+                    )
+                self._jobs.delete_job(job_name, uid=orphan_uid)
                 self.wait_pods_gone(job_name)
             except Exception as exc:
                 errors[owner or job_name] = str(exc)
@@ -130,15 +135,37 @@ class KubernetesRecovery:
         container_uid = str(getattr(execution, "container_id", "") or "")
         job = jobs_by_name.get(job_name) or self._jobs.get_job(job_name)
         if job is None:
+            self._delete_owned_pods(job_name, service_id, execution_id)
             return
         verify_owned_labels(job, service_id=service_id, execution_id=execution_id)
         job_uid = self._jobs.job_uid(job)
-        if container_uid and job_uid and job_uid != container_uid:
+        if container_uid and job_uid != container_uid:
             raise OwnershipConflictError(
                 f"Job {job_name} UID {job_uid} does not match durable "
                 f"record UID {container_uid}"
             )
-        self._jobs.delete_job(job_name, uid=job_uid or container_uid or None)
+        effective_uid = job_uid or container_uid
+        if not effective_uid:
+            raise OwnershipConflictError(
+                f"Job {job_name} has no UID to verify before deletion"
+            )
+        self._jobs.delete_job(job_name, uid=effective_uid)
+        self.wait_pods_gone(job_name)
+
+    def _delete_owned_pods(
+        self, job_name: str, service_id: str, execution_id: str
+    ) -> None:
+        """Delete verified Pods of a missing Job and confirm they are gone."""
+        for pod in self._jobs.list_job_pods(job_name):
+            verify_owned_labels(pod, service_id=service_id, execution_id=execution_id)
+            metadata = pod.get("metadata") or {}
+            name = str(metadata.get("name") or "")
+            uid = str(metadata.get("uid") or "")
+            if not name or not uid:
+                raise OwnershipConflictError(
+                    f"Pod of missing Job {job_name} cannot be UID-verified"
+                )
+            self._client.delete("pod", name, uid=uid)
         self.wait_pods_gone(job_name)
 
     @staticmethod
