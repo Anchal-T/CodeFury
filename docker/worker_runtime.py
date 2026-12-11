@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -10,6 +11,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from urllib.request import Request, urlopen
 
 WORKSPACE = Path("/workspace")
 RESULT_PATH = Path("/tmp/codefury-result.json")
@@ -118,6 +120,10 @@ def _create_result_bundle(base_sha: str) -> str | None:
 
 def run(config_path: Path) -> int:
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    upload = config.pop("upload", None)
+    if upload is not None:
+        # Do not leave a bearer URL in the worker's request file.
+        config_path.unlink()
     worker = _run_command(config["worker_args"], float(config["worker_timeout_s"]))
     tests = _run_command(config["test_command"], float(config["test_timeout_s"]))
     test_output = tests["stdout"] + tests["stderr"]
@@ -134,6 +140,24 @@ def run(config_path: Path) -> int:
         "transfer_sha": transfer_sha,
         "blocked_marker": blocked_marker,
     }
+    if upload is not None:
+        result.update(execution_id=upload["execution_id"], request_hash=upload["request_hash"])
+        data = json.dumps(result).encode() + b"\n"
+        if transfer_sha:
+            data += BUNDLE_PATH.read_bytes()
+        if len(data) + 32 > 64 * 1024 * 1024:
+            raise RuntimeError("staged output exceeds 64 MiB")
+        request = Request(
+            upload["url"], data=hashlib.sha256(data).digest() + data,
+            headers={"If-None-Match": "*", "Content-Type": "application/octet-stream"}, method="PUT",
+        )
+        try:
+            with urlopen(request, timeout=90) as response:
+                if not 200 <= response.status < 300:
+                    raise RuntimeError("unexpected S3 status")
+        except Exception:
+            raise RuntimeError("worker staging failed") from None
+        return 0
     RESULT_PATH.write_text(json.dumps(result), encoding="utf-8")
     return 0
 

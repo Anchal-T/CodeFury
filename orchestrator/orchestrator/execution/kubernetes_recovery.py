@@ -107,7 +107,7 @@ class KubernetesRecovery:
         for execution in eligible:
             execution_id = str(getattr(execution, "execution_id"))
             try:
-                self._reconcile_record(execution, service_id, jobs_by_name)
+                self.reconcile_record(execution, service_id, jobs_by_name)
                 cleaned.add(execution_id)
             except Exception as exc:
                 errors[execution_id] = str(exc)
@@ -129,7 +129,7 @@ class KubernetesRecovery:
                 errors[owner or job_name] = str(exc)
         return RuntimeReconciliation(frozenset(cleaned), errors)
 
-    def _reconcile_record(
+    def reconcile_record(
         self,
         execution: object,
         service_id: str,

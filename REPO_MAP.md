@@ -116,6 +116,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/execution_store_queries.py` — read-only execution-store queries.
 - `orchestrator/orchestrator/execution/execution_store_protocol.py` — internal host protocol that types the SQLite store operation mixins.
 - `orchestrator/orchestrator/execution/artifacts.py` — atomic, checksummed per-execution result/log/Git-bundle artifact storage.
+- `orchestrator/orchestrator/execution/s3_artifacts.py` — opt-in conditional S3 staging URL and checksummed, immutable manifest publication.
+- `orchestrator/orchestrator/execution/staged_result.py` — strictly parses a bounded worker upload and binds it to its execution and request.
 - `orchestrator/orchestrator/execution/durable_lifecycle.py` — FINALIZING publication, startup reconciliation, interrupted execution handling, and artifact promotion.
 - `orchestrator/orchestrator/execution/docker_recovery.py` — ownership-checked stop/remove reconciliation for service-labeled Docker containers.
 - `orchestrator/WORKER_SERVICE.md` — Worker Service SQLite journal setup/recovery plus coordinator PostgreSQL shared-state configuration.
@@ -156,6 +158,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_kubernetes_client.py` — kubectl client unit tests over an in-memory fake: argv shapes, 404 handling, UID-verified deletes, exec stdin, timeouts.
 - `orchestrator/tests/execution/test_kubernetes_job.py` — deterministic naming, Job manifest correctness, quantity canonicalization, and ensure/reuse/ownership-conflict/drift tests over an in-memory store.
 - `orchestrator/tests/execution/test_kubernetes_runtime.py` — KubernetesRuntime unit tests over fakes: prepare callback and in-pod unpack, supervisor run/timeout, result collection/validation, verified cleanup, reconcile/fencing, factory compatibility.
+- `orchestrator/tests/execution/test_s3_artifacts.py` — loopback S3/Worker Service integration with Git clones, Pod loss, crash recovery, duplicate publication and cleanup fencing.
 - `orchestrator/tests/execution/test_kubernetes_config.py` — kubernetes configuration loading/validation tests (explicit context/namespace, quantity and request-vs-limit checks; storage_class accepted but unused).
 - `orchestrator/tests/execution/kubernetes_test_support.py` — in-memory kubectl fake shared by the Kubernetes unit suites (Job→Pod cascade, scripted exec/cp, result/bundle materialization).
 - `orchestrator/tests/execution/test_kubernetes_cache_server.py` — cache server unit tests: publish/lookup/health, digest and corrupt-bundle rejection, capacity eviction, concurrent atomic publish, HTTP auth/hit/miss semantics.

@@ -17,8 +17,8 @@ import re
 import tempfile
 import time
 from collections.abc import Callable, Sequence
-from typing import Any
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from orchestrator.config_models import KubernetesRuntimeConfig
@@ -26,13 +26,13 @@ from orchestrator.execution.base_git_bundle import create_base_git_bundle
 from orchestrator.execution.docker_runtime import DockerRuntime
 from orchestrator.execution.execution_store_models import canonical_request
 from orchestrator.execution.executor import ExecutionRequest
+from orchestrator.execution.kubernetes_cache import CacheEndpoint, NodeCacheStager
 from orchestrator.execution.kubernetes_client import (
     KubectlClient,
     KubernetesError,
     KubernetesTimeoutError,
     stderr_detail,
 )
-from orchestrator.execution.kubernetes_cache import CacheEndpoint, NodeCacheStager
 from orchestrator.execution.kubernetes_job import KubernetesJobManager
 from orchestrator.execution.kubernetes_manifests import (
     BUNDLE_REMOTE_PATH,
@@ -47,6 +47,8 @@ from orchestrator.execution.kubernetes_recovery import KubernetesRecovery
 from orchestrator.execution.kubernetes_session import KubernetesSession
 from orchestrator.execution.runner import Runner, RunnerResult
 from orchestrator.execution.runtime import RuntimeReconciliation, RuntimeResult
+from orchestrator.execution.s3_artifacts import S3Artifacts
+from orchestrator.execution.staged_result import decode_staged
 from orchestrator.execution.tests_runner import TestResult
 
 logger = logging.getLogger(__name__)
@@ -84,6 +86,7 @@ class KubernetesRuntime:
         if not config.namespace:
             raise ValueError("execution.kubernetes.namespace is required")
         self.config = config
+        self.shared: S3Artifacts | None = None
         self._client = client or KubectlClient(
             context=config.context,
             namespace=config.namespace,
@@ -153,6 +156,13 @@ class KubernetesRuntime:
             self._stage_direct(session, request, repo_root, discovered)
             return session
         except Exception:
+            if self.shared is not None:
+                # Durable ownership drives teardown after publication, including
+                # partially prepared Jobs. Never delete on an ambiguous prepare.
+                if on_cleanup_failed:
+                    on_cleanup_failed()
+                temp_dir.cleanup()
+                raise
             self._recovery.cleanup_failed_prepare(
                 session, job_name, service_id, execution_component, on_cleanup_failed
             )
@@ -171,8 +181,17 @@ class KubernetesRuntime:
             )
         pod = self._recovery.pin_worker_pod(session)
         session.pod_name = pod
+        deadline = request.worker_timeout_s + request.test_timeout_s + 120.0
+        extra = {}
+        if self.shared is not None:
+            extra["upload"] = {
+                "execution_id": session.execution_id,
+                "request_hash": canonical_request(request)[1],
+                "url": self.shared.upload_url(session.execution_id, int(deadline + 60)),
+            }
         payload = json.dumps(
             {
+                **extra,
                 "base_sha": request.base_sha,
                 "worker_args": build_args(request.prompt),
                 "test_command": DockerRuntime._container_test_command(
@@ -187,7 +206,19 @@ class KubernetesRuntime:
             ["python", "-c", _WRITE_CONFIG_SCRIPT],
             input_bytes=payload.encode("utf-8"),
         )
-        deadline = request.worker_timeout_s + request.test_timeout_s + 120.0
+        if self.shared is not None:
+            try:
+                self._client.exec(
+                    pod, ["python", _RUNTIME_SCRIPT, _RUNTIME_CONFIG], timeout_s=deadline
+                )
+            except KubernetesError:
+                # A lost exec response (including Pod loss) is not an
+                # authoritative outcome. The staged PUT may already be durable.
+                pass
+            return decode_staged(
+                self.shared.staged(session.execution_id), session.execution_id,
+                request, session.artifact_dir,
+            )
         started = time.monotonic()
         try:
             self._client.exec(
@@ -243,6 +274,9 @@ class KubernetesRuntime:
             transfer_sha=transfer_sha,
             blocked_marker=blocked_marker,
         )
+
+    def cleanup_published(self, record: object, service_id: str) -> None:
+        self._recovery.reconcile_record(record, service_id, {})
 
     def reconcile(
         self, executions: Sequence[object], *, service_id: str
