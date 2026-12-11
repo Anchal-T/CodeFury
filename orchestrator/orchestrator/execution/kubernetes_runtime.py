@@ -37,7 +37,9 @@ from orchestrator.execution.kubernetes_client import (
 from orchestrator.execution.kubernetes_cache import CacheEndpoint, NodeCacheStager
 from orchestrator.execution.kubernetes_job import KubernetesJobManager
 from orchestrator.execution.kubernetes_manifests import (
+    BUNDLE_REMOTE_PATH,
     UNPACK_SCRIPT,
+    WORKSPACE_DIR,
     build_job_manifest,
     effective_resource_limits,
     job_name_for,
@@ -55,8 +57,6 @@ logger = logging.getLogger(__name__)
 
 _RUNTIME_CONFIG = "/tmp/codefury-request.json"
 _RUNTIME_SCRIPT = "/opt/codefury/worker_runtime.py"
-_BUNDLE_REMOTE = "/tmp/base.bundle"
-_WORKSPACE = "/workspace"
 _WRITE_CONFIG_SCRIPT = (
     "import sys; from pathlib import Path; "
     f"Path({_RUNTIME_CONFIG!r}).write_text(sys.stdin.read(), encoding='utf-8')"
@@ -398,11 +398,11 @@ class KubernetesRuntime:
         bundle_path.write_bytes(bundle_bytes)
         bundle_digest = hashlib.sha256(bundle_bytes).hexdigest()
         self._client.cp_to_pod(
-            session.pod_name, bundle_path, _BUNDLE_REMOTE, timeout_s=300
+            session.pod_name, bundle_path, BUNDLE_REMOTE_PATH, timeout_s=300
         )
         self._exec_checked(
             session.pod_name,
-            ["python", "-", _BUNDLE_REMOTE, request.base_sha, _WORKSPACE],
+            ["python", "-", BUNDLE_REMOTE_PATH, request.base_sha, WORKSPACE_DIR],
             input_bytes=UNPACK_SCRIPT.encode("utf-8"),
             timeout_s=300,
         )

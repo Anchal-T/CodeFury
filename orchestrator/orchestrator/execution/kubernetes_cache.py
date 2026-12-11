@@ -17,13 +17,16 @@ from orchestrator.execution.kubernetes_client import (
     KubernetesError,
     stderr_detail,
 )
-from orchestrator.execution.kubernetes_manifests import FETCH_UNPACK_SCRIPT
+from orchestrator.execution.kubernetes_manifests import (
+    BUNDLE_REMOTE_PATH,
+    FETCH_UNPACK_SCRIPT,
+    WORKSPACE_DIR,
+)
 
 logger = logging.getLogger(__name__)
 
-_BUNDLE_REMOTE = "/tmp/base.bundle"
-_WORKSPACE = "/workspace"
 _TOKEN_REMOTE = "/tmp/.cache-token"
+CACHE_SERVER_SCRIPT = "/opt/codefury/cache_server.py"
 
 
 @dataclass(frozen=True)
@@ -142,8 +145,8 @@ class NodeCacheStager:
                     _TOKEN_REMOTE,
                     key,
                     base_sha,
-                    _BUNDLE_REMOTE,
-                    _WORKSPACE,
+                    BUNDLE_REMOTE_PATH,
+                    WORKSPACE_DIR,
                 ],
                 input_bytes=FETCH_UNPACK_SCRIPT.encode("utf-8"),
                 timeout_s=300,
@@ -182,7 +185,7 @@ class NodeCacheStager:
                 discovered.pod_name,
                 [
                     "python",
-                    "/opt/codefury/cache_server.py",
+                    CACHE_SERVER_SCRIPT,
                     "publish",
                     tmp_remote,
                     key,

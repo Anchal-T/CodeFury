@@ -136,6 +136,7 @@ def test_cache_deployment_matches_runtime_config_defaults() -> None:
     this contract test is what fails when one side changes without the other.
     """
     from orchestrator.config_models import KubernetesRuntimeConfig
+    from orchestrator.execution.kubernetes_cache import CACHE_SERVER_SCRIPT
 
     defaults = KubernetesRuntimeConfig()
     (daemonset,) = [
@@ -144,6 +145,7 @@ def test_cache_deployment_matches_runtime_config_defaults() -> None:
     ]
     pod_spec = daemonset["spec"]["template"]["spec"]
     (container,) = pod_spec["containers"]
+    assert container["command"][1] == CACHE_SERVER_SCRIPT
     assert container["ports"][0]["containerPort"] == defaults.cache_port
     assert (
         container["readinessProbe"]["httpGet"]["port"] == defaults.cache_port

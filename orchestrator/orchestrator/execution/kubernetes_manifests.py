@@ -20,6 +20,10 @@ KIND_POD = "Pod"
 
 DEFAULT_WORKER_UID = 10001
 
+WORKSPACE_DIR = "/workspace"
+SCRATCH_DIR = "/tmp"
+BUNDLE_REMOTE_PATH = "/tmp/base.bundle"
+
 _DNS1123_MAX_LENGTH = 63
 _LABEL_VALUE_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9\-._]*[A-Za-z0-9])?")
 _DNS_INVALID_RE = re.compile(r"[^a-z0-9-]")
@@ -210,8 +214,8 @@ def build_job_manifest(
         ),
         "securityContext": container_security_context(worker_uid),
         "volumeMounts": [
-            {"name": "workspace", "mountPath": "/workspace"},
-            {"name": "scratch", "mountPath": "/tmp"},
+            {"name": "workspace", "mountPath": WORKSPACE_DIR},
+            {"name": "scratch", "mountPath": SCRATCH_DIR},
         ],
     }
     pod_spec: dict[str, Any] = {
