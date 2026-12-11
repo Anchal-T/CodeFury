@@ -156,8 +156,6 @@ def _run_bundle_verify(
 
 
 def _verify_git_bundle(source: Path, cache_dir: Path, sha: str) -> None:
-    # `git bundle verify` fails outside a repository even for self-contained
-    # bundles, so always verify inside a scratch repo under .tmp/.
     staging = cache_dir / ".tmp"
     staging.mkdir(parents=True, exist_ok=True)
     try:
