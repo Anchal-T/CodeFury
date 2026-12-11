@@ -33,7 +33,7 @@ from orchestrator.memory.store import StateStore
 
 FAKE_WORKER = Path(__file__).resolve().parents[2] / "scripts" / "fake_worker.py"
 GRAPH_TIMEOUT_S = 90.0
-EVENT_TIMEOUT_S = 10.0
+EVENT_TIMEOUT_S = 30.0  # deadlock guard; full-suite load can exceed 10s
 
 
 def build_graph(*, store, worktrees, runner, **kwargs):
