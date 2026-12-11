@@ -38,7 +38,6 @@ def decode_output(data: bytes | str | None) -> str:
     return data
 
 
-_decode = decode_output
 
 
 class KubectlClient:
@@ -74,7 +73,7 @@ class KubectlClient:
     ) -> subprocess.CompletedProcess[bytes]:
         result = self._execute(args, input_bytes=input_bytes, timeout_s=timeout_s)
         if result.returncode != 0:
-            detail = _decode(result.stderr).strip() or _decode(result.stdout).strip()
+            detail = decode_output(result.stderr).strip() or decode_output(result.stdout).strip()
             tail = detail[-_ERROR_TAIL_CHARS:]
             message = (
                 f"kubectl {' '.join(args)} failed with exit code "
@@ -125,7 +124,6 @@ class KubectlClient:
         name: str,
         *,
         uid: str | None = None,
-        grace_period_s: int | None = None,
     ) -> bool:
         """Delete an object, returning True only if it was present and deleted.
 
@@ -133,8 +131,6 @@ class KubectlClient:
         given the object's UID is verified immediately before deletion and
         a mismatch raises OwnershipConflictError without deleting.
         """
-        if grace_period_s is not None and grace_period_s < 0:
-            raise ValueError("grace_period_s must not be negative")
         if uid:
             existing = self.get(kind, name)
             if existing is None:
@@ -145,36 +141,14 @@ class KubectlClient:
                     f"{kind} {name} UID {actual_uid} does not match expected {uid}"
                 )
         args = ["delete", kind, name, "--ignore-not-found"]
-        if grace_period_s is not None:
-            args.append(f"--grace-period={grace_period_s}")
         result = self.run(args, timeout_s=max(60.0, self.timeout_s))
-        return "deleted" in _decode(result.stdout).lower()
-
-    def wait(
-        self, kind: str, name: str, condition: str, *, timeout_s: float
-    ) -> None:
-        """Block server-side until ``kubectl wait`` sees the condition."""
-        if timeout_s <= 0:
-            raise ValueError("timeout_s must be positive")
-        args = [
-            "wait",
-            f"--for=condition={condition}",
-            f"{kind}/{name}",
-            f"--timeout={max(1, int(timeout_s))}s",
-        ]
-        try:
-            self.run(args, timeout_s=timeout_s + 10.0)
-        except KubernetesTimeoutError:
-            raise
-        except KubernetesError as exc:
-            raise KubernetesTimeoutError(str(exc)) from exc
+        return "deleted" in decode_output(result.stdout).lower()
 
     def exec(
         self,
         pod: str,
         argv: Sequence[str],
         *,
-        container: str | None = None,
         input_bytes: bytes | None = None,
         timeout_s: float | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
@@ -186,8 +160,6 @@ class KubectlClient:
         args = ["exec", pod]
         if input_bytes is not None:
             args.append("-i")
-        if container:
-            args += ["-c", container]
         args += ["--", *argv]
         return self._execute(args, input_bytes=input_bytes, timeout_s=timeout_s)
 
@@ -197,12 +169,10 @@ class KubectlClient:
         remote_path: str,
         local_path: Path,
         *,
-        container: str | None = None,
+        timeout_s: float | None = None,
     ) -> None:
         args = ["cp", f"{pod}:{remote_path}", str(local_path)]
-        if container:
-            args += ["-c", container]
-        self.run(args)
+        self.run(args, timeout_s=timeout_s)
 
     def cp_to_pod(
         self,
@@ -210,12 +180,10 @@ class KubectlClient:
         local_path: Path,
         remote_path: str,
         *,
-        container: str | None = None,
+        timeout_s: float | None = None,
     ) -> None:
         args = ["cp", str(local_path), f"{pod}:{remote_path}"]
-        if container:
-            args += ["-c", container]
-        self.run(args)
+        self.run(args, timeout_s=timeout_s)
 
     def _execute(
         self,
@@ -261,7 +229,7 @@ class KubectlClient:
         stdout: bytes | str | None, *, operation: str
     ) -> dict[str, Any]:
         try:
-            parsed = json.loads(_decode(stdout))
+            parsed = json.loads(decode_output(stdout))
         except ValueError as exc:
             raise KubernetesError(
                 f"kubectl {operation} returned invalid JSON"

@@ -70,6 +70,7 @@ class KubernetesRuntimeConfig:
     context: str | None = None
     namespace: str | None = None
     image: str = "codefury-worker:dev"
+    # Retained for compatibility; the emptyDir-based runtime ignores it.
     storage_class: str | None = None
     workspace_size: str = "1Gi"
     cpu_request: str = "250m"

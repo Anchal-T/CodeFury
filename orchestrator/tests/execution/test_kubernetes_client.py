@@ -159,17 +159,13 @@ def test_delete_absent_with_uid_returns_false_without_delete_argv() -> None:
     assert all(argv[0] != "delete" for argv in client.argv_calls())
 
 
-def test_delete_without_uid_uses_ignore_not_found_and_grace_period() -> None:
+def test_delete_without_uid_uses_ignore_not_found() -> None:
     def handler(args: Sequence[str], _input: bytes | None) -> subprocess.CompletedProcess[bytes]:
         return _completed(args, stdout=b'job.batch "job-1" deleted')
 
     client = FakeKubectlClient(handler)
-    assert client.delete("Job", "job-1", grace_period_s=5) is True
-    assert client.argv_calls() == [
-        ["delete", "Job", "job-1", "--ignore-not-found", "--grace-period=5"]
-    ]
-    with pytest.raises(ValueError, match="grace_period_s"):
-        client.delete("Job", "job-1", grace_period_s=-1)
+    assert client.delete("Job", "job-1") is True
+    assert client.argv_calls() == [["delete", "Job", "job-1", "--ignore-not-found"]]
 
 
 def test_exec_adds_stdin_flag_only_when_input_given() -> None:
@@ -183,14 +179,14 @@ def test_exec_adds_stdin_flag_only_when_input_given() -> None:
     assert client.calls[1][1] == b"payload"
 
 
-def test_exec_container_flag_and_nonzero_exit_returned_not_raised() -> None:
+def test_exec_nonzero_exit_returned_not_raised() -> None:
     def handler(args: Sequence[str], _input: bytes | None) -> subprocess.CompletedProcess[bytes]:
         return _completed(args, 3, stderr=b"boom")
 
     client = FakeKubectlClient(handler)
-    result = client.exec("pod-0", ["false"], container="worker")
+    result = client.exec("pod-0", ["false"])
     assert result.returncode == 3
-    assert client.argv_calls() == [["exec", "pod-0", "-c", "worker", "--", "false"]]
+    assert client.argv_calls() == [["exec", "pod-0", "--", "false"]]
 
 
 def test_exec_rejects_empty_pod_or_argv() -> None:
@@ -215,20 +211,18 @@ def test_cp_from_pod_argv_shape() -> None:
     client = FakeKubectlClient()
     local = Path("downloads") / "result.txt"
     client.cp_from_pod("pod-0", "/workspace/out/result.txt", local)
-    client.cp_from_pod("pod-0", "/workspace/out/result.txt", local, container="worker")
-    first, second = client.argv_calls()
+    client.cp_from_pod("pod-0", "/workspace/out/result.txt", local)
+    first, _second = client.argv_calls()
     assert first == ["cp", "pod-0:/workspace/out/result.txt", str(local)]
-    assert second == ["cp", "pod-0:/workspace/out/result.txt", str(local), "-c", "worker"]
 
 
 def test_cp_to_pod_argv_shape() -> None:
     client = FakeKubectlClient()
     local = Path("uploads") / "input.txt"
     client.cp_to_pod("pod-0", local, "/workspace/in/input.txt")
-    client.cp_to_pod("pod-0", local, "/workspace/in/input.txt", container="worker")
-    first, second = client.argv_calls()
+    client.cp_to_pod("pod-0", local, "/workspace/in/input.txt")
+    first, _second = client.argv_calls()
     assert first == ["cp", str(local), "pod-0:/workspace/in/input.txt"]
-    assert second == ["cp", str(local), "pod-0:/workspace/in/input.txt", "-c", "worker"]
 
 
 def test_run_nonzero_exit_raises_with_stderr_tail() -> None:

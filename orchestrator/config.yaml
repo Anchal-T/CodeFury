@@ -52,14 +52,12 @@ execution:
         memory_limit_mb: 1024
         network: none
     # Kubernetes Jobs backend (ANC-11): set runtime: kubernetes plus an
-    # explicit context and namespace. The PVC prototype requires the named
-    # StorageClass (by its cluster name) to support ReadWriteOnce volumes;
-    # kind's default class is named "standard" (local-path provisioner).
+    # explicit context and namespace. Workers use private emptyDir volumes
+    # sized by workspace_size (scratch) and ephemeral_storage.
     kubernetes:
         context: kind-codefury
         namespace: codefury-workers
         image: codefury-worker:anc11
-        storage_class: standard
         workspace_size: 1Gi
         cpu_request: 250m
         cpu_limit: "1"

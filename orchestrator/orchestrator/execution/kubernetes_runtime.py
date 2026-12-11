@@ -1,17 +1,18 @@
 """Run agent and test commands in per-execution Kubernetes Jobs.
 
-The Job's worker Pod mounts a private PVC (repository checkout at
-``/workspace``, supervisor results at ``/tmp``), so the reused Docker
-worker supervisor runs unchanged via ``kubectl exec`` into the running
-pod. Results are collected from the PVC by a short-lived collector Pod
-after the Job terminates; a completed Job alone never counts as success —
-the collected, identity-bound result JSON and Git bundle must validate.
+One sleep-sentinel worker Pod per execution (Docker parity): the
+controller copies the base bundle in, unpacks it at the exact base SHA
+with a single in-pod script, execs the reused worker supervisor, and
+copies results back out while the Pod still runs. A completed Job alone
+never counts as success — the collected result and Git bundle must
+validate before anything is reported.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 import tempfile
 import time
 from collections.abc import Callable, Sequence
@@ -19,35 +20,29 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from orchestrator.config_models import (
-    KubernetesRuntimeConfig,
-)
+from orchestrator.config_models import KubernetesRuntimeConfig
 from orchestrator.execution.base_git_bundle import create_base_git_bundle
 from orchestrator.execution.docker_runtime import DockerRuntime
 from orchestrator.execution.execution_store_models import canonical_request
 from orchestrator.execution.executor import ExecutionRequest
-from orchestrator.execution.kubernetes_artifacts import parse_collected
-from orchestrator.execution.kubernetes_recovery import (
-    KubernetesRecovery,
-    verify_owned_labels,
-)
 from orchestrator.execution.kubernetes_client import (
     KubectlClient,
     KubernetesError,
     KubernetesTimeoutError,
     OwnershipConflictError,
+    decode_output,
 )
-from orchestrator.execution.kubernetes_manifests import effective_resource_limits
-from orchestrator.execution.kubernetes_job import (
-    KubernetesJobManager,
+from orchestrator.execution.kubernetes_job import KubernetesJobManager
+from orchestrator.execution.kubernetes_manifests import (
+    UNPACK_SCRIPT,
     build_job_manifest,
+    effective_resource_limits,
     job_name_for,
-    pvc_name_for,
     safe_label_value,
 )
-from orchestrator.execution.kubernetes_workspace import (
-    KubernetesWorkspaceManager,
-    WorkspaceConfig,
+from orchestrator.execution.kubernetes_recovery import (
+    KubernetesRecovery,
+    verify_owned_labels,
 )
 from orchestrator.execution.runner import Runner, RunnerResult
 from orchestrator.execution.runtime import RuntimeReconciliation, RuntimeResult
@@ -57,15 +52,18 @@ logger = logging.getLogger(__name__)
 
 _RUNTIME_CONFIG = "/tmp/codefury-request.json"
 _RUNTIME_SCRIPT = "/opt/codefury/worker_runtime.py"
+_BUNDLE_REMOTE = "/tmp/base.bundle"
+_WORKSPACE = "/workspace"
 _WRITE_CONFIG_SCRIPT = (
     "import sys; from pathlib import Path; "
     f"Path({_RUNTIME_CONFIG!r}).write_text(sys.stdin.read(), encoding='utf-8')"
 )
+_FULL_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+
 
 @dataclass
 class _KubernetesSession:
     job_name: str
-    pvc_name: str
     namespace: str
     execution_id: str
     service_id: str | None
@@ -73,7 +71,6 @@ class _KubernetesSession:
     artifact_dir: Path
     temp_dir: tempfile.TemporaryDirectory[str]
     job_uid: str = ""
-    pvc_uid: str = ""
     pod_name: str = ""
     cleaned: bool = False
 
@@ -89,42 +86,22 @@ class KubernetesRuntime:
         kubernetes_config: KubernetesRuntimeConfig,
         client: KubectlClient | None = None,
         job_manager: KubernetesJobManager | None = None,
-        workspace: KubernetesWorkspaceManager | None = None,
     ) -> None:
         config = kubernetes_config
         if not config.context:
             raise ValueError("execution.kubernetes.context is required")
         if not config.namespace:
             raise ValueError("execution.kubernetes.namespace is required")
-        if not config.storage_class:
-            raise ValueError(
-                "execution.kubernetes.storage_class is required for the "
-                "PVC-based Kubernetes runtime"
-            )
         self.config = config
-        self._client = client or self._default_client()
-        self._jobs = job_manager or KubernetesJobManager(self._client)
-        self.workspace = workspace or KubernetesWorkspaceManager(
-            self._client,
-            self._jobs,
-            WorkspaceConfig(
-                image=config.image,
-                pull_policy=config.pull_policy,
-                storage_class=config.storage_class,
-                size=config.workspace_size,
-            ),
+        self._client = client or KubectlClient(
+            context=config.context,
             namespace=config.namespace,
+            kubectl_bin=config.kubectl_bin,
+            timeout_s=config.api_timeout_s,
         )
+        self._jobs = job_manager or KubernetesJobManager(self._client)
         self._recovery = KubernetesRecovery(
             self._jobs, self._client, poll_interval_s=config.poll_interval_s
-        )
-
-    def _default_client(self) -> KubectlClient:
-        return KubectlClient(
-            context=self.config.context or "",
-            namespace=self.config.namespace or "",
-            kubectl_bin=self.config.kubectl_bin,
-            timeout_s=self.config.api_timeout_s,
         )
 
     def prepare(
@@ -143,7 +120,6 @@ class KubernetesRuntime:
         artifact_dir = Path(temp_dir.name)
         execution_component = execution_id or uuid4().hex
         job_name = job_name_for(service_id, execution_component)
-        pvc_name = pvc_name_for(job_name)
         labels = {"io.codefury.managed": "true", "io.codefury.runtime": "kubernetes"}
         if service_id is not None:
             labels.update(
@@ -164,28 +140,24 @@ class KubernetesRuntime:
         }
         session: _KubernetesSession | None = None
         try:
+            resources = request.resources
             cpu_request, cpu_limit, memory_request, memory_limit = (
-                self._effective_limits(request)
-            )
-            bundle_path = artifact_dir / "base.bundle"
-            bundle_path.write_bytes(create_base_git_bundle(repo_root, request.base_sha))
-            pvc = self.workspace.stage(
-                job_name=job_name,
-                pvc_name=pvc_name,
-                labels=labels,
-                annotations=annotations,
-                bundle_path=bundle_path,
-                base_sha=request.base_sha,
+                effective_resource_limits(
+                    cpu_request=self.config.cpu_request,
+                    cpu_limit=self.config.cpu_limit,
+                    memory_request=self.config.memory_request,
+                    memory_limit=self.config.memory_limit,
+                    cpu_millicores=resources.cpu_millicores if resources else None,
+                    memory_bytes=resources.memory_bytes if resources else None,
+                )
             )
             manifest = build_job_manifest(
                 name=job_name,
                 namespace=self.config.namespace or "",
                 image=self.config.image,
                 pull_policy=self.config.pull_policy,
-                pvc_name=pvc_name,
                 labels=labels,
                 annotations=annotations,
-                base_sha=request.base_sha,
                 active_deadline_s=int(
                     request.worker_timeout_s + request.test_timeout_s + 300
                 ),
@@ -195,11 +167,11 @@ class KubernetesRuntime:
                 memory_request=memory_request,
                 memory_limit=memory_limit,
                 ephemeral_storage=self.config.ephemeral_storage,
+                workspace_size=self.config.workspace_size,
             )
             job, _created = self._jobs.ensure_job(manifest)
             session = _KubernetesSession(
                 job_name=job_name,
-                pvc_name=pvc_name,
                 namespace=self.config.namespace or "",
                 execution_id=execution_component,
                 service_id=service_id,
@@ -207,16 +179,25 @@ class KubernetesRuntime:
                 artifact_dir=artifact_dir,
                 temp_dir=temp_dir,
                 job_uid=self._jobs.job_uid(job),
-                pvc_uid=str((pvc.get("metadata") or {}).get("uid") or ""),
             )
             if on_container_created is not None:
                 on_container_created(session.job_uid, f"{session.namespace}/{job_name}")
-            session.pod_name = self._recovery.wait_for_worker_pod(session.job_name)
+            session.pod_name = self._recovery.wait_for_worker_pod(job_name)
+            bundle_path = artifact_dir / "base.bundle"
+            bundle_path.write_bytes(create_base_git_bundle(repo_root, request.base_sha))
+            self._client.cp_to_pod(
+                session.pod_name, bundle_path, _BUNDLE_REMOTE, timeout_s=300
+            )
+            self._exec_checked(
+                session.pod_name,
+                ["python", "-", _BUNDLE_REMOTE, request.base_sha, _WORKSPACE],
+                input_bytes=UNPACK_SCRIPT.encode("utf-8"),
+                timeout_s=300,
+            )
             return session
         except Exception:
             self._cleanup_failed_prepare(
-                session, job_name, pvc_name, service_id, execution_component,
-                request, on_cleanup_failed,
+                session, job_name, service_id, execution_component, on_cleanup_failed
             )
             temp_dir.cleanup()
             raise
@@ -244,16 +225,11 @@ class KubernetesRuntime:
                 "test_timeout_s": request.test_timeout_s,
             }
         )
-        written = self._client.exec(
+        self._exec_checked(
             pod,
             ["python", "-c", _WRITE_CONFIG_SCRIPT],
             input_bytes=payload.encode("utf-8"),
         )
-        if written.returncode != 0:
-            raise KubernetesError(
-                "failed to write supervisor config into worker Pod: "
-                f"{written.stderr.decode('utf-8', errors='replace')[:500]}"
-            )
         deadline = request.worker_timeout_s + request.test_timeout_s + 120.0
         started = time.monotonic()
         try:
@@ -273,22 +249,41 @@ class KubernetesRuntime:
                 worker=RunnerResult(-1, "", message, True, duration),
                 tests=TestResult(False, message, timed_out=True),
             )
-        # Collection happens only after the Job and its Pods are gone, so
-        # the collector never mounts the RWO PVC concurrently with a worker.
-        self.terminate(session)
-        collected = self.workspace.collect(
-            job_name=session.job_name,
-            pvc_name=session.pvc_name,
-            labels=session.labels,
-            dest_dir=session.artifact_dir / "collected",
+        return self._collect(session, pod)
+
+    def _collect(self, session: _KubernetesSession, pod: str) -> RuntimeResult:
+        result_path = session.artifact_dir / "result.json"
+        self._client.cp_from_pod(
+            pod, "/tmp/codefury-result.json", result_path, timeout_s=120
         )
-        artifacts = parse_collected(collected)
+        try:
+            payload = json.loads(result_path.read_text(encoding="utf-8"))
+            worker = DockerRuntime._worker_result(payload["worker"])
+            tests = DockerRuntime._test_result(payload["tests"])
+            transfer_sha = payload["transfer_sha"]
+            blocked_marker = payload["blocked_marker"]
+            if not isinstance(blocked_marker, bool):
+                raise TypeError("blocked_marker must be a boolean")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise KubernetesError(f"invalid Kubernetes result: {exc}") from exc
+        bundle_path: Path | None = None
+        if transfer_sha is not None:
+            if not isinstance(transfer_sha, str) or not _FULL_SHA_RE.fullmatch(
+                transfer_sha
+            ):
+                raise KubernetesError("Kubernetes Job returned an invalid transfer SHA")
+            bundle_path = session.artifact_dir / "result.bundle"
+            self._client.cp_from_pod(
+                pod, "/tmp/codefury-result.bundle", bundle_path, timeout_s=120
+            )
+            if not bundle_path.is_file() or bundle_path.stat().st_size == 0:
+                raise KubernetesError("Kubernetes Job transfer bundle is missing or empty")
         return RuntimeResult(
-            worker=artifacts.worker,
-            tests=artifacts.tests,
-            bundle_path=artifacts.bundle_path,
-            transfer_sha=artifacts.transfer_sha,
-            blocked_marker=artifacts.blocked_marker,
+            worker=worker,
+            tests=tests,
+            bundle_path=bundle_path,
+            transfer_sha=transfer_sha,
+            blocked_marker=blocked_marker,
         )
 
     def terminate(self, session: object) -> None:
@@ -307,28 +302,12 @@ class KubernetesRuntime:
     def cleanup(self, session: object) -> None:
         if not isinstance(session, _KubernetesSession) or session.cleaned:
             return
-        errors: list[str] = []
         try:
             self.terminate(session)
         except Exception as exc:
-            errors.append(str(exc))
-        try:
-            pvc = self._jobs.get_pvc(session.pvc_name)
-            if pvc is not None:
-                verify_owned_labels(
-                    pvc,
-                    service_id=session.service_id,
-                    execution_id=session.execution_id,
-                )
-                uid = str((pvc.get("metadata") or {}).get("uid") or "") or session.pvc_uid
-                self._jobs.delete_pvc(session.pvc_name, uid=uid or None)
-            self._recovery.wait_gone("persistentvolumeclaim", session.pvc_name)
-        except Exception as exc:
-            errors.append(str(exc))
-        if errors:
             raise KubernetesError(
-                f"Kubernetes cleanup incomplete for {session.job_name}: {errors[0]}"
-            )
+                f"Kubernetes cleanup incomplete for {session.job_name}: {exc}"
+            ) from exc
         session.temp_dir.cleanup()
         session.cleaned = True
 
@@ -337,14 +316,30 @@ class KubernetesRuntime:
     ) -> RuntimeReconciliation:
         return self._recovery.reconcile(executions, service_id=service_id)
 
+    def _exec_checked(
+        self,
+        pod: str,
+        argv: list[str],
+        *,
+        input_bytes: bytes | None = None,
+        timeout_s: float | None = None,
+    ) -> None:
+        result = self._client.exec(
+            pod, argv, input_bytes=input_bytes, timeout_s=timeout_s
+        )
+        if result.returncode != 0:
+            detail = decode_output(result.stderr).strip()[-500:]
+            raise KubernetesError(
+                f"exec {' '.join(argv[:2])} failed in pod {pod} "
+                f"(exit {result.returncode}): {detail}"
+            )
+
     def _cleanup_failed_prepare(
         self,
         session: _KubernetesSession | None,
         job_name: str,
-        pvc_name: str,
         service_id: str | None,
         execution_component: str,
-        request: ExecutionRequest,
         on_cleanup_failed: Callable[[], None] | None,
     ) -> None:
         try:
@@ -352,36 +347,20 @@ class KubernetesRuntime:
                 self.cleanup(session)
                 return
             job = self._jobs.get_job(job_name)
-            if job is not None and service_id is not None:
-                verify_owned_labels(job, service_id=service_id, execution_id=execution_component)
-                self._jobs.delete_job(job_name, uid=self._jobs.job_uid(job) or None)
-                self._recovery.wait_pods_gone(job_name)
-            elif job is not None:
-                raise OwnershipConflictError(
-                    "cannot verify ownership of partially prepared Job without service_id"
-                )
-            pvc = self._jobs.get_pvc(pvc_name)
-            if pvc is not None:
+            if job is not None:
+                if service_id is None:
+                    raise OwnershipConflictError(
+                        "cannot verify ownership of partially prepared Job "
+                        "without service_id"
+                    )
                 verify_owned_labels(
-                    pvc, service_id=service_id, execution_id=execution_component
+                    job, service_id=service_id, execution_id=execution_component
                 )
-                pvc_uid = str((pvc.get("metadata") or {}).get("uid") or "")
-                self._jobs.delete_pvc(pvc_name, uid=pvc_uid or None)
-                self._recovery.wait_gone("persistentvolumeclaim", pvc_name)
+                self._jobs.delete_job(
+                    job_name, uid=self._jobs.job_uid(job) or None
+                )
+                self._recovery.wait_pods_gone(job_name)
         except Exception:
             logger.exception("failed to clean up partially prepared Kubernetes Job")
             if on_cleanup_failed is not None:
                 on_cleanup_failed()
-
-    def _effective_limits(
-        self, request: ExecutionRequest
-    ) -> tuple[str, str, str, str]:
-        resources = request.resources
-        return effective_resource_limits(
-            cpu_request=self.config.cpu_request,
-            cpu_limit=self.config.cpu_limit,
-            memory_request=self.config.memory_request,
-            memory_limit=self.config.memory_limit,
-            cpu_millicores=resources.cpu_millicores if resources else None,
-            memory_bytes=resources.memory_bytes if resources else None,
-        )

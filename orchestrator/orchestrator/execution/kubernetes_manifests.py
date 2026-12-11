@@ -14,29 +14,46 @@ LABEL_MANAGED = "io.codefury.managed"
 LABEL_EXECUTION_ID = "io.codefury.execution_id"
 LABEL_SERVICE_ID = "io.codefury.service_id"
 ANNOTATION_SPEC_HASH = "io.codefury.spec-hash"
-ANNOTATION_BASE_SHA = "io.codefury.base-sha"
 
 KIND_JOB = "Job"
 KIND_POD = "Pod"
-KIND_PVC = "PersistentVolumeClaim"
 
 DEFAULT_WORKER_UID = 10001
-
-JobPhase = Literal["pending", "running", "complete", "failed"]
 
 _DNS1123_MAX_LENGTH = 63
 _LABEL_VALUE_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9\-._]*[A-Za-z0-9])?")
 _DNS_INVALID_RE = re.compile(r"[^a-z0-9-]")
 _DNS_HYPHEN_RUN_RE = re.compile(r"-+")
 
-_VERIFY_CHECKOUT_SCRIPT = (
-    "import os, subprocess, sys; "
-    "expected = os.environ.get('CODEFURY_EXPECTED_SHA', '').strip().lower(); "
-    "completed = subprocess.run(['git', '-C', '/workspace', 'rev-parse', 'HEAD'], "
-    "capture_output=True, text=True); "
-    "actual = completed.stdout.strip().lower(); "
-    "sys.exit(0 if actual and actual == expected else 1)"
-)
+UNPACK_SCRIPT = """\
+import subprocess, sys
+bundle, sha, ws = sys.argv[1:4]
+def run(*a):
+    r = subprocess.run(["git", *a], capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit(r.stderr.strip() or f"git {a[0]} failed")
+    return r.stdout.strip()
+if len(sha) not in (40, 64) or any(c not in "0123456789abcdefABCDEF" for c in sha):
+    raise SystemExit("invalid base sha")
+ref = None
+for line in run("bundle", "list-heads", bundle).splitlines():
+    parts = line.split()
+    if len(parts) == 2 and parts[0].lower() == sha.lower():
+        ref = parts[1]
+        break
+if ref is None:
+    raise SystemExit("bundle does not advertise base sha")
+fmt = ["--object-format=sha256"] if len(sha) == 64 else []
+run("config", "--global", "--add", "safe.directory", ws)
+run("init", "--quiet", *fmt, ws)
+run("-C", ws, "fetch", "--quiet", "--no-tags", bundle, f"{ref}:refs/codefury/base")
+run("-C", ws, "checkout", "--force", "--detach", sha)
+run("-C", ws, "clean", "-fdx")
+run("-C", ws, "config", "user.name", "CodeFury Worker")
+run("-C", ws, "config", "user.email", "worker@codefury.invalid")
+if run("-C", ws, "rev-parse", "HEAD").lower() != sha.lower():
+    raise SystemExit("checked out HEAD does not match base sha")
+"""
 
 
 def _sanitize_dns1123(value: str) -> str:
@@ -60,10 +77,6 @@ def job_name_for(service_id: str | None, execution_component: str) -> str:
     return candidate
 
 
-def pvc_name_for(job_name: str) -> str:
-    return _sanitize_dns1123(f"{job_name}-ws")
-
-
 def safe_label_value(value: str) -> str:
     if len(value) <= _DNS1123_MAX_LENGTH and _LABEL_VALUE_RE.fullmatch(value):
         return value
@@ -71,59 +84,22 @@ def safe_label_value(value: str) -> str:
     return f"sha256-{digest}"
 
 
-def build_helper_pod_manifest(
-    *,
-    name: str,
-    namespace: str,
-    image: str,
-    pull_policy: str,
-    worker_uid: int,
-    labels: dict[str, str],
-    pvc_name: str,
-    mount_path: str,
-    sub_path: str | None = None,
-    read_only: bool = False,
-) -> dict[str, Any]:
-    """Build a hardened helper pod manifest mounting the workspace PVC."""
-    volume_mount: dict[str, Any] = {
-        "name": "workspace",
-        "mountPath": mount_path,
-    }
-    if sub_path is not None:
-        volume_mount["subPath"] = sub_path
-    if read_only:
-        volume_mount["readOnly"] = True
-    pod_sc = pod_security_context(worker_uid)
-    container_sc = container_security_context(worker_uid)
+def pod_security_context(worker_uid: int) -> dict[str, Any]:
     return {
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-            "labels": dict(labels),
-        },
-        "spec": {
-            "serviceAccountName": "codefury-worker",
-            "restartPolicy": "Never",
-            "automountServiceAccountToken": False,
-            "securityContext": pod_sc,
-            "containers": [
-                {
-                    "name": "helper",
-                    "image": image,
-                    "imagePullPolicy": pull_policy,
-                    "securityContext": container_sc,
-                    "volumeMounts": [volume_mount],
-                }
-            ],
-            "volumes": [
-                {
-                    "name": "workspace",
-                    "persistentVolumeClaim": {"claimName": pvc_name},
-                }
-            ],
-        },
+        "runAsNonRoot": True,
+        "runAsUser": worker_uid,
+        "fsGroup": worker_uid,
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
+
+
+def container_security_context(worker_uid: int) -> dict[str, Any]:
+    return {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"drop": ["ALL"]},
+        "readOnlyRootFilesystem": True,
+        "runAsNonRoot": True,
+        "runAsUser": worker_uid,
     }
 
 
@@ -144,54 +120,10 @@ def canonicalize_quantities(spec: dict[str, Any]) -> dict[str, Any]:
                         values[key] = str(parse_memory_bytes(str(values[key])))
     return spec
 
+
 def spec_hash(pod_spec: Mapping[str, Any]) -> str:
     canonical = json.dumps(pod_spec, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def build_pvc_manifest(
-    *,
-    name: str,
-    namespace: str,
-    storage_class: str | None,
-    size: str,
-    labels: Mapping[str, str],
-    annotations: Mapping[str, str],
-) -> dict[str, Any]:
-    spec: dict[str, Any] = {"accessModes": ["ReadWriteOnce"]}
-    if storage_class:
-        spec["storageClassName"] = storage_class
-    spec["resources"] = {"requests": {"storage": size}}
-    return {
-        "apiVersion": "v1",
-        "kind": KIND_PVC,
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-            "labels": dict(labels),
-            "annotations": dict(annotations),
-        },
-        "spec": spec,
-    }
-
-
-def pod_security_context(worker_uid: int) -> dict[str, Any]:
-    return {
-        "runAsNonRoot": True,
-        "runAsUser": worker_uid,
-        "fsGroup": worker_uid,
-        "seccompProfile": {"type": "RuntimeDefault"},
-    }
-
-
-def container_security_context(worker_uid: int) -> dict[str, Any]:
-    return {
-        "allowPrivilegeEscalation": False,
-        "capabilities": {"drop": ["ALL"]},
-        "readOnlyRootFilesystem": True,
-        "runAsNonRoot": True,
-        "runAsUser": worker_uid,
-    }
 
 
 def _build_resources(
@@ -216,7 +148,6 @@ def build_job_manifest(
     namespace: str,
     image: str,
     pull_policy: str,
-    pvc_name: str,
     labels: Mapping[str, str],
     annotations: Mapping[str, str],
     active_deadline_s: int,
@@ -226,47 +157,27 @@ def build_job_manifest(
     memory_request: str,
     memory_limit: str,
     ephemeral_storage: str | None,
+    workspace_size: str,
     worker_uid: int = DEFAULT_WORKER_UID,
-    base_sha: str,
     service_account_name: str = "codefury-worker",
 ) -> dict[str, Any]:
-    resource_kwargs = {
-        "cpu_request": cpu_request,
-        "cpu_limit": cpu_limit,
-        "memory_request": memory_request,
-        "memory_limit": memory_limit,
-        "ephemeral_storage": ephemeral_storage,
-    }
-    init_container = {
-        "name": "verify-checkout",
-        "image": image,
-        "imagePullPolicy": pull_policy,
-        "command": ["python", "-c", _VERIFY_CHECKOUT_SCRIPT],
-        "env": [
-            {"name": "CODEFURY_EXPECTED_SHA", "value": base_sha},
-            {"name": "BASE_SHA", "value": base_sha},
-        ],
-        "securityContext": container_security_context(worker_uid),
-        "resources": _build_resources(**resource_kwargs),
-        "volumeMounts": [
-            {"name": "workspace", "mountPath": "/workspace", "subPath": "repo"}
-        ],
-    }
     worker_container = {
         "name": "worker",
         "image": image,
         "imagePullPolicy": pull_policy,
-        "resources": _build_resources(**resource_kwargs),
+        "command": ["python", "-c", "import time; time.sleep(10**8)"],
+        "env": [{"name": "GIT_CONFIG_GLOBAL", "value": "/tmp/.gitconfig"}],
+        "resources": _build_resources(
+            cpu_request=cpu_request,
+            cpu_limit=cpu_limit,
+            memory_request=memory_request,
+            memory_limit=memory_limit,
+            ephemeral_storage=ephemeral_storage,
+        ),
         "securityContext": container_security_context(worker_uid),
         "volumeMounts": [
-            {"name": "workspace", "mountPath": "/workspace", "subPath": "repo"},
-            {"name": "workspace", "mountPath": "/tmp", "subPath": "output"},
-            {
-                "name": "workspace",
-                "mountPath": "/codefury-input",
-                "subPath": "input",
-                "readOnly": True,
-            },
+            {"name": "workspace", "mountPath": "/workspace"},
+            {"name": "scratch", "mountPath": "/tmp"},
         ],
     }
     pod_spec: dict[str, Any] = {
@@ -275,13 +186,13 @@ def build_job_manifest(
         "restartPolicy": "Never",
         "automountServiceAccountToken": False,
         "securityContext": pod_security_context(worker_uid),
-        "initContainers": [init_container],
         "containers": [worker_container],
         "volumes": [
+            {"name": "workspace", "emptyDir": {"sizeLimit": workspace_size}},
             {
-                "name": "workspace",
-                "persistentVolumeClaim": {"claimName": pvc_name},
-            }
+                "name": "scratch",
+                "emptyDir": {"sizeLimit": ephemeral_storage or workspace_size},
+            },
         ],
     }
     canonicalize_quantities(pod_spec)

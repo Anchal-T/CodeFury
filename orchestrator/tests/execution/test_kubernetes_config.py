@@ -48,7 +48,7 @@ def test_loads_valid_kubernetes_section(tmp_path: Path) -> None:
     assert k8s.cpu_limit == "1" and k8s.memory_limit == "1Gi"
 
 
-@pytest.mark.parametrize("missing", ["context", "namespace", "storage_class"])
+@pytest.mark.parametrize("missing", ["context", "namespace"])
 def test_kubernetes_runtime_requires_explicit_targeting(tmp_path: Path, missing: str) -> None:
     section = _kubernetes()
     del section[missing]
@@ -91,6 +91,15 @@ def test_request_above_limit_rejected(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="memory_request"):
         load_config(path)
+
+
+def test_kubernetes_without_storage_class_loads(tmp_path: Path) -> None:
+    section = _kubernetes()
+    del section["storage_class"]
+    path = _write(tmp_path, {"runtime": "kubernetes", "kubernetes": section})
+    config = load_config(path)
+    assert config.execution.runtime == "kubernetes"
+    assert config.execution.kubernetes.storage_class is None
 
 
 def test_process_default_unaffected_by_missing_kubernetes_section(

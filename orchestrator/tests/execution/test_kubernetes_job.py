@@ -1,4 +1,4 @@
-"""Unit tests for Kubernetes Job/PVC naming, manifests, and the manager."""
+"""Unit tests for Kubernetes Job naming, manifests, and the manager."""
 
 from __future__ import annotations
 
@@ -14,15 +14,14 @@ from orchestrator.execution.kubernetes_job import (
     ANNOTATION_SPEC_HASH,
     KIND_JOB,
     KIND_POD,
-    KIND_PVC,
     LABEL_EXECUTION_ID,
     LABEL_MANAGED,
     LABEL_SERVICE_ID,
     KubernetesJobManager,
+)
+from orchestrator.execution.kubernetes_manifests import (
     build_job_manifest,
-    build_pvc_manifest,
     job_name_for,
-    pvc_name_for,
     safe_label_value,
     spec_hash,
 )
@@ -35,8 +34,8 @@ _LABELS = {LABEL_MANAGED: "true", LABEL_SERVICE_ID: "svc1"}
 def _job_manifest(**overrides: Any) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "name": "cf-svc1-exec1", "namespace": "test-ns", "image": "example/worker:1.0",
-        "pull_policy": "IfNotPresent", "pvc_name": "cf-svc1-exec1-ws", "labels": dict(_LABELS),
-        "annotations": {"example.com/owner": "test"}, "base_sha": _BASE_SHA,
+        "pull_policy": "IfNotPresent", "labels": dict(_LABELS), "workspace_size": "1Gi",
+        "annotations": {"example.com/owner": "test"},
         "active_deadline_s": 3600, "termination_grace_s": 45, "cpu_request": "250m",
         "cpu_limit": "1", "memory_request": "256Mi", "memory_limit": "512Mi",
         "ephemeral_storage": "2Gi",
@@ -47,16 +46,6 @@ def _job_manifest(**overrides: Any) -> dict[str, Any]:
 
 def _pod_spec(manifest: dict[str, Any]) -> dict[str, Any]:
     return manifest["spec"]["template"]["spec"]
-
-
-def _pvc_manifest(**overrides: Any) -> dict[str, Any]:
-    kwargs: dict[str, Any] = {
-        "name": "cf-svc1-exec1-ws", "namespace": "test-ns", "storage_class": "fast-ssd",
-        "size": "1Gi", "annotations": {},
-        "labels": {LABEL_MANAGED: "true", LABEL_EXECUTION_ID: "exec1", LABEL_SERVICE_ID: "svc1"},
-    }
-    kwargs.update(overrides)
-    return build_pvc_manifest(**kwargs)
 
 
 def _cond(kind: str, status: str = "True") -> dict[str, str]:
@@ -111,10 +100,9 @@ def _manager() -> tuple[KubernetesJobManager, FakeStoreClient]:
     return KubernetesJobManager(client), client
 
 
-def test_job_and_pvc_names_basic_variants() -> None:
+def test_job_names_basic_variants() -> None:
     assert job_name_for("svc-a", "exec-1") == job_name_for("svc-a", "exec-1") == "cf-svc-a-exec-1"
     assert job_name_for(None, "exec-9") == job_name_for("", "exec-9") == "cf-exec-9"
-    assert pvc_name_for("cf-svc-a-exec-1") == "cf-svc-a-exec-1-ws"
 
 
 @pytest.mark.parametrize("service_id,component", [
@@ -126,8 +114,6 @@ def test_job_and_pvc_names_basic_variants() -> None:
 def test_job_name_dns_safe_and_bounded_for_weird_ids(service_id: str, component: str) -> None:
     name = job_name_for(service_id, component)
     assert len(name) <= 63 and _DNS_RE.match(name), name
-    long_pvc = pvc_name_for(name)
-    assert len(long_pvc) <= 63 and _DNS_RE.match(long_pvc), long_pvc
 
 
 def test_safe_label_value_keeps_valid_and_hashes_the_rest_stably() -> None:
@@ -161,8 +147,8 @@ def test_job_manifest_job_and_pod_spec_fields() -> None:
 
 def test_job_manifest_container_hardening_and_worker_uid() -> None:
     pod_spec = _pod_spec(_job_manifest())
-    containers = [*pod_spec["initContainers"], *pod_spec["containers"]]
-    assert len(containers) == 2
+    containers = pod_spec["containers"]
+    assert len(containers) == 1
     for container in containers:
         security = container["securityContext"]
         assert security["runAsNonRoot"] is True and security["runAsUser"] == 10001
@@ -177,14 +163,14 @@ def test_job_manifest_container_hardening_and_worker_uid() -> None:
 
 def test_job_manifest_volume_mounts_use_repo_output_input_subpaths() -> None:
     pod_spec = _pod_spec(_job_manifest())
-    mounts = {m["subPath"]: m for m in pod_spec["containers"][0]["volumeMounts"]}
-    assert set(mounts) == {"repo", "output", "input"}
-    assert mounts["repo"]["mountPath"] == "/workspace"
-    assert mounts["output"]["mountPath"] == "/tmp"
-    assert mounts["input"]["mountPath"] == "/codefury-input" and mounts["input"]["readOnly"] is True
-    init_subpaths = {m["subPath"] for m in pod_spec["initContainers"][0]["volumeMounts"]}
-    assert init_subpaths == {"repo"}
-    assert pod_spec["volumes"][0]["persistentVolumeClaim"]["claimName"] == "cf-svc1-exec1-ws"
+    mounts = {m["mountPath"]: m for m in pod_spec["containers"][0]["volumeMounts"]}
+    assert set(mounts) == {"/workspace", "/tmp"}
+    assert mounts["/workspace"]["name"] == "workspace"
+    assert mounts["/tmp"]["name"] == "scratch"
+    assert "initContainers" not in pod_spec
+    volumes = {v["name"]: v for v in pod_spec["volumes"]}
+    assert volumes["workspace"]["emptyDir"] == {"sizeLimit": "1Gi"}
+    assert volumes["scratch"]["emptyDir"] == {"sizeLimit": "2Gi"}
 
 
 def test_job_manifest_resources_from_args_and_optional_ephemeral() -> None:
@@ -203,30 +189,10 @@ def test_job_manifest_resources_from_args_and_optional_ephemeral() -> None:
             "ephemeral-storage": str(2 * 1024**3),
         },
     }
-    for container in [*pod_spec["initContainers"], *pod_spec["containers"]]:
+    for container in pod_spec["containers"]:
         assert container["resources"] == expected
     bare = _pod_spec(_job_manifest(ephemeral_storage=None))["containers"][0]["resources"]
     assert "ephemeral-storage" not in bare["requests"] and "ephemeral-storage" not in bare["limits"]
-
-
-def test_job_manifest_init_env_and_spec_hash_annotation() -> None:
-    manifest = _job_manifest()
-    env = {e["name"]: e["value"] for e in _pod_spec(manifest)["initContainers"][0]["env"]}
-    assert env["CODEFURY_EXPECTED_SHA"] == env["BASE_SHA"] == _BASE_SHA
-    annotation = manifest["metadata"]["annotations"][ANNOTATION_SPEC_HASH]
-    assert annotation == spec_hash(_pod_spec(manifest))
-    assert annotation == _job_manifest()["metadata"]["annotations"][ANNOTATION_SPEC_HASH]
-    other = _job_manifest(image="example/worker:2.0")
-    assert other["metadata"]["annotations"][ANNOTATION_SPEC_HASH] != annotation
-
-
-def test_build_pvc_manifest_with_and_without_storage_class() -> None:
-    with_class = _pvc_manifest()
-    assert with_class["kind"] == KIND_PVC
-    assert with_class["spec"]["storageClassName"] == "fast-ssd"
-    assert with_class["spec"]["accessModes"] == ["ReadWriteOnce"]
-    assert with_class["spec"]["resources"]["requests"]["storage"] == "1Gi"
-    assert "storageClassName" not in _pvc_manifest(storage_class=None)["spec"]
 
 
 def test_ensure_job_creates_reuses_and_conflicts_on_changed_hash() -> None:
@@ -239,32 +205,6 @@ def test_ensure_job_creates_reuses_and_conflicts_on_changed_hash() -> None:
     assert len(client.applied) == 1
     with pytest.raises(OwnershipConflictError, match="spec-hash"):
         manager.ensure_job(_job_manifest(image="example/worker:2.0"))
-
-
-def test_ensure_pvc_creates_reuses_and_detects_storage_class_drift() -> None:
-    manager, client = _manager()
-    pvc = manager.ensure_pvc(_pvc_manifest())
-    assert pvc["spec"]["storageClassName"] == "fast-ssd"
-    assert manager.ensure_pvc(_pvc_manifest())["metadata"]["uid"] == pvc["metadata"]["uid"]
-    assert len(client.applied) == 1
-    with pytest.raises(OwnershipConflictError, match="storageClassName"):
-        manager.ensure_pvc(_pvc_manifest(storage_class="slow-hdd"))
-
-
-@pytest.mark.parametrize("job,expected", [
-    ({"status": {"conditions": [_cond("Complete")]}}, "complete"),
-    ({"status": {"conditions": [_cond("Failed")]}}, "failed"),
-    ({"status": {"conditions": [_cond("Complete"), _cond("Failed")]}}, "failed"),
-    ({"status": {"active": 2}}, "running"),
-    ({"status": {"succeeded": 1}}, "complete"),
-    ({"status": {"failed": 1}}, "failed"),
-    ({"status": {"conditions": [_cond("Complete", "False")], "active": 1}}, "running"),
-    ({}, "pending"),
-    ({"status": {}}, "pending"),
-])
-def test_job_phase_mapping(job: dict[str, Any], expected: str) -> None:
-    manager, _client = _manager()
-    assert manager.job_phase(job) == expected
 
 
 def test_list_owned_jobs_selector_contains_service_id() -> None:
@@ -280,7 +220,7 @@ def test_list_owned_jobs_selector_contains_service_id() -> None:
 
 def test_manager_get_list_pods_and_job_uid() -> None:
     manager, client = _manager()
-    assert manager.get_job("missing") is None and manager.get_pvc("missing") is None
+    assert manager.get_job("missing") is None
     manager.ensure_job(_job_manifest())
     assert manager.get_job("cf-svc1-exec1") is not None
     manager.list_job_pods("cf-svc1-exec1")

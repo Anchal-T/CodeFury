@@ -24,19 +24,14 @@ kubectl config use-context kind-codefury
 All commands below pass `--context kind-codefury` explicitly so they cannot
 hit the wrong cluster.
 
-### StorageClass
+### Worker storage
 
-The Kubernetes runtime's PVC prototype needs a provisioner that supports
-`ReadWriteOnce` PVCs. kind's default StorageClass is named `standard`
-(provisioner `rancher.io/local-path`)
-StorageClass; verify what your cluster actually has before configuring:
-
-```bash
-kubectl --context kind-codefury get storageclass
-```
-
-If the default provisioner is named something else, use that name as
-`storage_class` in the configuration below instead of `standard`.
+Each Job pod gets private `emptyDir` volumes for the workspace and
+scratch/output (sized by `workspace_size` / `ephemeral_storage`); no
+PVC or StorageClass is required. Results are copied out of the still-
+running worker Pod before the Job is deleted, so a pod that dies
+mid-supervisor loses its workspace (Docker parity); completed
+artifacts already copied to the coordinator are durable.
 
 ## Build and load the worker image
 
@@ -75,14 +70,12 @@ execution:
     context: kind-codefury
     namespace: codefury-workers
     image: codefury-worker:anc11
-    storage_class: standard
 ```
 
-Use the StorageClass name verified above if it is not `standard`.
 
 ## Security model
 
-- **Namespace boundary.** Every Job, Pod, and PVC the runtime creates lives
+- **Namespace boundary.** Every Job and Pod the runtime creates lives
   in `codefury-workers`. The controller Role is namespaced (no ClusterRole),
   so even the trusted identity cannot touch other namespaces or
   cluster-scoped resources.
@@ -92,9 +85,8 @@ Use the StorageClass name verified above if it is not `standard`.
   credentials for context `kind-codefury`, so this ServiceAccount is unused
   locally. Its Role grants exactly what the runtime needs — `jobs` and
   `pods` (get/list/watch/create/delete), `pods/exec` (create/get, for log
-  streaming and exec into running tasks), `persistentvolumeclaims`
-  (get/list/watch/create/delete), and `events` (create/patch) — and
-  deliberately **no** `secrets` or `configmaps` access.
+  streaming and exec into running tasks) — and deliberately **no**
+  `secrets`, `configmaps`, or persistent-volume access.
 - **Worker identity (`codefury-worker`).** Worker Pods run under this
   ServiceAccount with `automountServiceAccountToken: false` and no
   RoleBinding: a worker Pod receives no API token and holds zero Kubernetes
@@ -105,7 +97,8 @@ Use the StorageClass name verified above if it is not `standard`.
   account token, and with no host access (no host namespaces, no host
   mounts).
 - **No credentials in worker Pods.** No kubeconfig, no mounted Secrets or
-  ConfigMaps, no API token. The PVC holds only the task workspace.
+  ConfigMaps, no API token. The pod's emptyDir volumes hold only the
+  task workspace and its results.
 - **Ingress: none needed.** The controller reaches worker Pods through the
   API server (`pods/exec`, log reads), never over the Pod network, so the
   namespace allows no ingress at all.

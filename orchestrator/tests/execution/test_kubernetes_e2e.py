@@ -248,6 +248,21 @@ def _assert_cluster_clean(client: KubectlClient) -> None:
     assert pods == []
 
 
+def _job_names(client: KubectlClient) -> set[str]:
+    return {
+        str((j.get("metadata") or {}).get("name") or "")
+        for j in client.list("jobs")
+    }
+
+
+def _new_jobs(client: KubectlClient, before: set[str]) -> list[dict]:
+    return [
+        j
+        for j in client.list("jobs")
+        if str((j.get("metadata") or {}).get("name") or "") not in before
+    ]
+
+
 def _request(repo: Path, base_sha: str, task_id: str, attempt: int = 1) -> ExecutionRequest:
     return ExecutionRequest(
         repo_id=str(repo.resolve()),
@@ -425,16 +440,26 @@ def test_three_concurrent_jobs_each_private_workspace(
     try:
         with httpx.Client(base_url=service_url, timeout=5, trust_env=False) as http:
             with _service(http, python_bin, repo, config):
+                before = _job_names(cluster_ok)
                 threads = [threading.Thread(target=run_one, args=(r,)) for r in requests]
                 for t in threads:
                     t.start()
                 _wait_until(
-                    lambda: len(cluster_ok.list("jobs")) == 3,
+                    lambda: len(_new_jobs(cluster_ok, before)) == 3,
                     f"three concurrent Jobs never coexisted (errors={errors!r})",
                     timeout_s=600,
                 )
-                pvcs = cluster_ok.list("persistentvolumeclaim")
-                assert len(pvcs) == 3
+                new_names = {
+                    str((j.get("metadata") or {}).get("name") or "")
+                    for j in _new_jobs(cluster_ok, before)
+                }
+                pods = [
+                    pod
+                    for pod in cluster_ok.list("pods")
+                    if ((pod.get("metadata") or {}).get("labels") or {}).get("job-name")
+                    in new_names
+                ]
+                assert len(pods) == 3
                 for t in threads:
                     t.join(timeout=600)
     finally:
@@ -468,18 +493,19 @@ def test_duplicate_submission_creates_one_kubernetes_job(
     try:
         with httpx.Client(base_url=service_url, timeout=5, trust_env=False) as http:
             with _service(http, python_bin, repo, config):
+                before = _job_names(cluster_ok)
                 threads = [threading.Thread(target=submit) for _ in range(2)]
                 for t in threads:
                     t.start()
                 _wait_until(
-                    lambda: len(cluster_ok.list("jobs")) >= 1,
+                    lambda: len(_new_jobs(cluster_ok, before)) >= 1,
                     "Job never appeared",
                     timeout_s=600,
                 )
                 for t in threads:
                     t.join(timeout=120)
                 time.sleep(3)
-                assert len(cluster_ok.list("jobs")) == 1
+                assert len(_new_jobs(cluster_ok, before)) == 1
                 result = executor.wait(handles[0])
     finally:
         executor.shutdown()
@@ -515,11 +541,12 @@ def test_service_restart_fences_running_job(
 
     try:
         with httpx.Client(base_url=service_url, timeout=5, trust_env=False) as http:
+            before = _job_names(cluster_ok)
             with _service(http, python_bin, repo, config) as process:
                 worker = threading.Thread(target=submit_and_wait, daemon=True)
                 worker.start()
                 _wait_until(
-                    lambda: len(cluster_ok.list("jobs")) == 1,
+                    lambda: len(_new_jobs(cluster_ok, before)) == 1,
                     "Job never started before restart",
                     timeout_s=600,
                 )
@@ -530,7 +557,7 @@ def test_service_restart_fences_running_job(
             # remove its Job/PVC instead of creating a replacement Job.
             with _service(http, python_bin, repo, config):
                 _wait_until(
-                    lambda: cluster_ok.list("jobs") == [],
+                    lambda: _new_jobs(cluster_ok, before) == [],
                     "restarted service did not fence the orphaned Job",
                     timeout_s=240,
                 )
@@ -545,7 +572,7 @@ def test_service_restart_fences_running_job(
                 # Resubmission adopts the stored terminal execution; no new Job.
                 handle = executor.submit(request)
                 assert executor.wait(handle).state != "succeeded"
-                assert cluster_ok.list("jobs") == []
+                assert _new_jobs(cluster_ok, before) == []
     finally:
         executor.shutdown()
     _assert_cluster_clean(cluster_ok)

@@ -1,9 +1,10 @@
 """Startup reconciliation for Kubernetes-owned execution resources.
 
-Discovers Jobs, helper Pods, and PVCs owned by this Worker Service,
-verifies them against durable execution records (labels + UID), and
-deletes only verified resources. Anything unverifiable is reported as a
-cleanup error so the record stays cleanup-pending and fenced from retry.
+Discovers Jobs owned by this Worker Service, verifies them against
+durable execution records (labels + UID), and deletes only verified
+Jobs. Anything unverifiable is reported as a cleanup error so the
+record stays cleanup-pending and fenced from retry. Also owns the
+shared pod-wait helpers the runtime delegates to.
 """
 
 from __future__ import annotations
@@ -20,9 +21,7 @@ from orchestrator.execution.kubernetes_client import (
 )
 from orchestrator.execution.kubernetes_job import KubernetesJobManager
 from orchestrator.execution.kubernetes_manifests import (
-    KIND_PVC,
     job_name_for,
-    pvc_name_for,
     safe_label_value,
 )
 from orchestrator.execution.runtime import RuntimeReconciliation
@@ -54,7 +53,7 @@ def verify_owned_labels(
 
 
 class KubernetesRecovery:
-    """Reconcile durable execution records against cluster resources."""
+    """Reconcile durable execution records against cluster Jobs."""
 
     def __init__(
         self,
@@ -107,7 +106,17 @@ class KubernetesRecovery:
                 cleaned.add(execution_id)
             except Exception as exc:
                 errors[execution_id] = str(exc)
-        self._sweep_orphans(service_id, record_ids, jobs_by_name, errors)
+        for job_name, job in jobs_by_name.items():
+            labels = (job.get("metadata") or {}).get("labels") or {}
+            owner = str(labels.get("io.codefury.execution_id") or "")
+            if not job_name or (owner and owner in record_ids):
+                continue
+            try:
+                verify_owned_labels(job, service_id=service_id, execution_id=owner)
+                self._jobs.delete_job(job_name, uid=self._jobs.job_uid(job) or None)
+                self.wait_pods_gone(job_name)
+            except Exception as exc:
+                errors[owner or job_name] = str(exc)
         return RuntimeReconciliation(frozenset(cleaned), errors)
 
     def _reconcile_record(
@@ -119,111 +128,18 @@ class KubernetesRecovery:
         execution_id = str(getattr(execution, "execution_id"))
         job_name = self._record_job_name(execution, service_id)
         container_uid = str(getattr(execution, "container_id", "") or "")
-        self._delete_helper_pods(service_id, execution_id)
         job = jobs_by_name.get(job_name) or self._jobs.get_job(job_name)
-        if job is not None:
-            verify_owned_labels(job, service_id=service_id, execution_id=execution_id)
-            job_uid = self._jobs.job_uid(job)
-            if container_uid and job_uid and job_uid != container_uid:
-                raise OwnershipConflictError(
-                    f"Job {job_name} UID {job_uid} does not match durable "
-                    f"record UID {container_uid}"
-                )
-            self._jobs.delete_job(job_name, uid=job_uid or container_uid or None)
-            self.wait_pods_gone(job_name)
-        self._delete_owned_pvc(pvc_name_for(job_name), service_id, execution_id)
-
-    def _sweep_orphans(
-        self,
-        service_id: str,
-        record_ids: set[str],
-        jobs_by_name: dict[str, dict[str, Any]],
-        errors: dict[str, str],
-    ) -> None:
-        selector = (
-            f"io.codefury.managed=true,"
-            f"io.codefury.service_id={safe_label_value(service_id)}"
-        )
-        for job_name, job in jobs_by_name.items():
-            labels = (job.get("metadata") or {}).get("labels") or {}
-            owner = str(labels.get("io.codefury.execution_id") or "")
-            if not job_name or (owner and owner in record_ids):
-                continue
-            key = owner or job_name
-            try:
-                verify_owned_labels(job, service_id=service_id, execution_id=owner)
-                self._delete_helper_pods(service_id, owner)
-                self._jobs.delete_job(job_name, uid=self._jobs.job_uid(job) or None)
-                self.wait_pods_gone(job_name)
-                self._delete_owned_pvc(
-                    pvc_name_for(job_name), service_id, owner
-                )
-            except Exception as exc:
-                errors[key] = str(exc)
-        try:
-            orphan_pvcs = self._client.list("persistentvolumeclaim", selector=selector)
-            orphan_pods = self._client.list("pod", selector=selector)
-        except KubernetesError as exc:
-            errors["__orphan_sweep__"] = str(exc)
+        if job is None:
             return
-        for pod in orphan_pods:
-            metadata = pod.get("metadata") or {}
-            labels = metadata.get("labels") or {}
-            if "io.codefury.helper" not in labels:
-                continue
-            owner = str(labels.get("io.codefury.execution_id") or "")
-            name = str(metadata.get("name") or "")
-            if not name or (owner and owner in record_ids):
-                continue
-            try:
-                verify_owned_labels(pod, service_id=service_id, execution_id=owner)
-                self._client.delete("pod", name, uid=str(metadata.get("uid") or "") or None)
-                self.wait_gone("pod", name)
-            except Exception as exc:
-                errors[owner or name] = str(exc)
-        for pvc in orphan_pvcs:
-            metadata = pvc.get("metadata") or {}
-            labels = metadata.get("labels") or {}
-            owner = str(labels.get("io.codefury.execution_id") or "")
-            name = str(metadata.get("name") or "")
-            if not name or (owner and owner in record_ids):
-                continue
-            try:
-                verify_owned_labels(pvc, service_id=service_id, execution_id=owner)
-                self._delete_owned_pvc(name, service_id, owner)
-            except Exception as exc:
-                errors[owner or name] = str(exc)
-
-    def _delete_helper_pods(self, service_id: str, execution_id: str) -> None:
-        selector = (
-            f"io.codefury.managed=true,"
-            f"io.codefury.service_id={safe_label_value(service_id)}"
-        )
-        for pod in self._client.list("pod", selector=selector):
-            labels = (pod.get("metadata") or {}).get("labels") or {}
-            if labels.get("io.codefury.execution_id") != safe_label_value(
-                execution_id
-            ):
-                continue
-            if "io.codefury.helper" not in labels:
-                continue
-            verify_owned_labels(pod, service_id=service_id, execution_id=execution_id)
-            name = str((pod.get("metadata") or {}).get("name") or "")
-            uid = str((pod.get("metadata") or {}).get("uid") or "")
-            if name:
-                self._client.delete("pod", name, uid=uid or None)
-                self.wait_gone("pod", name)
-
-    def _delete_owned_pvc(
-        self, pvc_name: str, service_id: str, execution_id: str
-    ) -> None:
-        pvc = self._jobs.get_pvc(pvc_name)
-        if pvc is None:
-            return
-        verify_owned_labels(pvc, service_id=service_id, execution_id=execution_id)
-        uid = str((pvc.get("metadata") or {}).get("uid") or "")
-        self._jobs.delete_pvc(pvc_name, uid=uid or None)
-        self.wait_gone(KIND_PVC, pvc_name)
+        verify_owned_labels(job, service_id=service_id, execution_id=execution_id)
+        job_uid = self._jobs.job_uid(job)
+        if container_uid and job_uid and job_uid != container_uid:
+            raise OwnershipConflictError(
+                f"Job {job_name} UID {job_uid} does not match durable "
+                f"record UID {container_uid}"
+            )
+        self._jobs.delete_job(job_name, uid=job_uid or container_uid or None)
+        self.wait_pods_gone(job_name)
 
     @staticmethod
     def _record_job_name(execution: object, service_id: str) -> str:
@@ -233,27 +149,6 @@ class KubernetesRecovery:
         if container_name:
             return container_name
         return job_name_for(service_id, str(getattr(execution, "execution_id")))
-
-    def wait_pods_gone(self, job_name: str) -> None:
-        deadline = time.monotonic() + 60.0
-        interval = self._poll_interval_s
-        while time.monotonic() < deadline:
-            if not self._jobs.list_job_pods(job_name):
-                return
-            time.sleep(interval)
-            interval = min(interval * 2, 5.0)
-        raise KubernetesTimeoutError(f"Pods for Job {job_name} did not terminate")
-
-    def wait_gone(self, kind: str, name: str) -> None:
-        deadline = time.monotonic() + 60.0
-        interval = self._poll_interval_s
-        while time.monotonic() < deadline:
-            if self._client.get(kind, name) is None:
-                return
-            time.sleep(interval)
-            interval = min(interval * 2, 5.0)
-        raise KubernetesTimeoutError(f"{kind} {name} did not disappear")
-
 
     def wait_for_worker_pod(self, job_name: str, *, timeout_s: float = 120.0) -> str:
         """Poll until the Job's worker Pod is Running; fail fast on Failed."""
@@ -290,3 +185,13 @@ class KubernetesRecovery:
                 f"found {len(running)}"
             )
         return running[0]
+
+    def wait_pods_gone(self, job_name: str) -> None:
+        deadline = time.monotonic() + 60.0
+        interval = self._poll_interval_s
+        while time.monotonic() < deadline:
+            if not self._jobs.list_job_pods(job_name):
+                return
+            time.sleep(interval)
+            interval = min(interval * 2, 5.0)
+        raise KubernetesTimeoutError(f"Pods for Job {job_name} did not terminate")

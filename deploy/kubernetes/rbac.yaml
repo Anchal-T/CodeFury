@@ -43,38 +43,6 @@ rules:
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["create", "get"]
-  - apiGroups: [""]
-    resources: ["persistentvolumeclaims"]
-    verbs: ["get", "list", "watch", "create", "delete"]
----
-# The runtime validates the configured StorageClass before execution
-# (storageclasses are cluster-scoped, so this read-only ClusterRole is the
-# single deliberate exception to namespace scoping).
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: codefury-controller-storageclass-reader
-  labels:
-    app.kubernetes.io/part-of: codefury
-rules:
-  - apiGroups: ["storage.k8s.io"]
-    resources: ["storageclasses"]
-    verbs: ["get", "list"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: codefury-controller-storageclass-reader
-  labels:
-    app.kubernetes.io/part-of: codefury
-subjects:
-  - kind: ServiceAccount
-    name: codefury-controller
-    namespace: codefury-workers
-roleRef:
-  kind: ClusterRole
-  name: codefury-controller-storageclass-reader
-  apiGroup: rbac.authorization.k8s.io
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

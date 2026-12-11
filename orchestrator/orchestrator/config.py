@@ -229,11 +229,6 @@ def _kubernetes_config(section: dict, *, runtime: RuntimeKind) -> KubernetesRunt
                 "execution.kubernetes.namespace is required when "
                 "execution.runtime is 'kubernetes'"
             )
-        if not config.storage_class:
-            raise ValueError(
-                "execution.kubernetes.storage_class is required when "
-                "execution.runtime is 'kubernetes'"
-            )
     return config
 
 
