@@ -126,37 +126,28 @@ def test_list_without_items_key_returns_empty_list() -> None:
     assert FakeKubectlClient(handler).list("Job") == []
 
 
-def _delete_handler(uid: str) -> Handler:
-    def handler(args: Sequence[str], _input: bytes | None) -> subprocess.CompletedProcess[bytes]:
-        if args[0] == "get":
-            payload = {"metadata": {"name": "job-1", "uid": uid}}
-            return _completed(args, stdout=_json_bytes(payload))
-        return _completed(args, stdout=b'job.batch "job-1" deleted')
-
-    return handler
-
-
-def test_delete_uid_match_deletes_and_returns_true() -> None:
-    client = FakeKubectlClient(_delete_handler("uid-1"))
-    assert client.delete("Job", "job-1", uid="uid-1") is True
-    assert client.argv_calls()[0] == ["get", "Job", "job-1", "-o", "json"]
-    assert client.argv_calls()[1][:3] == ["delete", "Job", "job-1"]
+@pytest.mark.parametrize("kind,prefix", [("Job", "/apis/batch/v1"), ("pod", "/api/v1")])
+def test_uid_is_an_atomic_server_precondition(kind, prefix) -> None:
+    client = FakeKubectlClient()
+    assert client.delete(kind, "target", uid="uid-1") is True
+    path = f"{prefix}/namespaces/test-ns/{kind.lower()}s/target"
+    assert client.argv_calls() == [["delete", "--raw", path, "-f", "-"]]
+    options = json.loads(client.calls[0][1])
+    assert options["preconditions"] == {"uid": "uid-1"}
+    assert options["propagationPolicy"] == "Background"
 
 
-def test_delete_uid_mismatch_raises_without_delete_argv() -> None:
-    client = FakeKubectlClient(_delete_handler("other-uid"))
+def test_delete_recreated_job_is_not_retried_by_name() -> None:
+    client = FakeKubectlClient(lambda args, _: _completed(args, 1, stderr=b"(Conflict)"))
     with pytest.raises(OwnershipConflictError):
         client.delete("Job", "job-1", uid="uid-1")
-    assert all(argv[0] != "delete" for argv in client.argv_calls())
+    assert len(client.calls) == 1
 
 
-def test_delete_absent_with_uid_returns_false_without_delete_argv() -> None:
-    def handler(args: Sequence[str], _input: bytes | None) -> subprocess.CompletedProcess[bytes]:
-        return _completed(args, 1, stderr=b'jobs "gone" not found')
-
-    client = FakeKubectlClient(handler)
+def test_uid_delete_absent_is_idempotent() -> None:
+    client = FakeKubectlClient(lambda args, _: _completed(args, 1, stderr=b"(NotFound)"))
     assert client.delete("Job", "gone", uid="uid-1") is False
-    assert all(argv[0] != "delete" for argv in client.argv_calls())
+    assert len(client.calls) == 1
 
 
 def test_delete_without_uid_uses_ignore_not_found() -> None:
@@ -255,3 +246,9 @@ def test_missing_kubectl_binary_surfaces_as_kubernetes_error(
     client = KubectlClient(context="ctx", namespace="ns")
     with pytest.raises(KubernetesError, match="failed to run kubectl binary"):
         client.run(["get", "Job", "x"])
+
+
+def test_missing_context_is_not_live_proof_of_job_absence() -> None:
+    client = FakeKubectlClient(lambda args, _: _completed(args, 1, stderr=b"context not found"))
+    with pytest.raises(KubernetesError, match="context not found"):
+        client.get("Job", "job-1")
