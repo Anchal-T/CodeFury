@@ -39,6 +39,13 @@ def validate_sha(sha: str) -> str:
     return sha.lower()
 
 
+def derive_token(shared_secret: str, key: str) -> str:
+    """Per-repository token derivation; must match derive_cache_token."""
+    return hmac.new(
+        shared_secret.encode("utf-8"), key.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
 def _validate_expected_sha256(expected_sha256: str) -> str:
     if not isinstance(expected_sha256, str) or _SHA256_RE.fullmatch(expected_sha256) is None:
         raise ValueError(f"invalid expected_sha256: {expected_sha256!r}")
@@ -338,9 +345,7 @@ class CacheStore:
         """Accept only the per-repository HMAC-derived token for ``key``."""
         if not self.token or candidate is None:
             return False
-        derived = hmac.new(
-            self.token.encode("utf-8"), key.encode("utf-8"), hashlib.sha256
-        ).hexdigest()
+        derived = derive_token(self.token, key)
         return hmac.compare_digest(
             candidate.encode("utf-8"), derived.encode("utf-8")
         )

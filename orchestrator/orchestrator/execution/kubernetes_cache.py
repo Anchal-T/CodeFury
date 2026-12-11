@@ -41,6 +41,13 @@ def repo_cache_key(repo_id: str) -> str:
     return hashlib.sha256(repo_id.encode("utf-8")).hexdigest()[:32]
 
 
+def derive_cache_token(shared_secret: str, key: str) -> str:
+    """Per-repository token derivation; must match cache_store.derive_token."""
+    return hmac.new(
+        shared_secret.encode("utf-8"), key.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
 class NodeCacheStager:
     """Discover the same-node cache Pod, fetch cached bundles, populate misses."""
 
@@ -106,9 +113,7 @@ class NodeCacheStager:
             if shared_token is None:
                 return False, discovered
             key = repo_cache_key(request.repo_id)
-            derived = hmac.new(
-                shared_token.encode("utf-8"), key.encode("utf-8"), hashlib.sha256
-            ).hexdigest()
+            derived = derive_cache_token(shared_token, key)
             handled = self._fetch_with_token(
                 pod_name, artifact_dir, discovered.url, key, request.base_sha, derived
             )

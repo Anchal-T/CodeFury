@@ -248,3 +248,21 @@ def test_stale_tmp_swept_on_publish(tmp_path: Path, bundle_path: tuple[Path, str
         tmp_path=_copy_of(bundle, tmp_path),
     )
     assert not stale.exists()
+
+
+def test_token_derivation_matches_cross_boundary_vector(tmp_path: Path) -> None:
+    """Controller and cache-server derivations must never drift apart.
+
+    The two processes cannot share code (host package vs in-Pod script),
+    so both derive_token implementations are pinned to one golden vector.
+    """
+    import cache_store
+
+    from orchestrator.execution.kubernetes_cache import derive_cache_token
+
+    secret = "test-shared-secret"
+    expected = "ff71e58e432c92efd3dd028e0db24297803792c761fe26444d6d6cb204d77df5"
+    assert cache_store.derive_token(secret, _KEY) == expected
+    assert derive_cache_token(secret, _KEY) == expected
+    store = cache_server.CacheStore(cache_dir=tmp_path / "cache", token=secret)
+    assert store.is_authorized(expected, _KEY) is True
