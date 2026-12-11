@@ -92,10 +92,10 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/kubernetes_client.py` — bounded kubectl subprocess adapter (apply/get/list/delete with UID-verified deletion/exec/cp) for one context and namespace.
 - `orchestrator/orchestrator/execution/kubernetes_manifests.py` — deterministic Job naming, identity labels, spec hashing, hardened Job manifest builder (emptyDir volumes, in-pod unpack script), quantity canonicalization, and effective resource-limit clamping.
 - `orchestrator/orchestrator/execution/kubernetes_job.py` — Job ensure (create-or-verify-identity incl. live spec-hash) and ownership-checked lifecycle over the kubectl client.
-- `orchestrator/orchestrator/execution/kubernetes_runtime.py` — KubernetesRuntime WorkerRuntime implementation: one sleep-sentinel Job Pod per execution, bundle copy-in and single-exec unpack at the exact base SHA, supervisor exec, result/bundle copy-out, verified cleanup.
+- `orchestrator/orchestrator/execution/kubernetes_runtime.py` — KubernetesRuntime WorkerRuntime implementation: one sleep-sentinel Job Pod per execution, node-local cache stage/populate with direct-transfer fallback, supervisor exec, result/bundle copy-out, verified cleanup.
 - `orchestrator/orchestrator/execution/kubernetes_recovery.py` — startup reconciliation of owned Jobs against durable execution records, plus the shared pod-wait helpers the runtime delegates to.
 - `deploy/kubernetes/namespace.yaml` — codefury-workers namespace for execution resources.
-- `deploy/kubernetes/rbac.yaml` — controller ServiceAccount with namespace-scoped Job/Pod/PVC management plus read-only StorageClass access; worker ServiceAccount with no API permissions and token automount off.
+- `deploy/kubernetes/rbac.yaml` — controller ServiceAccount with namespace-scoped Job/Pod management plus named-secret read for the cache token; permissionless worker and git-cache ServiceAccounts.
 - `deploy/kubernetes/networkpolicy.yaml` — deny-by-default ingress/egress NetworkPolicies for the worker namespace (DNS egress only).
 - `deploy/kubernetes/git-cache-daemonset.yaml` — per-node Git cache DaemonSet serving immutable bundles from a bounded emptyDir volume.
 - `deploy/kubernetes/README.md` — local kind cluster setup, image loading, RBAC/NetworkPolicy caveats, configuration, and teardown.
@@ -154,6 +154,9 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_kubernetes_job.py` — deterministic naming, Job manifest correctness, quantity canonicalization, and ensure/reuse/ownership-conflict/drift tests over an in-memory store.
 - `orchestrator/tests/execution/test_kubernetes_runtime.py` — KubernetesRuntime unit tests over fakes: prepare callback and in-pod unpack, supervisor run/timeout, result collection/validation, verified cleanup, reconcile/fencing, factory compatibility.
 - `orchestrator/tests/execution/test_kubernetes_config.py` — kubernetes configuration loading/validation tests (explicit context/namespace, quantity and request-vs-limit checks; storage_class accepted but unused).
+- `orchestrator/tests/execution/kubernetes_test_support.py` — in-memory kubectl fake shared by the Kubernetes unit suites (Job→Pod cascade, scripted exec/cp, result/bundle materialization).
+- `orchestrator/tests/execution/test_kubernetes_cache_server.py` — cache server unit tests: publish/lookup/health, digest and corrupt-bundle rejection, capacity eviction, concurrent atomic publish, HTTP auth/hit/miss semantics.
+- `orchestrator/tests/execution/test_kubernetes_cache_e2e.py` — real-kind cache E2E (CODEFURY_K8S_E2E=1): miss→hit with transfer counters, concurrent cold publishes, corrupt-entry fallback/repair, cache-Pod deletion fallback.
 - `orchestrator/tests/execution/test_kubernetes_e2e.py` — real-kind E2E (CODEFURY_K8S_E2E=1): Manager-flow merge and cleanup, dependent post-merge base, failed-tests-no-merge, three concurrent Jobs, duplicate submission, service-restart fencing, egress probe.
 - `orchestrator/tests/graph/test_dag_driver_outbox.py` — DependencyScheduleDriver over PostgreSQL dispatching through the outbox (dependent only after prerequisite merge, Manager review gates intact) and expired attempt-lease publication refusal.
 - `orchestrator/tests/execution/test_git_bundle.py` — incoming base synchronization and trusted container-result bundle verification tests.

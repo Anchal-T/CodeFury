@@ -111,7 +111,8 @@ class FakeClient(KubectlClient):
                     "uid": f"uid-{pod_name}",
                     "labels": labels,
                 },
-                "status": {"phase": "Running"},
+                "spec": {"nodeName": "node-1"},
+                "status": {"phase": "Running", "podIP": "10.0.0.9"},
             }
         return subprocess.CompletedProcess(
             ["apply"], 0, json.dumps(snapshot).encode("utf-8"), b""

@@ -244,7 +244,14 @@ def _task(task_id: str, dependencies: list[str] | None = None) -> Task:
 def _assert_cluster_clean(client: KubectlClient) -> None:
     _wait_until(lambda: client.list("jobs") == [], "Kubernetes Jobs leaked", timeout_s=180)
     assert client.list("persistentvolumeclaim") == []
-    pods = [p for p in client.list("pods") if not p.get("metadata", {}).get("deletionTimestamp")]
+    # DaemonSet cache Pods are infrastructure, not execution leftovers.
+    pods = [
+        p
+        for p in client.list("pods")
+        if not p.get("metadata", {}).get("deletionTimestamp")
+        and ((p.get("metadata") or {}).get("labels") or {}).get("app")
+        != "codefury-git-cache"
+    ]
     assert pods == []
 
 

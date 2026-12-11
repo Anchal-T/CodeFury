@@ -458,3 +458,170 @@ def test_collect_refuses_pod_swapped_during_supervisor(
     with pytest.raises(KubernetesError, match="identity changed"):
         runtime.run(session, request, runner=_Runner())
     assert client.cp_from_calls == []
+
+
+def _seed_cache(client: FakeClient, *, token: str = "test-token", with_secret: bool = True) -> None:
+    import base64
+
+    if with_secret:
+        client.objects[("Secret", "codefury-cache-token")] = {
+            "metadata": {"name": "codefury-cache-token", "namespace": _NAMESPACE},
+            "data": {"token": base64.b64encode(token.encode()).decode()},
+        }
+    client.objects[("Pod", "codefury-git-cache-x")] = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": "codefury-git-cache-x",
+            "namespace": _NAMESPACE,
+            "uid": "cache-uid",
+            "labels": {"app": "codefury-git-cache"},
+        },
+        "spec": {"nodeName": "node-1"},
+        "status": {"phase": "Running", "podIP": "10.0.0.9"},
+    }
+
+
+def _prepare_with_cache(
+    tmp_path: Path, git_init: Any, *, seed: bool = True, cache_enabled: bool = True,
+    with_secret: bool = True,
+):
+    repo = tmp_path / "repo"
+    git_init(repo)
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    _git(["add", "README.md"], cwd=repo)
+    _git(["commit", "-m", "base"], cwd=repo)
+    base_sha = _git(["rev-parse", "HEAD"], cwd=repo)
+    client = FakeClient()
+    if seed:
+        _seed_cache(client, with_secret=with_secret)
+    runtime = KubernetesRuntime(
+        kubernetes_config=KubernetesRuntimeConfig(
+            context="test-context", namespace=_NAMESPACE, cache_enabled=cache_enabled
+        ),
+        client=client,
+    )
+    request = _request(base_sha)
+    session = runtime.prepare(
+        request,
+        repo_root=repo,
+        worktree=tmp_path / "unused",
+        execution_id="exec-1",
+        service_id="svc1",
+    )
+    assert isinstance(session, _KubernetesSession)
+    return runtime, client, session, request
+
+
+def _fetch_argv(request: ExecutionRequest) -> tuple[str, ...]:
+    from orchestrator.execution.kubernetes_runtime import _repo_cache_key
+
+    return (
+        "python", "-",
+        "http://10.0.0.9:8080",
+        "/tmp/.cache-token",
+        _repo_cache_key(request.repo_id),
+        request.base_sha,
+        "/tmp/base.bundle",
+        "/workspace",
+    )
+
+
+def test_prepare_cache_hit_skips_bundle_copy(tmp_path: Path, git_init: Any) -> None:
+    _runtime, client, session, request = _prepare_with_cache(tmp_path, git_init)
+    # Fetch exec ran against the seeded cache pod IP with the bundle key.
+    fetch_calls = [c for c in client.exec_calls if c[1][2:3] and str(c[1][2]).startswith("http://10.0.0.9")]
+    assert len(fetch_calls) == 1
+    assert _fetch_argv(request)[:3] == tuple(fetch_calls[0][1][:3])
+    # No bundle copy to the worker pod and no populate on a hit
+    # (the only copy-in is the short-lived token file).
+    assert [c[2] for c in client.cp_to_calls] == ["/tmp/.cache-token"]
+
+
+def test_prepare_cache_miss_falls_back_and_populates(tmp_path: Path, git_init: Any) -> None:
+    runtime, client, session, request = _prepare_with_cache(tmp_path, git_init)
+    # (session already prepared via hit path in helper — redo with miss override)
+    del runtime, session
+    # Rebuild manually with the fetch exec overridden to exit 2 (miss).
+    repo = tmp_path / "repo"
+    base_sha = _git(["rev-parse", "HEAD"], cwd=repo)
+    client2 = FakeClient()
+    _seed_cache(client2)
+    runtime2 = KubernetesRuntime(
+        kubernetes_config=KubernetesRuntimeConfig(
+            context="test-context", namespace=_NAMESPACE
+        ),
+        client=client2,
+    )
+    request2 = _request(base_sha)
+    client2.exec_overrides[_fetch_argv(request2)] = subprocess.CompletedProcess(
+        list(_fetch_argv(request2)), 2, b"", b""
+    )
+    session2 = runtime2.prepare(
+        request2,
+        repo_root=repo,
+        worktree=tmp_path / "unused",
+        execution_id="exec-1",
+        service_id="svc1",
+    )
+    assert isinstance(session2, _KubernetesSession)
+    # Direct bundle copy to the worker pod happened (fallback).
+    assert any(remote == "/tmp/base.bundle" for _pod, _local, remote in client2.cp_to_calls)
+    # Populate: bundle also copied to the cache pod and published.
+    assert any(str(remote).startswith("/cache/.tmp/") for _p, _l, remote in client2.cp_to_calls)
+    assert any("publish" in argv for _pod, argv, _i, _t in client2.exec_calls)
+
+
+def test_prepare_populate_failure_is_swallowed(tmp_path: Path, git_init: Any) -> None:
+    repo = tmp_path / "repo"
+    git_init(repo)
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    _git(["add", "README.md"], cwd=repo)
+    _git(["commit", "-m", "base"], cwd=repo)
+    base_sha = _git(["rev-parse", "HEAD"], cwd=repo)
+    client = FakeClient()
+    _seed_cache(client)
+    runtime = KubernetesRuntime(
+        kubernetes_config=KubernetesRuntimeConfig(
+            context="test-context", namespace=_NAMESPACE
+        ),
+        client=client,
+    )
+    request = _request(base_sha)
+    client.exec_overrides[_fetch_argv(request)] = subprocess.CompletedProcess(
+        list(_fetch_argv(request)), 2, b"", b""
+    )
+    real_exec = client.exec
+
+    def failing_publish(pod, argv, **kwargs):
+        result = real_exec(pod, argv, **kwargs)
+        if "publish" in argv:
+            return subprocess.CompletedProcess(list(argv), 1, b"", b"boom")
+        return result
+
+    client.exec = failing_publish  # type: ignore[method-assign]
+    session = runtime.prepare(
+        request,
+        repo_root=repo,
+        worktree=tmp_path / "unused",
+        execution_id="exec-1",
+        service_id="svc1",
+    )
+    assert isinstance(session, _KubernetesSession)
+
+
+def test_prepare_cache_disabled_uses_direct_transfer(tmp_path: Path, git_init: Any) -> None:
+    _runtime, client, _session, _request_obj = _prepare_with_cache(
+        tmp_path, git_init, cache_enabled=False
+    )
+    assert any(remote == "/tmp/base.bundle" for _p, _l, remote in client.cp_to_calls)
+    assert not any(
+        str(argv[2]).startswith("http://") for _p, argv, _i, _t in client.exec_calls if len(argv) > 2
+    )
+
+
+def test_prepare_missing_secret_falls_back(tmp_path: Path, git_init: Any) -> None:
+    _runtime, client, _session, _request_obj = _prepare_with_cache(
+        tmp_path, git_init, with_secret=False
+    )
+    assert any(remote == "/tmp/base.bundle" for _p, _l, remote in client.cp_to_calls)
