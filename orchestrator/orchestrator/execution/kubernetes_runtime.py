@@ -17,6 +17,7 @@ import re
 import tempfile
 import time
 from collections.abc import Callable, Sequence
+from typing import Any
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -31,9 +32,9 @@ from orchestrator.execution.kubernetes_client import (
     KubernetesError,
     KubernetesTimeoutError,
     OwnershipConflictError,
-    decode_output,
+    stderr_detail,
 )
-from orchestrator.execution.kubernetes_cache import NodeCacheStager
+from orchestrator.execution.kubernetes_cache import CacheEndpoint, NodeCacheStager
 from orchestrator.execution.kubernetes_job import KubernetesJobManager
 from orchestrator.execution.kubernetes_manifests import (
     UNPACK_SCRIPT,
@@ -127,54 +128,13 @@ class KubernetesRuntime:
         artifact_dir = Path(temp_dir.name)
         execution_component = execution_id or uuid4().hex
         job_name = job_name_for(service_id, execution_component)
-        labels = {"io.codefury.managed": "true", "io.codefury.runtime": "kubernetes"}
-        if service_id is not None:
-            labels.update(
-                {
-                    "io.codefury.service_id": safe_label_value(service_id),
-                    "io.codefury.execution_id": safe_label_value(execution_component),
-                    "io.codefury.task_id": safe_label_value(request.task_id),
-                    "io.codefury.attempt": str(request.attempt),
-                }
-            )
-        _, request_hash = canonical_request(request)
-        annotations = {
-            "io.codefury.task-id": request.task_id,
-            "io.codefury.attempt": str(request.attempt),
-            "io.codefury.request-hash": request_hash,
-            "io.codefury.repo-id": request.repo_id,
-            "io.codefury.base-sha": request.base_sha,
-        }
+        labels, annotations = self._identity_labels(
+            request, service_id, execution_component
+        )
         session: _KubernetesSession | None = None
         try:
-            resources = request.resources
-            cpu_request, cpu_limit, memory_request, memory_limit = (
-                effective_resource_limits(
-                    cpu_request=self.config.cpu_request,
-                    cpu_limit=self.config.cpu_limit,
-                    memory_request=self.config.memory_request,
-                    memory_limit=self.config.memory_limit,
-                    cpu_millicores=resources.cpu_millicores if resources else None,
-                    memory_bytes=resources.memory_bytes if resources else None,
-                )
-            )
-            manifest = build_job_manifest(
-                name=job_name,
-                namespace=self.config.namespace or "",
-                image=self.config.image,
-                pull_policy=self.config.pull_policy,
-                labels=labels,
-                annotations=annotations,
-                active_deadline_s=int(
-                    request.worker_timeout_s + request.test_timeout_s + 300
-                ),
-                termination_grace_s=self.config.termination_grace_s,
-                cpu_request=cpu_request,
-                cpu_limit=cpu_limit,
-                memory_request=memory_request,
-                memory_limit=memory_limit,
-                ephemeral_storage=self.config.ephemeral_storage,
-                workspace_size=self.config.workspace_size,
+            manifest = self._build_job_manifest(
+                request, job_name, labels, annotations
             )
             job, _created = self._jobs.ensure_job(manifest)
             session = _KubernetesSession(
@@ -206,22 +166,7 @@ class KubernetesRuntime:
             )
             if handled:
                 return session
-            bundle_bytes = create_base_git_bundle(repo_root, request.base_sha)
-            bundle_path = artifact_dir / "base.bundle"
-            bundle_path.write_bytes(bundle_bytes)
-            bundle_digest = hashlib.sha256(bundle_bytes).hexdigest()
-            self._client.cp_to_pod(
-                session.pod_name, bundle_path, _BUNDLE_REMOTE, timeout_s=300
-            )
-            self._exec_checked(
-                session.pod_name,
-                ["python", "-", _BUNDLE_REMOTE, request.base_sha, _WORKSPACE],
-                input_bytes=UNPACK_SCRIPT.encode("utf-8"),
-                timeout_s=300,
-            )
-            self._cache.populate(
-                session.pod_name, request, bundle_path, digest=bundle_digest, discovered=discovered
-            )
+            self._stage_direct(session, request, repo_root, discovered)
             return session
         except Exception:
             self._cleanup_failed_prepare(
@@ -378,6 +323,97 @@ class KubernetesRuntime:
     ) -> RuntimeReconciliation:
         return self._recovery.reconcile(executions, service_id=service_id)
 
+    def _build_job_manifest(
+        self,
+        request: ExecutionRequest,
+        job_name: str,
+        labels: dict[str, str],
+        annotations: dict[str, str],
+    ) -> dict[str, Any]:
+        resources = request.resources
+        cpu_request, cpu_limit, memory_request, memory_limit = (
+            effective_resource_limits(
+                cpu_request=self.config.cpu_request,
+                cpu_limit=self.config.cpu_limit,
+                memory_request=self.config.memory_request,
+                memory_limit=self.config.memory_limit,
+                cpu_millicores=resources.cpu_millicores if resources else None,
+                memory_bytes=resources.memory_bytes if resources else None,
+            )
+        )
+        return build_job_manifest(
+            name=job_name,
+            namespace=self.config.namespace or "",
+            image=self.config.image,
+            pull_policy=self.config.pull_policy,
+            labels=labels,
+            annotations=annotations,
+            active_deadline_s=int(
+                request.worker_timeout_s + request.test_timeout_s + 300
+            ),
+            termination_grace_s=self.config.termination_grace_s,
+            cpu_request=cpu_request,
+            cpu_limit=cpu_limit,
+            memory_request=memory_request,
+            memory_limit=memory_limit,
+            ephemeral_storage=self.config.ephemeral_storage,
+            workspace_size=self.config.workspace_size,
+        )
+
+    @staticmethod
+    def _identity_labels(
+        request: ExecutionRequest,
+        service_id: str | None,
+        execution_component: str,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        labels = {"io.codefury.managed": "true", "io.codefury.runtime": "kubernetes"}
+        if service_id is not None:
+            labels.update(
+                {
+                    "io.codefury.service_id": safe_label_value(service_id),
+                    "io.codefury.execution_id": safe_label_value(execution_component),
+                    "io.codefury.task_id": safe_label_value(request.task_id),
+                    "io.codefury.attempt": str(request.attempt),
+                }
+            )
+        _, request_hash = canonical_request(request)
+        annotations = {
+            "io.codefury.task-id": request.task_id,
+            "io.codefury.attempt": str(request.attempt),
+            "io.codefury.request-hash": request_hash,
+            "io.codefury.repo-id": request.repo_id,
+            "io.codefury.base-sha": request.base_sha,
+        }
+        return labels, annotations
+
+    def _stage_direct(
+        self,
+        session: _KubernetesSession,
+        request: ExecutionRequest,
+        repo_root: Path,
+        discovered: CacheEndpoint | None,
+    ) -> None:
+        bundle_bytes = create_base_git_bundle(repo_root, request.base_sha)
+        bundle_path = session.artifact_dir / "base.bundle"
+        bundle_path.write_bytes(bundle_bytes)
+        bundle_digest = hashlib.sha256(bundle_bytes).hexdigest()
+        self._client.cp_to_pod(
+            session.pod_name, bundle_path, _BUNDLE_REMOTE, timeout_s=300
+        )
+        self._exec_checked(
+            session.pod_name,
+            ["python", "-", _BUNDLE_REMOTE, request.base_sha, _WORKSPACE],
+            input_bytes=UNPACK_SCRIPT.encode("utf-8"),
+            timeout_s=300,
+        )
+        self._cache.populate(
+            session.pod_name,
+            request,
+            bundle_path,
+            digest=bundle_digest,
+            discovered=discovered,
+        )
+
     def _exec_checked(
         self,
         pod: str,
@@ -390,7 +426,7 @@ class KubernetesRuntime:
             pod, argv, input_bytes=input_bytes, timeout_s=timeout_s
         )
         if result.returncode != 0:
-            detail = decode_output(result.stderr).strip()[-500:]
+            detail = stderr_detail(result.stderr)
             raise KubernetesError(
                 f"exec {' '.join(argv[:2])} failed in pod {pod} "
                 f"(exit {result.returncode}): {detail}"

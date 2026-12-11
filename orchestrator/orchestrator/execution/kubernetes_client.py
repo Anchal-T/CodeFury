@@ -38,6 +38,11 @@ def decode_output(data: bytes | str | None) -> str:
     return data
 
 
+def stderr_detail(data: bytes | str | None) -> str:
+    """Bounded single-line-ish failure detail extracted from captured stderr."""
+    return decode_output(data).strip()[-500:]
+
+
 
 
 class KubectlClient:

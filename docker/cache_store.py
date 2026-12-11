@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 try:
     import fcntl
@@ -45,12 +45,16 @@ def _validate_expected_sha256(expected_sha256: str) -> str:
     return expected_sha256.lower()
 
 
-def sha256_file(path: Path) -> str:
+def hash_stream(stream: BinaryIO) -> str:
     digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        while chunk := stream.read(_HASH_CHUNK_SIZE):
-            digest.update(chunk)
+    while chunk := stream.read(_HASH_CHUNK_SIZE):
+        digest.update(chunk)
     return digest.hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    with Path(path).open("rb") as stream:
+        return hash_stream(stream)
 
 
 def _completed_entries(cache_dir: Path) -> list[Path]:
@@ -201,59 +205,45 @@ def publish_bundle(
     """
     root = Path(cache_dir)
     root.mkdir(parents=True, exist_ok=True)
+    source = Path(tmp_path)
     lock_stream = (root / ".publish.lock").open("a+")
     try:
         if fcntl is not None:
             fcntl.flock(lock_stream, fcntl.LOCK_EX)
         try:
-            return _publish_bundle_inner(
-                cache_dir,
-                max_bytes,
-                key=key,
-                sha=sha,
-                expected_sha256=expected_sha256,
-                tmp_path=tmp_path,
+            normalized_key = validate_key(key)
+            normalized_sha = validate_sha(sha)
+            expected = _validate_expected_sha256(expected_sha256)
+            if max_bytes < 0:
+                raise ValueError("max_bytes must be non-negative")
+            if not source.is_file():
+                raise ValueError(f"tmp bundle not found: {source}")
+            actual = sha256_file(source)
+            if not hmac.compare_digest(actual, expected):
+                raise ValueError(
+                    f"sha256 mismatch: expected {expected}, got {actual}"
+                )
+            _verify_git_bundle(source, root, normalized_sha)
+            size = source.stat().st_size
+            if size > max_bytes:
+                raise ValueError("entry exceeds cache capacity")
+            final = root / normalized_key / f"{normalized_sha}.bundle"
+            _evict_to_fit(
+                root, max_bytes, size, normalized_key, normalized_sha,
+                exclude=source,
             )
+            final.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(source, final)
+            os.utime(final, None)
+            return size
         except BaseException:
             try:
-                Path(tmp_path).unlink(missing_ok=True)
+                source.unlink(missing_ok=True)
             except OSError:
                 pass
             raise
     finally:
         lock_stream.close()
-
-def _publish_bundle_inner(
-    cache_dir: Path,
-    max_bytes: int,
-    *,
-    key: str,
-    sha: str,
-    expected_sha256: str,
-    tmp_path: Path,
-) -> int:
-    normalized_key = validate_key(key)
-    normalized_sha = validate_sha(sha)
-    expected = _validate_expected_sha256(expected_sha256)
-    if max_bytes < 0:
-        raise ValueError("max_bytes must be non-negative")
-    root = Path(cache_dir)
-    source = Path(tmp_path)
-    if not source.is_file():
-        raise ValueError(f"tmp bundle not found: {source}")
-    actual = sha256_file(source)
-    if not hmac.compare_digest(actual, expected):
-        raise ValueError(f"sha256 mismatch: expected {expected}, got {actual}")
-    _verify_git_bundle(source, root, normalized_sha)
-    size = source.stat().st_size
-    if size > max_bytes:
-        raise ValueError("entry exceeds cache capacity")
-    final = root / normalized_key / f"{normalized_sha}.bundle"
-    _evict_to_fit(root, max_bytes, size, normalized_key, normalized_sha, exclude=source)
-    final.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(source, final)
-    os.utime(final, None)
-    return size
 
 
 def _env_cache_dir() -> Path:
@@ -290,7 +280,7 @@ def _env_token() -> str | None:
 
 
 class CacheStore:
-    """Thread-safe cache directory with hit/miss/put counters."""
+    """Thread-safe cache directory with hit/miss/bytes-served counters."""
 
     def __init__(
         self,
@@ -304,7 +294,9 @@ class CacheStore:
         (self.cache_dir / ".tmp").mkdir(parents=True, exist_ok=True)
         self.max_bytes = int(max_bytes)
         self.token = token or None
-        self._counters: dict[str, int] = {"hits": 0, "misses": 0, "bytes_served": 0}
+        self._hits = 0
+        self._misses = 0
+        self._bytes_served = 0
         self._counter_lock = threading.Lock()
         self._publish_lock = threading.Lock()
 
@@ -312,18 +304,18 @@ class CacheStore:
     def from_env(cls) -> CacheStore:
         return cls(_env_cache_dir(), _env_max_bytes(), _env_token())
 
-    def _snapshot(self) -> dict[str, int]:
+    def _snapshot(self) -> tuple[int, int, int]:
         with self._counter_lock:
-            return dict(self._counters)
+            return self._hits, self._misses, self._bytes_served
 
     def record_hit(self, size: int = 0) -> None:
         with self._counter_lock:
-            self._counters["hits"] += 1
-            self._counters["bytes_served"] += size
+            self._hits += 1
+            self._bytes_served += size
 
     def record_miss(self) -> None:
         with self._counter_lock:
-            self._counters["misses"] += 1
+            self._misses += 1
 
     def publish(
         self, *, key: str, sha: str, expected_sha256: str, tmp_path: Path
@@ -363,14 +355,14 @@ class CacheStore:
                 live += 1
             except OSError:
                 continue
-        counters = self._snapshot()
+        hits, misses, bytes_served = self._snapshot()
         return {
             "status": "ok",
             "entries": live,
             "bytes": total,
-            "hits": counters["hits"],
-            "misses": counters["misses"],
-            "bytes_served": counters["bytes_served"],
+            "hits": hits,
+            "misses": misses,
+            "bytes_served": bytes_served,
         }
 
 

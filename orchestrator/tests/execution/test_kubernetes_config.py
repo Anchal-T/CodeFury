@@ -122,3 +122,57 @@ def test_quantity_parsers() -> None:
         parse_cpu_millicores("fast")
     with pytest.raises(ValueError):
         parse_memory_bytes("12Parsecs")
+
+
+def _deploy_docs(name: str) -> list[dict]:
+    deploy_dir = Path(__file__).resolve().parents[3] / "deploy" / "kubernetes"
+    return [doc for doc in yaml.safe_load_all((deploy_dir / name).read_text()) if doc]
+
+
+def test_cache_deployment_matches_runtime_config_defaults() -> None:
+    """Pin the constants shared by config defaults and the cache manifests.
+
+    The DaemonSet, NetworkPolicies, and RBAC cannot read Python config, so
+    this contract test is what fails when one side changes without the other.
+    """
+    from orchestrator.config_models import KubernetesRuntimeConfig
+
+    defaults = KubernetesRuntimeConfig()
+    (daemonset,) = [
+        doc for doc in _deploy_docs("git-cache-daemonset.yaml")
+        if doc["kind"] == "DaemonSet"
+    ]
+    pod_spec = daemonset["spec"]["template"]["spec"]
+    (container,) = pod_spec["containers"]
+    assert container["ports"][0]["containerPort"] == defaults.cache_port
+    assert (
+        container["readinessProbe"]["httpGet"]["port"] == defaults.cache_port
+    )
+    env = {entry["name"]: entry for entry in container["env"]}
+    secret_ref = env["CODEFURY_CACHE_TOKEN"]["valueFrom"]["secretKeyRef"]
+    assert secret_ref["name"] == defaults.cache_secret_name
+    (cache_volume,) = [
+        volume for volume in pod_spec["volumes"] if "emptyDir" in volume
+    ]
+    app_limit = int(env["CODEFURY_CACHE_MAX_BYTES"]["value"])
+    assert app_limit <= parse_memory_bytes(cache_volume["emptyDir"]["sizeLimit"])
+
+    roles = [
+        doc for doc in _deploy_docs("rbac.yaml") if doc["kind"] == "Role"
+    ]
+    resource_names = [
+        name
+        for role in roles
+        for rule in role["rules"]
+        for name in rule.get("resourceNames", [])
+    ]
+    assert defaults.cache_secret_name in resource_names
+
+    policy_ports = {
+        port["port"]
+        for policy in _deploy_docs("networkpolicy.yaml")
+        for direction in ("egress", "ingress")
+        for rule in policy["spec"].get(direction, [])
+        for port in rule.get("ports", [])
+    }
+    assert defaults.cache_port in policy_ports

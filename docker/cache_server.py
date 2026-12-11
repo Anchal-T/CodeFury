@@ -2,37 +2,25 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import sys
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any
 from urllib.parse import urlparse
 
 from cache_store import (
+    DEFAULT_CACHE_PORT,
     CacheStore,
     _env_port,
     _sweep_tmp,
+    hash_stream,
 )
 
-DEFAULT_CACHE_PORT = 8080
 _CHUNK_SIZE = 256 * 1024
-_HASH_CHUNK_SIZE = 1024 * 1024
 _USAGE = "usage: cache_server.py [serve | publish <tmp_path> <key> <sha> <expected_sha256>]"
-
-
-def _hash_and_rewind(stream: BinaryIO) -> str | None:
-    digest = hashlib.sha256()
-    try:
-        while chunk := stream.read(_HASH_CHUNK_SIZE):
-            digest.update(chunk)
-        stream.seek(0)
-    except OSError:
-        return None
-    return digest.hexdigest()
 
 
 class CacheRequestHandler(BaseHTTPRequestHandler):
@@ -101,10 +89,18 @@ class CacheRequestHandler(BaseHTTPRequestHandler):
         except OSError:
             self._send_json(500, {"error": "internal error"})
             return
+        self._serve_entry(store, entry, fd)
+
+    def _serve_entry(self, store: CacheStore, entry: Path, fd: int) -> None:
         try:
             with os.fdopen(fd, "rb") as stream:
                 size = os.fstat(stream.fileno()).st_size
-                digest = _hash_and_rewind(stream)
+                try:
+                    digest = hash_stream(stream)
+                    stream.seek(0)
+                except OSError:
+                    self._send_json(500, {"error": "internal error"})
+                    return
                 try:
                     os.utime(entry, None)
                 except OSError:
@@ -113,8 +109,7 @@ class CacheRequestHandler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Length", str(size))
-                if digest:
-                    self.send_header("X-Content-Sha256", digest)
+                self.send_header("X-Content-Sha256", digest)
                 self.end_headers()
                 while chunk := stream.read(_CHUNK_SIZE):
                     self.wfile.write(chunk)
