@@ -95,7 +95,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/kubernetes_job.py` — Job ensure (create-or-verify-identity incl. live spec-hash) and ownership-checked lifecycle over the kubectl client.
 - `orchestrator/orchestrator/execution/kubernetes_runtime.py` — KubernetesRuntime WorkerRuntime implementation: one sleep-sentinel Job Pod per execution, node-local cache stage/populate with direct-transfer fallback, supervisor exec, result/bundle copy-out, verified cleanup.
 - `orchestrator/orchestrator/execution/kubernetes_cache.py` — node-cache staging collaborator for the runtime: same-node cache discovery, per-repo token derivation, digest-verified fetch stage, and best-effort populate.
-- `orchestrator/orchestrator/execution/kubernetes_recovery.py` — startup reconciliation of owned Jobs against durable execution records, plus the shared pod-wait helpers the runtime delegates to.
+- `orchestrator/orchestrator/execution/kubernetes_recovery.py` — startup reconciliation of owned Jobs against durable execution records, plus shared pod-wait helpers and verified session pinning/teardown delegated by the runtime.
+- `orchestrator/orchestrator/execution/kubernetes_session.py` — mutable per-execution session state (job/pod identity pins, artifact dir) shared between the runtime and recovery lifecycle code.
 - `deploy/kubernetes/namespace.yaml` — codefury-workers namespace for execution resources.
 - `deploy/kubernetes/rbac.yaml` — controller ServiceAccount with namespace-scoped Job/Pod management plus named-secret read for the cache token; permissionless worker and git-cache ServiceAccounts.
 - `deploy/kubernetes/networkpolicy.yaml` — deny-by-default ingress/egress NetworkPolicies for the worker namespace (DNS egress only).

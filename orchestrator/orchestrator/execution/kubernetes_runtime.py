@@ -18,7 +18,6 @@ import tempfile
 import time
 from collections.abc import Callable, Sequence
 from typing import Any
-from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -31,7 +30,6 @@ from orchestrator.execution.kubernetes_client import (
     KubectlClient,
     KubernetesError,
     KubernetesTimeoutError,
-    OwnershipConflictError,
     stderr_detail,
 )
 from orchestrator.execution.kubernetes_cache import CacheEndpoint, NodeCacheStager
@@ -45,10 +43,8 @@ from orchestrator.execution.kubernetes_manifests import (
     job_name_for,
     safe_label_value,
 )
-from orchestrator.execution.kubernetes_recovery import (
-    KubernetesRecovery,
-    verify_owned_labels,
-)
+from orchestrator.execution.kubernetes_recovery import KubernetesRecovery
+from orchestrator.execution.kubernetes_session import KubernetesSession
 from orchestrator.execution.runner import Runner, RunnerResult
 from orchestrator.execution.runtime import RuntimeReconciliation, RuntimeResult
 from orchestrator.execution.tests_runner import TestResult
@@ -67,19 +63,7 @@ _FULL_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 
 
 
-@dataclass
-class _KubernetesSession:
-    job_name: str
-    namespace: str
-    execution_id: str
-    service_id: str | None
-    labels: dict[str, str]
-    artifact_dir: Path
-    temp_dir: tempfile.TemporaryDirectory[str]
-    job_uid: str = ""
-    pod_name: str = ""
-    pod_uid: str = ""
-    cleaned: bool = False
+
 
 
 class KubernetesRuntime:
@@ -131,13 +115,13 @@ class KubernetesRuntime:
         labels, annotations = self._identity_labels(
             request, service_id, execution_component
         )
-        session: _KubernetesSession | None = None
+        session: KubernetesSession | None = None
         try:
             manifest = self._build_job_manifest(
                 request, job_name, labels, annotations
             )
             job, _created = self._jobs.ensure_job(manifest)
-            session = _KubernetesSession(
+            session = KubernetesSession(
                 job_name=job_name,
                 namespace=self.config.namespace or "",
                 execution_id=execution_component,
@@ -169,7 +153,7 @@ class KubernetesRuntime:
             self._stage_direct(session, request, repo_root, discovered)
             return session
         except Exception:
-            self._cleanup_failed_prepare(
+            self._recovery.cleanup_failed_prepare(
                 session, job_name, service_id, execution_component, on_cleanup_failed
             )
             temp_dir.cleanup()
@@ -178,14 +162,14 @@ class KubernetesRuntime:
     def run(
         self, session: object, request: ExecutionRequest, *, runner: Runner
     ) -> RuntimeResult:
-        if not isinstance(session, _KubernetesSession):
+        if not isinstance(session, KubernetesSession):
             raise TypeError("KubernetesRuntime requires a Kubernetes session")
         build_args = getattr(runner, "build_args", None)
         if not callable(build_args):
             raise KubernetesError(
                 "Kubernetes runtime requires a command-based runner with build_args()"
             )
-        pod = self._pinned_pod(session)
+        pod = self._recovery.pin_worker_pod(session)
         session.pod_name = pod
         payload = json.dumps(
             {
@@ -224,37 +208,8 @@ class KubernetesRuntime:
             )
         return self._collect(session, pod)
 
-    def _pinned_pod(self, session: _KubernetesSession) -> str:
-        """Return the prepared Pod only if its UID still matches the pin."""
-        if not session.pod_name:
-            name = self._recovery.fresh_worker_pod(session.job_name)
-            session.pod_name = name
-            obj = self._client.get("pod", name)
-            session.pod_uid = str((obj or {}).get("metadata", {}).get("uid") or "")
-            return name
-        pod = self._client.get("pod", session.pod_name)
-        if pod is None:
-            raise KubernetesError(
-                f"pinned worker Pod {session.pod_name} disappeared before completion"
-            )
-        uid = str((pod.get("metadata") or {}).get("uid") or "")
-        if session.pod_uid and uid != session.pod_uid:
-            raise KubernetesError(
-                f"worker Pod {session.pod_name} identity changed "
-                f"(UID {uid} != pinned {session.pod_uid}); refusing to "
-                "execute or collect from a replacement Pod"
-            )
-        if not session.pod_uid:
-            session.pod_uid = uid
-        phase = str((pod.get("status") or {}).get("phase") or "")
-        if phase != "Running":
-            raise KubernetesError(
-                f"pinned worker Pod {session.pod_name} is not Running (phase={phase or 'unknown'})"
-            )
-        return session.pod_name
-
-    def _collect(self, session: _KubernetesSession, pod: str) -> RuntimeResult:
-        self._pinned_pod(session)
+    def _collect(self, session: KubernetesSession, pod: str) -> RuntimeResult:
+        self._recovery.pin_worker_pod(session)
         result_path = session.artifact_dir / "result.json"
         self._client.cp_from_pod(
             pod, "/tmp/codefury-result.json", result_path, timeout_s=120
@@ -289,39 +244,18 @@ class KubernetesRuntime:
             blocked_marker=blocked_marker,
         )
 
-    def terminate(self, session: object) -> None:
-        if not isinstance(session, _KubernetesSession):
-            return
-        job = self._jobs.get_job(session.job_name)
-        if job is not None:
-            verify_owned_labels(
-                job, service_id=session.service_id, execution_id=session.execution_id
-            )
-            uid = self._jobs.job_uid(job) or session.job_uid
-            if not uid:
-                raise OwnershipConflictError(
-                    f"Job {session.job_name} has no UID to verify before deletion"
-                )
-            self._jobs.delete_job(session.job_name, uid=uid)
-            session.job_uid = uid
-        self._recovery.wait_pods_gone(session.job_name)
-
-    def cleanup(self, session: object) -> None:
-        if not isinstance(session, _KubernetesSession) or session.cleaned:
-            return
-        try:
-            self.terminate(session)
-        except Exception as exc:
-            raise KubernetesError(
-                f"Kubernetes cleanup incomplete for {session.job_name}: {exc}"
-            ) from exc
-        session.temp_dir.cleanup()
-        session.cleaned = True
-
     def reconcile(
         self, executions: Sequence[object], *, service_id: str
     ) -> RuntimeReconciliation:
         return self._recovery.reconcile(executions, service_id=service_id)
+
+    def terminate(self, session: object) -> None:
+        if isinstance(session, KubernetesSession):
+            self._recovery.terminate_session(session)
+
+    def cleanup(self, session: object) -> None:
+        if isinstance(session, KubernetesSession) and not session.cleaned:
+            self._recovery.cleanup_session(session)
 
     def _build_job_manifest(
         self,
@@ -388,7 +322,7 @@ class KubernetesRuntime:
 
     def _stage_direct(
         self,
-        session: _KubernetesSession,
+        session: KubernetesSession,
         request: ExecutionRequest,
         repo_root: Path,
         discovered: CacheEndpoint | None,
@@ -431,37 +365,3 @@ class KubernetesRuntime:
                 f"exec {' '.join(argv[:2])} failed in pod {pod} "
                 f"(exit {result.returncode}): {detail}"
             )
-
-    def _cleanup_failed_prepare(
-        self,
-        session: _KubernetesSession | None,
-        job_name: str,
-        service_id: str | None,
-        execution_component: str,
-        on_cleanup_failed: Callable[[], None] | None,
-    ) -> None:
-        try:
-            if session is not None:
-                self.cleanup(session)
-                return
-            job = self._jobs.get_job(job_name)
-            if job is not None:
-                if service_id is None:
-                    raise OwnershipConflictError(
-                        "cannot verify ownership of partially prepared Job "
-                        "without service_id"
-                    )
-                verify_owned_labels(
-                    job, service_id=service_id, execution_id=execution_component
-                )
-                failed_uid = self._jobs.job_uid(job)
-                if not failed_uid:
-                    raise OwnershipConflictError(
-                        f"Job {job_name} has no UID to verify before deletion"
-                    )
-                self._jobs.delete_job(job_name, uid=failed_uid)
-                self._recovery.wait_pods_gone(job_name)
-        except Exception:
-            logger.exception("failed to clean up partially prepared Kubernetes Job")
-            if on_cleanup_failed is not None:
-                on_cleanup_failed()

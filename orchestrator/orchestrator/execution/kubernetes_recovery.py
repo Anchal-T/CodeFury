@@ -1,16 +1,18 @@
-"""Startup reconciliation for Kubernetes-owned execution resources.
+"""Startup reconciliation and session lifecycle for Kubernetes executions.
 
 Discovers Jobs owned by this Worker Service, verifies them against
 durable execution records (labels + UID), and deletes only verified
 Jobs. Anything unverifiable is reported as a cleanup error so the
 record stays cleanup-pending and fenced from retry. Also owns the
-shared pod-wait helpers the runtime delegates to.
+shared pod-wait helpers and the verified teardown/pinning of live
+sessions that the runtime delegates to.
 """
 
 from __future__ import annotations
 
+import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from orchestrator.execution.kubernetes_client import (
@@ -20,11 +22,14 @@ from orchestrator.execution.kubernetes_client import (
     OwnershipConflictError,
 )
 from orchestrator.execution.kubernetes_job import KubernetesJobManager
+from orchestrator.execution.kubernetes_session import KubernetesSession
 from orchestrator.execution.kubernetes_manifests import (
     job_name_for,
     safe_label_value,
 )
 from orchestrator.execution.runtime import RuntimeReconciliation
+
+logger = logging.getLogger(__name__)
 
 
 def verify_owned_labels(
@@ -176,6 +181,94 @@ class KubernetesRecovery:
         if container_name:
             return container_name
         return job_name_for(service_id, str(getattr(execution, "execution_id")))
+
+    def pin_worker_pod(self, session: KubernetesSession) -> str:
+        """Return the prepared Pod only if its UID still matches the pin."""
+        if not session.pod_name:
+            name = self._recovery.fresh_worker_pod(session.job_name)
+            session.pod_name = name
+            obj = self._client.get("pod", name)
+            session.pod_uid = str((obj or {}).get("metadata", {}).get("uid") or "")
+            return name
+        pod = self._client.get("pod", session.pod_name)
+        if pod is None:
+            raise KubernetesError(
+                f"pinned worker Pod {session.pod_name} disappeared before completion"
+            )
+        uid = str((pod.get("metadata") or {}).get("uid") or "")
+        if session.pod_uid and uid != session.pod_uid:
+            raise KubernetesError(
+                f"worker Pod {session.pod_name} identity changed "
+                f"(UID {uid} != pinned {session.pod_uid}); refusing to "
+                "execute or collect from a replacement Pod"
+            )
+        if not session.pod_uid:
+            session.pod_uid = uid
+        phase = str((pod.get("status") or {}).get("phase") or "")
+        if phase != "Running":
+            raise KubernetesError(
+                f"pinned worker Pod {session.pod_name} is not Running (phase={phase or 'unknown'})"
+            )
+        return session.pod_name
+
+    def terminate_session(self, session: KubernetesSession) -> None:
+        job = self._jobs.get_job(session.job_name)
+        if job is not None:
+            verify_owned_labels(
+                job, service_id=session.service_id, execution_id=session.execution_id
+            )
+            uid = self._jobs.job_uid(job) or session.job_uid
+            if not uid:
+                raise OwnershipConflictError(
+                    f"Job {session.job_name} has no UID to verify before deletion"
+                )
+            self._jobs.delete_job(session.job_name, uid=uid)
+            session.job_uid = uid
+        self.wait_pods_gone(session.job_name)
+
+    def cleanup_session(self, session: KubernetesSession) -> None:
+        try:
+            self.terminate_session(session)
+        except Exception as exc:
+            raise KubernetesError(
+                f"Kubernetes cleanup incomplete for {session.job_name}: {exc}"
+            ) from exc
+        session.temp_dir.cleanup()
+        session.cleaned = True
+
+    def cleanup_failed_prepare(
+        self,
+        session: KubernetesSession | None,
+        job_name: str,
+        service_id: str | None,
+        execution_component: str,
+        on_cleanup_failed: Callable[[], None] | None,
+    ) -> None:
+        try:
+            if session is not None:
+                self.cleanup_session(session)
+                return
+            job = self._jobs.get_job(job_name)
+            if job is not None:
+                if service_id is None:
+                    raise OwnershipConflictError(
+                        "cannot verify ownership of partially prepared Job "
+                        "without service_id"
+                    )
+                verify_owned_labels(
+                    job, service_id=service_id, execution_id=execution_component
+                )
+                failed_uid = self._jobs.job_uid(job)
+                if not failed_uid:
+                    raise OwnershipConflictError(
+                        f"Job {job_name} has no UID to verify before deletion"
+                    )
+                self._jobs.delete_job(job_name, uid=failed_uid)
+                self.wait_pods_gone(job_name)
+        except Exception:
+            logger.exception("failed to clean up partially prepared Kubernetes Job")
+            if on_cleanup_failed is not None:
+                on_cleanup_failed()
 
     def wait_for_worker_pod(self, job_name: str, *, timeout_s: float = 120.0) -> str:
         """Poll until the Job's worker Pod is Running; fail fast on Failed."""

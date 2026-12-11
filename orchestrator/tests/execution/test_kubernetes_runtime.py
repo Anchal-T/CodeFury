@@ -19,10 +19,8 @@ from orchestrator.execution.kubernetes_client import (
 )
 from orchestrator.execution.kubernetes_cache import repo_cache_key as _repo_cache_key
 from orchestrator.execution.kubernetes_manifests import job_name_for, safe_label_value
-from orchestrator.execution.kubernetes_runtime import (
-    KubernetesRuntime,
-    _KubernetesSession,
-)
+from orchestrator.execution.kubernetes_runtime import KubernetesRuntime
+from orchestrator.execution.kubernetes_session import KubernetesSession as _KubernetesSession
 from orchestrator.execution.process_runtime import ProcessRuntime
 from orchestrator.execution.runner import RunnerResult
 from orchestrator.execution.runtime_factory import build_runtime
