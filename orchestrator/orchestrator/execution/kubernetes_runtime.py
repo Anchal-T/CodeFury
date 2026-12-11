@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import re
@@ -444,22 +445,27 @@ class KubernetesRuntime:
     ) -> tuple[bool, tuple[str, str] | None]:
         if not self.config.cache_enabled:
             return False, discovered
+        token_copied = False
         try:
             if discovered is None:
                 discovered = self._discover_cache_pod(session)
             if discovered is None:
                 return False, None
-            token = self._cache_token()
-            if token is None:
+            shared_token = self._cache_token()
+            if shared_token is None:
                 return False, discovered
             _cache_pod_name, url = discovered
             key = _repo_cache_key(request.repo_id)
+            derived = hmac.new(
+                shared_token.encode("utf-8"), key.encode("utf-8"), hashlib.sha256
+            ).hexdigest()
             token_file = session.artifact_dir / "cache-token"
-            token_file.write_text(token, encoding="utf-8")
+            token_file.write_text(derived, encoding="utf-8")
             try:
                 self._client.cp_to_pod(
                     session.pod_name, token_file, "/tmp/.cache-token", timeout_s=30
                 )
+                token_copied = True
                 result = self._client.exec(
                     session.pod_name,
                     [
@@ -477,6 +483,15 @@ class KubernetesRuntime:
                 )
             finally:
                 token_file.unlink(missing_ok=True)
+                if token_copied:
+                    try:
+                        self._client.exec(
+                            session.pod_name,
+                            ["rm", "-f", "/tmp/.cache-token"],
+                            timeout_s=30,
+                        )
+                    except Exception:
+                        pass
             return result.returncode == 0, discovered
         except Exception:
             logger.debug(
@@ -496,8 +511,6 @@ class KubernetesRuntime:
         if not self.config.cache_enabled:
             return
         try:
-            if discovered is None:
-                discovered = self._discover_cache_pod(session)
             if discovered is None:
                 return
             cache_pod_name, _url = discovered

@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX dev hosts
+    fcntl = None  # type: ignore[assignment]
 import hmac
+import time
 import json
 import os
 import re
@@ -27,10 +32,6 @@ _KEY_RE = re.compile(r"[0-9a-fA-F]{32}")
 _SHA_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
 _USAGE = "usage: cache_server.py [serve | publish <tmp_path> <key> <sha> <expected_sha256>]"
-
-
-class CacheCapacityError(ValueError):
-    """A validated entry does not fit in the cache even after eviction."""
 
 
 def validate_key(key: str) -> str:
@@ -59,10 +60,6 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _sidecar_path(entry: Path) -> Path:
-    return entry.parent / (entry.name + ".sha256")
-
-
 def _completed_entries(cache_dir: Path) -> list[Path]:
     if not cache_dir.is_dir():
         return []
@@ -81,10 +78,47 @@ def _completed_entries(cache_dir: Path) -> list[Path]:
     return sorted(entries, key=lambda p: (mtime(p), str(p)))
 
 
-def _evict_to_fit(cache_dir: Path, max_bytes: int, incoming: int, keep_key: str, keep_sha: str) -> None:
-    keep_name = f"{keep_sha}.bundle"
-    candidates: list[tuple[Path, int]] = []
+def _tmp_bytes(cache_dir: Path, exclude: Path | None) -> int:
+    tmp_dir = cache_dir / ".tmp"
+    if not tmp_dir.is_dir():
+        return 0
     total = 0
+    for child in tmp_dir.iterdir():
+        if child == exclude or not child.is_file():
+            continue
+        try:
+            total += child.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _sweep_stale_tmp(cache_dir: Path, *, max_age_s: float = 3600.0) -> None:
+    tmp_dir = cache_dir / ".tmp"
+    if not tmp_dir.is_dir():
+        return
+    cutoff = time.time() - max_age_s
+    for child in tmp_dir.iterdir():
+        try:
+            if child.is_file() and child.stat().st_mtime < cutoff:
+                child.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+def _evict_to_fit(
+    cache_dir: Path,
+    max_bytes: int,
+    incoming: int,
+    keep_key: str,
+    keep_sha: str,
+    *,
+    exclude: Path | None = None,
+) -> None:
+    keep_name = f"{keep_sha}.bundle"
+    _sweep_stale_tmp(cache_dir)
+    candidates: list[tuple[Path, int]] = []
+    total = _tmp_bytes(cache_dir, exclude)
     for entry in _completed_entries(cache_dir):
         if entry.parent.name == keep_key and entry.name == keep_name:
             continue
@@ -102,11 +136,6 @@ def _evict_to_fit(cache_dir: Path, max_bytes: int, incoming: int, keep_key: str,
         except FileNotFoundError:
             pass
         total -= victim_size
-        try:
-            _sidecar_path(victim).unlink()
-        except FileNotFoundError:
-            pass
-
 
 def _run_bundle_verify(
     source: Path, cwd: Path | None = None
@@ -156,23 +185,34 @@ def publish_bundle(
     expected_sha256: str,
     tmp_path: Path,
 ) -> int:
-    """Publish a staged bundle; the staged file is always consumed or removed."""
-    try:
-        return _publish_bundle_inner(
-            cache_dir,
-            max_bytes,
-            key=key,
-            sha=sha,
-            expected_sha256=expected_sha256,
-            tmp_path=tmp_path,
-        )
-    except BaseException:
-        try:
-            Path(tmp_path).unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    """Publish a staged bundle under an inter-process lock.
 
+    The staged file is always consumed (moved) on success or removed
+    on failure, so interrupted publishes never leak staging bytes.
+    """
+    root = Path(cache_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    lock_stream = (root / ".publish.lock").open("a+")
+    try:
+        if fcntl is not None:
+            fcntl.flock(lock_stream, fcntl.LOCK_EX)
+        try:
+            return _publish_bundle_inner(
+                cache_dir,
+                max_bytes,
+                key=key,
+                sha=sha,
+                expected_sha256=expected_sha256,
+                tmp_path=tmp_path,
+            )
+        except BaseException:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    finally:
+        lock_stream.close()
 
 def _publish_bundle_inner(
     cache_dir: Path,
@@ -198,29 +238,11 @@ def _publish_bundle_inner(
     _verify_git_bundle(source, root)
     size = source.stat().st_size
     if size > max_bytes:
-        raise CacheCapacityError("entry exceeds cache capacity")
+        raise ValueError("entry exceeds cache capacity")
     final = root / normalized_key / f"{normalized_sha}.bundle"
-    _evict_to_fit(root, max_bytes, size, normalized_key, normalized_sha)
+    _evict_to_fit(root, max_bytes, size, normalized_key, normalized_sha, exclude=source)
     final.parent.mkdir(parents=True, exist_ok=True)
-    sidecar = _sidecar_path(final)
-    sidecar_tmp: Path | None = None
-    try:
-        fd, sidecar_tmp_name = tempfile.mkstemp(
-            prefix=f".{final.name}.", suffix=".tmp", dir=final.parent
-        )
-        sidecar_tmp = Path(sidecar_tmp_name)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(f"{expected}\n")
-        os.replace(source, final)
-        os.replace(sidecar_tmp, sidecar)
-        sidecar_tmp = None
-    except BaseException:
-        if sidecar_tmp is not None:
-            try:
-                sidecar_tmp.unlink()
-            except OSError:
-                pass
-        raise
+    os.replace(source, final)
     os.utime(final, None)
     return size
 
@@ -273,7 +295,7 @@ class CacheStore:
         (self.cache_dir / ".tmp").mkdir(parents=True, exist_ok=True)
         self.max_bytes = int(max_bytes)
         self.token = token or None
-        self._counters: dict[str, int] = {"hits": 0, "misses": 0}
+        self._counters: dict[str, int] = {"hits": 0, "misses": 0, "bytes_served": 0}
         self._counter_lock = threading.Lock()
         self._publish_lock = threading.Lock()
 
@@ -281,17 +303,14 @@ class CacheStore:
     def from_env(cls) -> CacheStore:
         return cls(_env_cache_dir(), _env_max_bytes(), _env_token())
 
-    @property
-    def counters(self) -> dict[str, int]:
-        return self._snapshot()
-
     def _snapshot(self) -> dict[str, int]:
         with self._counter_lock:
             return dict(self._counters)
 
-    def record_hit(self) -> None:
+    def record_hit(self, size: int = 0) -> None:
         with self._counter_lock:
             self._counters["hits"] += 1
+            self._counters["bytes_served"] += size
 
     def record_miss(self) -> None:
         with self._counter_lock:
@@ -325,22 +344,19 @@ class CacheStore:
         self.record_miss()
         return None
 
-    def sidecar_digest(self, entry_path: Path) -> str | None:
-        try:
-            text = _sidecar_path(Path(entry_path)).read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeDecodeError):
-            return None
-        parts = text.split()
-        if not parts:
-            return None
-        digest = parts[0].lower()
-        return digest if _SHA256_RE.fullmatch(digest) else None
-
-    def is_authorized(self, candidate: str | None) -> bool:
+    def is_authorized(self, candidate: str | None, key: str = "") -> bool:
+        """Accept the shared token or its per-repository derived token."""
         if not self.token or candidate is None:
             return False
-        return hmac.compare_digest(
+        if hmac.compare_digest(
             candidate.encode("utf-8"), self.token.encode("utf-8")
+        ):
+            return True
+        derived = hmac.new(
+            self.token.encode("utf-8"), key.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(
+            candidate.encode("utf-8"), derived.encode("utf-8")
         )
 
     def health(self) -> dict[str, Any]:
@@ -360,6 +376,7 @@ class CacheStore:
             "bytes": total,
             "hits": counters["hits"],
             "misses": counters["misses"],
+            "bytes_served": counters["bytes_served"],
         }
 
 
@@ -397,14 +414,14 @@ class CacheRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return
 
-    def _is_authorized(self, store: CacheStore) -> bool:
-        candidates: list[str] = []
+    def _is_authorized(self, store: CacheStore, key: str) -> bool:
         authorization = self.headers.get("Authorization")
-        if authorization:
-            parts = authorization.split(None, 1)
-            if len(parts) == 2 and parts[0].lower() == "bearer":
-                candidates.append(parts[1].strip())
-        return any(store.is_authorized(candidate) for candidate in candidates)
+        if not authorization:
+            return False
+        parts = authorization.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return False
+        return store.is_authorized(parts[1].strip(), key)
 
     def do_GET(self) -> None:
         store = self._store()
@@ -423,7 +440,7 @@ class CacheRequestHandler(BaseHTTPRequestHandler):
         if not store.token:
             self._send_json(503, {"error": "cache token not configured"})
             return
-        if not self._is_authorized(store):
+        if not self._is_authorized(store, raw_key):
             self._send_json(401, {"error": "unauthorized"})
             return
         try:
@@ -443,14 +460,12 @@ class CacheRequestHandler(BaseHTTPRequestHandler):
         try:
             with os.fdopen(fd, "rb") as stream:
                 size = os.fstat(stream.fileno()).st_size
-                digest = store.sidecar_digest(entry)
-                if digest is None:
-                    digest = _hash_and_rewind(stream)
+                digest = _hash_and_rewind(stream)
                 try:
                     os.utime(entry, None)
                 except OSError:
                     pass
-                store.record_hit()
+                store.record_hit(size)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Length", str(size))
@@ -537,9 +552,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_sha256=expected,
                 tmp_path=Path(tmp_path),
             )
-        except CacheCapacityError as exc:
-            print(str(exc), file=sys.stderr)
-            return 3
         except (OSError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 2

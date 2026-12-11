@@ -190,3 +190,48 @@ def test_store_creates_staging_dir(tmp_path: Path) -> None:
     store = cache_server.CacheStore(cache_dir=tmp_path / "cache", token="t")
     assert (tmp_path / "cache" / ".tmp").is_dir()
     assert store.health()["entries"] == 0
+
+
+def test_publish_failure_removes_staged_tmp(
+    tmp_path: Path, bundle_path: tuple[Path, str]
+) -> None:
+    bundle, sha = bundle_path
+    store = cache_server.CacheStore(cache_dir=tmp_path / "cache", token="t")
+    staged = _copy_of(bundle, tmp_path)
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        store.publish(key=_KEY, sha=sha, expected_sha256="0" * 64, tmp_path=staged)
+    assert not staged.exists()
+
+
+def test_per_repo_derived_token_isolates_keys(
+    tmp_path: Path, bundle_path: tuple[Path, str]
+) -> None:
+    import hmac as hmac_module
+
+    bundle, sha = bundle_path
+    store = cache_server.CacheStore(cache_dir=tmp_path / "cache", token="shared-secret")
+    store.publish(
+        key=_KEY, sha=sha, expected_sha256=_digest(bundle),
+        tmp_path=_copy_of(bundle, tmp_path),
+    )
+    derived = hmac_module.new(b"shared-secret", _KEY.encode(), hashlib.sha256).hexdigest()
+    assert store.is_authorized(derived, _KEY) is True
+    assert store.is_authorized(derived, "cd" * 16) is False
+    assert store.is_authorized("shared-secret", "cd" * 16) is True
+
+
+def test_stale_tmp_swept_on_publish(tmp_path: Path, bundle_path: tuple[Path, str]) -> None:
+    import os
+    import time
+
+    bundle, sha = bundle_path
+    store = cache_server.CacheStore(cache_dir=tmp_path / "cache", token="t")
+    stale = tmp_path / "cache" / ".tmp" / "stale.bundle"
+    stale.write_bytes(b"stale")
+    old = time.time() - 7200
+    os.utime(stale, (old, old))
+    store.publish(
+        key=_KEY, sha=sha, expected_sha256=_digest(bundle),
+        tmp_path=_copy_of(bundle, tmp_path),
+    )
+    assert not stale.exists()
