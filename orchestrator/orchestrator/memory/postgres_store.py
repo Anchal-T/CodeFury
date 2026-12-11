@@ -212,6 +212,9 @@ class PostgresStateStore:
     ) -> bool:
         return self._attempts.complete_attempt(lease, report, task_status)
 
+    def publication_guard(self, report: Report, attempt: int):
+        return self._attempts.publication_guard(report, attempt)
+
     def authoritative_report(self, task_id: str) -> Report | None:
         return self._attempts.authoritative_report(task_id)
 

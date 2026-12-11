@@ -83,6 +83,45 @@ through `CODEFURY_DATABASE_URL` (or `storage.postgres_dsn`). PostgreSQL schemas
 are created and migrated on startup. The Worker Service's `paths.execution_db`
 remains a node-local SQLite journal and is not moved to the coordinator database.
 
+## Repository authority (PostgreSQL control plane)
+
+Give the coordinator a dedicated integration checkout on a named branch
+(outside `orchestrator/` and `codefury/`) with Git 2.38+ and a commit identity.
+All coordinators for that project must see **the same Git refs**. A second
+independent clone is not shared authority. Only the control plane may write
+this checkout; do not mount it in workers or forward Git write credentials.
+Use separate OS/storage permissions and the isolated Docker/Kubernetes
+runtime for untrusted jobs. Local process execution is not a sandbox.
+
+The Worker Service returns a bundle, never a publication command. Import
+accepts only the expected worker scratch branch. The Manager and Domain
+Lead call the same in-process Repository Service for passing reviews:
+
+1. Lock the PostgreSQL task against new claims. Require the newest fence,
+   attempt number and exact stored completed report. Pre-fence reports
+   remain readable, but cannot authorize new distributed publication.
+2. Freeze the reviewed commit at
+   `refs/codefury/attempts/<sha256(task-id)>/<attempt>-<fence>`.
+   Repeating a pin cannot replace it, even on a retry.
+3. Prepare a merge from exact commit IDs without touching the checkout.
+   One Git ref transaction verifies the scratch and attempt tips and
+   conditionally updates the current branch and `refs/heads/codefury/project`.
+   Ancestor branches `refs/heads/codefury/{manager,domain,epic}/<sha256(id)>`
+   track the last project snapshot integrated for each persisted ancestor.
+   A changed tip rejects the transaction. Conflicts retain the attempt
+   ref for inspection and use the existing reconciliation path.
+
+This is local publication, not a network push, distributed merge queue or
+pre-merge integration test gate. Do not edit the integration checkout during
+publication. Git refs, index/files and PostgreSQL are separate commits: if
+materialization is interrupted, inspect the checkout and reconcile its index
+with the committed HEAD before replay. SQLite retains single-coordinator
+merge behavior and does not claim distributed fencing.
+
+Run `python -m pytest -q tests/execution/test_repository_service.py
+tests/graph/test_dag_driver_outbox.py` with `TEST_POSTGRES_DSN` set to a
+disposable test database.
+
 ## Prepare the worker repository
 
 The Worker Service needs an independent clone of the trusted integration
@@ -249,7 +288,7 @@ python -m orchestrator manage \
 ```
 
 A successful test result and matching imported commit SHA are both required
-before the unchanged Manager can merge. Failed tests can still report a commit
+before the Manager can merge. Failed tests can still report a commit
 for review, but that report cannot pass the merge gate. Direct in-process
 `LocalExecutor` instances without an `ExecutionStore` retain their existing
 volatile behavior; the Worker Service entrypoint always supplies the durable

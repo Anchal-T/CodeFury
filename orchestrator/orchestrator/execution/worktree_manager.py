@@ -340,7 +340,7 @@ class WorktreeManager:
             [
                 "merge",
                 "--no-ff",
-                self.branch_name(worker_id),
+                expected_sha,
                 "-m",
                 f"merge(worker): {worker_id}",
             ],

@@ -334,6 +334,7 @@ def _run_pipeline_body(
             summary=_summarize(result),
             diff_ref=result.diff_ref,
             commit_sha=result.commit_sha,
+            fencing_token=getattr(attempt_lease, "fencing_token", None),
             tests_passed=result.state == "succeeded",
             tokens_used=tokens_used,
             blockers=blockers,

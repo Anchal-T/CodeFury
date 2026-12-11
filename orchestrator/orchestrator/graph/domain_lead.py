@@ -10,7 +10,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from orchestrator.contracts import CONFLICT_BLOCKER_PREFIX, Report, Task
+from orchestrator.execution.attempt_heartbeat import AttemptLeaseLostError
 from orchestrator.execution.merge_errors import MergeConflictError
+from orchestrator.execution.repository_service import RepositoryService
 from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.graph.merge_gate import require_reviewed_tip
 from orchestrator.memory.store import StateStore
@@ -92,7 +94,11 @@ def lead_review(
         report = require_reviewed_tip(report)
         if report.tests_passed and not report.blockers and report.commit_sha is not None:
             try:
-                worktrees.merge(recon.id, expected_sha=report.commit_sha)
+                RepositoryService(worktrees, store).publish(
+                    recon.id, report, (execution_attempts or {}).get(recon.id, 1)
+                )
+            except AttemptLeaseLostError:
+                raise  # Leave the active owner and its review untouched.
             except MergeConflictError as exc:
                 decision.escalated.append(recon.id)
                 conflict_files = ", ".join(exc.conflicted_files) or "unknown files"
@@ -100,19 +106,14 @@ def lead_review(
                     f"{CONFLICT_BLOCKER_PREFIX} for {recon.id}: reconciliation merge "
                     f"conflicted again: files: {conflict_files}"
                 )
-                _fail_if_known(store, recon.id)
             except RuntimeError as exc:
                 decision.escalated.append(recon.id)
                 decision.blockers.append(
                     f"reconciliation merge failed for {recon.id}: {exc}"
                 )
-                _fail_if_known(store, recon.id)
             else:
                 decision.merged_recons.append(recon.id)
-                if store.get_task(recon.id) is not None:
-                    store.set_task_status(recon.id, "done")
-            finally:
-                resolve(recon.id)
+            resolve(recon.id)
         else:
             decision.escalated.append(recon.id)
             joined = "; ".join(report.blockers) or "no report details"
