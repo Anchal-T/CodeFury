@@ -369,3 +369,26 @@ def test_pod_security_context_sets_fs_group_for_pvc_access() -> None:
     # whose root directory is root-owned by the provisioner.
     assert pod_spec["securityContext"]["fsGroup"] == 10001
     assert pod_spec["securityContext"]["runAsUser"] == 10001
+
+
+def test_effective_resource_limits_clamps_to_request_resources() -> None:
+    from orchestrator.execution.kubernetes_manifests import (
+        effective_resource_limits,
+    )
+
+    # Per-request caps below the configured limits win.
+    assert effective_resource_limits(
+        cpu_request="250m", cpu_limit="1", memory_request="256Mi",
+        memory_limit="1Gi", cpu_millicores=100, memory_bytes=128 * 1024**2,
+    ) == ("100m", "100m", str(128 * 1024**2), str(128 * 1024**2))
+    # Configured requests above the effective limit clamp down to it.
+    assert effective_resource_limits(
+        cpu_request="4", cpu_limit="1", memory_request="2Gi",
+        memory_limit="1Gi", cpu_millicores=None, memory_bytes=None,
+    ) == ("1000m", "1000m", str(1024**3), str(1024**3))
+
+
+def test_pod_security_context_fs_group_follows_worker_uid() -> None:
+    pod_spec = _pod_spec(_job_manifest(worker_uid=12345))
+    assert pod_spec["securityContext"]["fsGroup"] == 12345
+    assert pod_spec["securityContext"]["runAsUser"] == 12345

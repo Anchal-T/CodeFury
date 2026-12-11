@@ -71,7 +71,6 @@ def safe_label_value(value: str) -> str:
     return f"sha256-{digest}"
 
 
-
 def build_helper_pod_manifest(
     *,
     name: str,
@@ -126,7 +125,6 @@ def build_helper_pod_manifest(
             ],
         },
     }
-
 
 
 def canonicalize_quantities(spec: dict[str, Any]) -> dict[str, Any]:
@@ -309,8 +307,6 @@ def build_job_manifest(
             },
         },
     }
-
-
 
 
 def effective_resource_limits(

@@ -89,12 +89,12 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/dispatch_dispatcher.py` — claim-fenced outbox dispatcher: pinned-service identity verification, idempotent resubmission for lost acknowledgements, UNKNOWN retention, capacity RETRY_WAIT, and definitive-rejection release.
 - `orchestrator/orchestrator/execution/review_delivery.py` — shared Manager-review delivery to pinned Worker Services and pinned-remote resolution, used by both the executor and the dispatch dispatcher.
 - `orchestrator/orchestrator/execution/kubernetes_client.py` — bounded kubectl subprocess adapter (apply/get/list/delete with UID-verified deletion/exec/cp/wait) for one context and namespace.
-- `orchestrator/orchestrator/execution/kubernetes_manifests.py` — deterministic Job/PVC naming, identity labels, spec hashing, and hardened Job/PVC manifest builders.
+- `orchestrator/orchestrator/execution/kubernetes_manifests.py` — deterministic Job/PVC naming, identity labels, spec hashing, hardened Job/PVC and helper-Pod manifest builders, quantity canonicalization, and effective resource-limit clamping.
 - `orchestrator/orchestrator/execution/kubernetes_job.py` — Job/PVC ensure (create-or-verify-identity) and ownership-checked lifecycle over the kubectl client.
 - `orchestrator/orchestrator/execution/kubernetes_workspace.py` — per-execution PVC staging (bundle clone + exact-SHA verification via a deleted helper Pod) and output collection via a collector Pod.
 - `orchestrator/orchestrator/execution/kubernetes_artifacts.py` — collected result/bundle validation for Kubernetes Jobs.
 - `orchestrator/orchestrator/execution/kubernetes_runtime.py` — KubernetesRuntime WorkerRuntime implementation: deterministic Jobs, supervisor exec into the running pod, termination-guarded collection, verified cleanup.
-- `orchestrator/orchestrator/execution/kubernetes_recovery.py` — startup reconciliation of owned Jobs/helper Pods/PVCs against durable execution records.
+- `orchestrator/orchestrator/execution/kubernetes_recovery.py` — startup reconciliation of owned Jobs/helper Pods/PVCs against durable execution records, plus the shared pod-wait helpers the runtime delegates to.
 - `deploy/kubernetes/namespace.yaml` — codefury-workers namespace for execution resources.
 - `deploy/kubernetes/rbac.yaml` — controller ServiceAccount with namespace-scoped Job/Pod/PVC management plus read-only StorageClass access; worker ServiceAccount with no API permissions and token automount off.
 - `deploy/kubernetes/networkpolicy.yaml` — deny-by-default ingress/egress NetworkPolicies for the worker namespace (DNS egress only).

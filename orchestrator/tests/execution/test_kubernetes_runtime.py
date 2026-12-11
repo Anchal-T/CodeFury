@@ -311,3 +311,45 @@ def test_reconcile_pvc_without_job_is_cleaned() -> None:
     assert result.cleaned_execution_ids == frozenset({"exec-1"})
     assert result.cleanup_errors == {}
     assert client.get("PersistentVolumeClaim", pvc_name) is None
+
+
+def _seed_pod(client: FakeClient, job_name: str, pod_name: str, phase: str) -> None:
+    client.objects[("Pod", pod_name)] = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": pod_name,
+            "namespace": _NAMESPACE,
+            "uid": f"uid-{pod_name}",
+            "labels": {"job-name": job_name},
+        },
+        "status": {"phase": phase},
+    }
+
+
+def test_wait_for_worker_pod_returns_running_and_fails_fast_on_failed() -> None:
+    runtime, client, _workspace = _make_runtime()
+    _seed_pod(client, "job-1", "job-1-a", "Pending")
+    _seed_pod(client, "job-1", "job-1-b", "Running")
+    assert runtime._recovery.wait_for_worker_pod("job-1", timeout_s=5) == "job-1-b"
+    _seed_pod(client, "job-2", "job-2-a", "Failed")
+    with pytest.raises(KubernetesError, match="failed"):
+        runtime._recovery.wait_for_worker_pod("job-2", timeout_s=5)
+
+
+def test_wait_for_worker_pod_timeout() -> None:
+    runtime, _client, _workspace = _make_runtime()
+    with pytest.raises(KubernetesTimeoutError):
+        runtime._recovery.wait_for_worker_pod("job-missing", timeout_s=0.2)
+
+
+def test_fresh_worker_pod_requires_exactly_one_running() -> None:
+    runtime, client, _workspace = _make_runtime()
+    with pytest.raises(KubernetesError, match="exactly one"):
+        runtime._recovery.fresh_worker_pod("job-1")
+    _seed_pod(client, "job-1", "job-1-a", "Running")
+    _seed_pod(client, "job-1", "job-1-b", "Running")
+    with pytest.raises(KubernetesError, match="exactly one"):
+        runtime._recovery.fresh_worker_pod("job-1")
+    del client.objects[("Pod", "job-1-b")]
+    assert runtime._recovery.fresh_worker_pod("job-1") == "job-1-a"

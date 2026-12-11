@@ -255,9 +255,9 @@ class KubernetesRecovery:
         raise KubernetesTimeoutError(f"{kind} {name} did not disappear")
 
 
-    def wait_for_worker_pod(self, job_name: str) -> str:
+    def wait_for_worker_pod(self, job_name: str, *, timeout_s: float = 120.0) -> str:
         """Poll until the Job's worker Pod is Running; fail fast on Failed."""
-        deadline = time.monotonic() + 120.0
+        deadline = time.monotonic() + timeout_s
         interval = self._poll_interval_s
         while time.monotonic() < deadline:
             for pod in self._jobs.list_job_pods(job_name):
