@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from orchestrator import telemetry
 from orchestrator.config_models import CriticConfig
 from orchestrator.contracts import Report, Task
 from orchestrator.execution.executor import ExecutionOutcomeUnknownError
@@ -156,6 +157,7 @@ class DependencyScheduleDriver:
         result = self._scheduler.record_unknown(task.id, attempt)
         if not result.accepted:
             return result
+        telemetry.unknown()
         self._blockers.append(f"worker {task.id} attempt {attempt} outcome unknown")
         self._store.set_task_status(task.id, "failed")
         self._fail_newly_blocked(result)
@@ -168,17 +170,18 @@ class DependencyScheduleDriver:
         if self._has_durable_completion(task.id, attempt):
             return CompletionResult(accepted=False)
         self._reports.append(report)
-        outcome = review_single_report(
-            task=task,
-            report=report,
-            attempt=attempt,
-            worktrees=self._worktrees,
-            retry_policy=self._retry_policy,
-            store=self._store,
-            runlog=self._runlog,
-            critic=self._critic,
-            review_resolver=self._review_resolver,
-        )
+        with telemetry.span("manager.review", task_id=task.id, attempt=attempt):
+            outcome = review_single_report(
+                task=task,
+                report=report,
+                attempt=attempt,
+                worktrees=self._worktrees,
+                retry_policy=self._retry_policy,
+                store=self._store,
+                runlog=self._runlog,
+                critic=self._critic,
+                review_resolver=self._review_resolver,
+            )
         if outcome.status == "merged":
             result = self._scheduler.record_merged(task.id, attempt)
             self._store.record_completion_event(task.id, attempt, "merged")

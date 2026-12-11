@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from langgraph.constants import END, START
 from langgraph.graph import StateGraph
 
+from orchestrator import telemetry
 from orchestrator.contracts import Report, Task
 from orchestrator.execution.executor import Executor
 from orchestrator.execution.tests_runner import TEST_TIMEOUT_S
@@ -396,12 +397,13 @@ def build_graph(
                 return _fail_fast(parent, [f"invalid task dependency graph: {exc}"])
             for child in children:
                 store.save_task(child)
-        result = await _run_scheduler(
-            scheduler,
-            prior_attempts,
-            outstanding_attempts=outstanding_attempts,
-            recovered_reports=recovered_reports,
-        )
+        with telemetry.span("manager.run", task_id=parent.id):
+            result = await _run_scheduler(
+                scheduler,
+                prior_attempts,
+                outstanding_attempts=outstanding_attempts,
+                recovered_reports=recovered_reports,
+            )
         return _finalize_and_build_state(
             parent,
             children,

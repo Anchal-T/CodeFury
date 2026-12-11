@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import click
 
+from orchestrator import telemetry
 from orchestrator.config import load_config
 from orchestrator.contracts import Task
 from orchestrator.execution.build_executor import build_executor
@@ -105,7 +106,7 @@ def start(
                 attempt_registry=attempt_registry,
             )
 
-        with runlog, executor:
+        with runlog, executor, telemetry.span("epic.run", task_id=epic.id):
             click.echo(f"[start] resuming epic {epic.id} ('{epic.goal}')")
             outcomes = run_approved_leads(
                 store=store,

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from orchestrator import telemetry
 from orchestrator.contracts import CONFLICT_BLOCKER_PREFIX, Report, Task
 from orchestrator.execution.merge_errors import MergeConflictError
 from orchestrator.execution.worktree_manager import WorktreeManager
@@ -63,8 +64,10 @@ def _review_passing_report(
     resolve: Callable[..., None],
 ) -> SingleReviewOutcome:
     try:
-        worktrees.merge(task.id, expected_sha=report.commit_sha)
+        with telemetry.span("manager.merge", task_id=task.id):
+            worktrees.merge(task.id, expected_sha=report.commit_sha)
     except MergeConflictError as exc:
+        telemetry.merged("conflict")
         files = ", ".join(exc.conflicted_files) or "unknown files"
         blocker = f"{CONFLICT_BLOCKER_PREFIX} for {task.id}: files: {files}"
         store.set_task_status(task.id, "failed")
@@ -72,6 +75,7 @@ def _review_passing_report(
             status="failed", task_id=task.id, blockers=(blocker,)
         )
     except RuntimeError as exc:
+        telemetry.merged("error")
         # A moved branch tip or a git failure: no merge happened, so the
         # Manager still owes a decision. Fail the task without retrying.
         blocker = f"merge failed for {task.id}: {exc}"
@@ -80,6 +84,7 @@ def _review_passing_report(
             status="failed", task_id=task.id, blockers=(blocker,)
         )
     else:
+        telemetry.merged("merged")
         store.set_task_status(task.id, "done")
         if runlog is not None:
             runlog.event("merge", task_id=task.id)

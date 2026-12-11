@@ -6,6 +6,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import replace
 
+from orchestrator import telemetry
 from orchestrator.execution.artifacts import ArtifactError, ArtifactStore
 from orchestrator.execution.execution_store import ExecutionStore, StoredExecution
 from orchestrator.execution.executor import ExecutionRequest, ExecutionResult
@@ -92,7 +93,8 @@ class DurableExecutionLifecycle:
             bundle = None
 
         self.store.mark_finalizing(result.execution_id, result)
-        path = self.artifacts.publish(result, bundle)
+        with telemetry.span("artifacts.publish", execution_id=result.execution_id):
+            path = self.artifacts.publish(result, bundle)
         stored_result, stored_bundle = self.artifacts.read(result.execution_id)
         self._validate_pair(request, result, stored_result, stored_bundle)
         self.store.complete(result.execution_id, result, path)

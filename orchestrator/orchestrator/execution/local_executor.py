@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Self
 
+from orchestrator import telemetry
 from orchestrator.execution.artifacts import ArtifactStore
 from orchestrator.execution.durable_lifecycle import DurableExecutionLifecycle
 from orchestrator.execution.execution_store import ExecutionStore
@@ -265,23 +266,24 @@ class LocalExecutor:
                     allow_reuse=allow_reuse,
                 )
                 diff_ref = self.worktrees.branch_name(request.task_id)
-                if lifecycle is None:
-                    session = self.runtime.prepare(
-                        request, repo_root=self._repo_root, worktree=worktree
-                    )
-                else:
-                    execution_id = handle.execution_id
-                    session = self.runtime.prepare(
-                        request,
-                        repo_root=self._repo_root,
-                        worktree=worktree,
-                        execution_id=execution_id,
-                        service_id=lifecycle.store.service_id,
-                        on_container_created=lambda container_id, name: (
-                            lifecycle.container_created(execution_id, container_id, name)
-                        ),
-                        on_cleanup_failed=lambda: lifecycle.cleanup_failed(execution_id),
-                    )
+                with telemetry.span("worker.prepare", execution_id=handle.execution_id):
+                    if lifecycle is None:
+                        session = self.runtime.prepare(
+                            request, repo_root=self._repo_root, worktree=worktree
+                        )
+                    else:
+                        execution_id = handle.execution_id
+                        session = self.runtime.prepare(
+                            request,
+                            repo_root=self._repo_root,
+                            worktree=worktree,
+                            execution_id=execution_id,
+                            service_id=lifecycle.store.service_id,
+                            on_container_created=lambda container_id, name: (
+                                lifecycle.container_created(execution_id, container_id, name)
+                            ),
+                            on_cleanup_failed=lambda: lifecycle.cleanup_failed(execution_id),
+                        )
                 runtime_result = self.runtime.run(session, request, runner=self.runner)
             worker = runtime_result.worker
             tests = runtime_result.tests

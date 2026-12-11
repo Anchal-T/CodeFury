@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from orchestrator import telemetry
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -31,7 +33,7 @@ class RunLogger:
 
     def event(self, kind: str, **fields: object) -> None:
         """Append one event record and flush it to disk."""
-        record = {"ts": _utc_now().isoformat(), "event": kind, **fields}
+        record = {"ts": _utc_now().isoformat(), **telemetry.log_record(kind, fields)}
         line = json.dumps(record, ensure_ascii=False)
         with self._lock:
             self._fh.write(line + "\n")
