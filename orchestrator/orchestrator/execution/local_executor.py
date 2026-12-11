@@ -206,7 +206,11 @@ class LocalExecutor:
     ) -> ExecutionResult:
         lifecycle = self._durable_lifecycle
         runtime_kind = getattr(self.runtime, "kind", None)
-        if lifecycle is not None and runtime_kind in {"process", "docker"}:
+        if lifecycle is not None and runtime_kind in {
+            "process",
+            "docker",
+            "kubernetes",
+        }:
             lifecycle.store.set_runtime_kind(handle.execution_id, runtime_kind)
         worktree: Path | None = None
         session: object | None = None

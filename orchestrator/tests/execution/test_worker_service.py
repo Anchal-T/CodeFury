@@ -64,14 +64,18 @@ def _service_headers(client: TestClient) -> dict[str, str]:
 
 
 def wait_for_terminal(client: TestClient, execution_id: str) -> dict[str, str]:
-    for _ in range(500):
+    # Deadline-based guard: a fixed 500x10ms poll budget flakes under
+    # full-suite load when an execution includes subprocess + commit work.
+    deadline = time.monotonic() + 30
+    while True:
         response = client.get(f"/executions/{execution_id}")
         assert response.status_code == 200
         payload = response.json()
         if payload["state"] not in {"queued", "running"}:
             return payload
+        if time.monotonic() >= deadline:
+            pytest.fail("execution did not finish")
         time.sleep(0.01)
-    pytest.fail("execution did not finish")
 
 
 def test_status_reports_queued_running_and_succeeded(
@@ -82,13 +86,15 @@ def test_status_reports_queued_running_and_succeeded(
     release_first = threading.Event()
     release_second = threading.Event()
 
+    # Event waits are deadlock guards, not timing assertions: under
+    # full-suite load the single-worker pool turnaround can exceed 5s.
     def delayed_runner(prompt: str, cwd: Path):
         if prompt == "first":
             started.set()
-            assert release_first.wait(timeout=5)
+            assert release_first.wait(timeout=30)
         else:
             second_started.set()
-            assert release_second.wait(timeout=5)
+            assert release_second.wait(timeout=30)
         (cwd / "finished.txt").write_text("done\n", encoding="utf-8")
         return RunnerResult(0, "worker ok", "", False, 0.1)
 
@@ -142,7 +148,7 @@ def test_status_reports_queued_running_and_succeeded(
                 headers=_service_headers(client),
             )
             first_id = first.json()["execution_id"]
-            assert started.wait(timeout=5)
+            assert started.wait(timeout=30)
             assert client.get(f"/executions/{first_id}").json()["state"] == "running"
             assert client.get("/health").json()["active_executions"] == 1
 
@@ -156,7 +162,7 @@ def test_status_reports_queued_running_and_succeeded(
             assert client.get("/health").json()["active_executions"] == 2
 
             release_first.set()
-            assert second_started.wait(timeout=5)
+            assert second_started.wait(timeout=30)
             assert wait_for_terminal(client, first_id)["state"] == "succeeded"
             assert client.get("/health").json()["active_executions"] == 1
 

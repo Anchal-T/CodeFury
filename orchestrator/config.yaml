@@ -51,6 +51,20 @@ execution:
         cpu_limit: 2
         memory_limit_mb: 1024
         network: none
+    # Kubernetes Jobs backend (ANC-11): set runtime: kubernetes plus an
+    # explicit context and namespace. Workers use private emptyDir volumes
+    # sized by workspace_size (scratch) and ephemeral_storage.
+    kubernetes:
+        context: kind-codefury
+        namespace: codefury-workers
+        image: codefury-worker:anc11
+        workspace_size: 1Gi
+        cpu_request: 250m
+        cpu_limit: "1"
+        memory_request: 256Mi
+        memory_limit: 1Gi
+        poll_interval_s: 1
+        api_timeout_s: 10
     # Harness agnostic (Phase 9): `harness` picks the runner backend (cli is
     # the built-in adapter) and `worker_command` is its injectable argv.
     # Config here, or the WORKER_CMD env var (legacy ZCODE_CMD still works).

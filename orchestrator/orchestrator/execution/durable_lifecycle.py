@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 
 from orchestrator.execution.artifacts import ArtifactError, ArtifactStore
@@ -14,6 +15,8 @@ from orchestrator.execution.git_bundle import (
 )
 from orchestrator.execution.runtime import RuntimeReconciliation, WorkerRuntime
 from orchestrator.execution.worktree_manager import WorktreeManager
+
+logger = logging.getLogger(__name__)
 
 
 class DurableExecutionLifecycle:
@@ -32,9 +35,19 @@ class DurableExecutionLifecycle:
 
     def recover(self) -> None:
         records = self.store.executions()
-        reconciliation = self.runtime.reconcile(
-            records, service_id=self.store.service_id
-        )
+        try:
+            reconciliation = self.runtime.reconcile(
+                records, service_id=self.store.service_id
+            )
+        except Exception as exc:
+            logger.exception("runtime reconciliation failed; fencing all records")
+            reconciliation = RuntimeReconciliation(
+                frozenset(),
+                {
+                    record.execution_id: f"runtime reconciliation failed: {exc}"
+                    for record in records
+                },
+            )
         self._apply_cleanup_results(records, reconciliation)
         for record in records:
             if record.state == "running":
@@ -105,8 +118,8 @@ class DurableExecutionLifecycle:
                 f"{execution_id}: {reconciliation.cleanup_errors[execution_id]}"
                 for execution_id in sorted(orphan_errors)
             )
-            raise RuntimeError(
-                f"could not clean orphan Worker Service containers: {details}"
+            logger.warning(
+                "could not clean orphan Worker Service containers: %s", details
             )
 
         for record in records:

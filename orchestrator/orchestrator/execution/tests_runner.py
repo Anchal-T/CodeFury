@@ -10,7 +10,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from orchestrator.config import PYTEST_NO_TESTS_EXIT_CODE
+from orchestrator.config_models import PYTEST_NO_TESTS_EXIT_CODE
 
 TEST_TIMEOUT_S = 600.0
 

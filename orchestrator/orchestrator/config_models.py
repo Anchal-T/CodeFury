@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,7 +16,7 @@ DEFAULT_WORKER_TIMEOUT_S = 1800.0
 PYTEST_NO_TESTS_EXIT_CODE = 5
 DEFAULT_FORBIDDEN_GLOBS = [".env*", "*secret*", "config.yaml"]
 
-RuntimeKind = Literal["process", "docker"]
+RuntimeKind = Literal["process", "docker", "kubernetes"]
 DockerNetwork = Literal["none"]
 StorageBackend = Literal["sqlite", "postgres"]
 
@@ -26,6 +27,62 @@ class DockerRuntimeConfig:
     cpu_limit: float = 2.0
     memory_limit_mb: int = 1024
     network: DockerNetwork = "none"
+
+
+_CPU_QUANTITY_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)(m)?$")
+_MEMORY_QUANTITY_RE = re.compile(
+    r"^([0-9]+(?:\.[0-9]+)?)(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$"
+)
+_MEMORY_FACTORS = {
+    "Ki": 1024,
+    "Mi": 1024**2,
+    "Gi": 1024**3,
+    "Ti": 1024**4,
+    "Pi": 1024**5,
+    "Ei": 1024**6,
+    "k": 1000,
+    "M": 1000**2,
+    "G": 1000**3,
+    "T": 1000**4,
+    "P": 1000**5,
+    "E": 1000**6,
+}
+
+
+def parse_cpu_millicores(quantity: str) -> int:
+    match = _CPU_QUANTITY_RE.fullmatch(quantity.strip())
+    if match is None:
+        raise ValueError(f"invalid CPU quantity: {quantity!r}")
+    value = float(match.group(1))
+    return int(round(value if match.group(2) else value * 1000))
+
+
+def parse_memory_bytes(quantity: str) -> int:
+    match = _MEMORY_QUANTITY_RE.fullmatch(quantity.strip())
+    if match is None:
+        raise ValueError(f"invalid memory quantity: {quantity!r}")
+    factor = _MEMORY_FACTORS.get(match.group(2) or "", 1)
+    return int(round(float(match.group(1)) * factor))
+
+
+@dataclass
+class KubernetesRuntimeConfig:
+    context: str | None = None
+    namespace: str | None = None
+    image: str = "codefury-worker:dev"
+    # Retained for compatibility; the emptyDir-based runtime ignores it.
+    storage_class: str | None = None
+    workspace_size: str = "1Gi"
+    cpu_request: str = "250m"
+    cpu_limit: str = "1"
+    memory_request: str = "256Mi"
+    memory_limit: str = "1Gi"
+    ephemeral_storage: str | None = None
+    poll_interval_s: float = 1.0
+    api_timeout_s: float = 10.0
+    termination_grace_s: int = 30
+    pull_policy: str = "IfNotPresent"
+    kubectl_bin: str = "kubectl"
 
 
 @dataclass
@@ -63,6 +120,9 @@ class ExecutionConfig:
     #: Environment for the service-side worker and tests: process or Docker.
     runtime: RuntimeKind = "process"
     docker: DockerRuntimeConfig = field(default_factory=DockerRuntimeConfig)
+    kubernetes: KubernetesRuntimeConfig = field(
+        default_factory=KubernetesRuntimeConfig
+    )
     #: Which registered runner backend executes worker tasks (Phase 9).
     harness: str = DEFAULT_HARNESS
     #: Argv template for the worker harness; a ``{prompt}`` placeholder is

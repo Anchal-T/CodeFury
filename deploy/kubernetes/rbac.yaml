@@ -1,0 +1,61 @@
+# Two identities, deliberately asymmetric (ANC-11):
+# - codefury-controller: trusted, runs the Kubernetes runtime. In-cluster it
+#   authenticates with this ServiceAccount's token; in local kind development
+#   the controller runs out-of-cluster on kubeconfig credentials instead, and
+#   this account/role is simply unused.
+# - codefury-worker: untrusted workload identity attached to worker Pods.
+#   Token automount is off and no Role/RoleBinding is ever granted to it, so
+#   a compromised worker Pod holds no API permissions at all.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: codefury-controller
+  namespace: codefury-workers
+  labels:
+    app.kubernetes.io/part-of: codefury
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: codefury-worker
+  namespace: codefury-workers
+  labels:
+    app.kubernetes.io/part-of: codefury
+# Worker Pods must not receive a Kubernetes API token.
+automountServiceAccountToken: false
+---
+# Namespaced Role only: no ClusterRole, no secrets/configmaps access.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: codefury-controller
+  namespace: codefury-workers
+  labels:
+    app.kubernetes.io/part-of: codefury
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  # Exec into worker Pods (logs/stdin/stdout for running tasks and tests).
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: codefury-controller
+  namespace: codefury-workers
+  labels:
+    app.kubernetes.io/part-of: codefury
+subjects:
+  - kind: ServiceAccount
+    name: codefury-controller
+    namespace: codefury-workers
+roleRef:
+  kind: Role
+  name: codefury-controller
+  apiGroup: rbac.authorization.k8s.io

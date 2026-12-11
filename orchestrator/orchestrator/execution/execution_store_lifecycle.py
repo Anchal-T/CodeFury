@@ -13,7 +13,7 @@ from orchestrator.execution.serialization import execution_result_to_json
 
 class ExecutionLifecycleOperations:
     def set_runtime_kind(self: ExecutionStoreHost, execution_id: str, kind: str) -> None:
-        if kind not in {"process", "docker"}:
+        if kind not in {"process", "docker", "kubernetes"}:
             raise ValueError(f"unsupported runtime kind {kind!r}")
         self._update(
             "UPDATE executions SET runtime_kind=?, updated_at=? WHERE execution_id=?",
