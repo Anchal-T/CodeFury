@@ -74,6 +74,45 @@ Worker Service HTTP and Moto S3. The Kubernetes API and Pod loss are
 simulated. It does not prove cloud IAM, CNI enforcement, a physical
 two-host deployment or a particular S3 vendor's conditional semantics.
 
+### Blocked work: code/task restart (ANC-19)
+
+With Kubernetes and shared S3 artifacts enabled, a worker that returns
+`BLOCKED.md` and a verified code revision also gets
+`codefury/v1/<service_id>/<execution_id>/checkpoint.json`. This immutable
+record binds the service, repository and request hashes, task, attempt, base
+and saved commit to the existing checksummed `result.bundle`. The bundle
+is incremental: retain the original trusted base and its history. An
+unchanged revision needs no bundle. The summary records progress, test
+status and the blocker marker, not raw logs, credentials or an agent prompt.
+
+1. The Worker Service verifies the result, writes and reads back the
+   checkpoint, then commits the SQLite result and releases the Job. A lost
+   checkpoint acknowledgement is recovered on startup without rerunning
+   the worker. No Pod is kept alive to wait for the next attempt.
+2. The Manager's regular retry limit and review decision still apply.
+   For a retry through this Worker Service, the distributed executor pins
+   the saved SHA automatically. Direct clients must authorize the retry
+   through review and use the same repository and task, the next attempt
+   number and that exact SHA. The checkpoint is not permission to run.
+3. Before admission and again on execution (including queued recovery),
+   the controller verifies ownership and the immutable artifacts. It
+   imports the bundle before staging the revision on a fresh Job. The
+   worker gets the summary alongside its new prompt, not S3 credentials.
+   Missing or mismatched checkpoints, including blocked results from older
+   versions without this record, fail closed instead of silently using HEAD.
+
+This is **code/task restart**, not exact session continuation. The CLI
+harness does not restore a transcript, process memory, uncommitted files,
+or tool state. The same durable Worker Service can place a new Job on
+another eligible node. This does not transfer review authority to a new
+Worker Service, watch dependencies, or change when the Manager retries.
+
+Run `python -m pytest -q tests/execution/test_code_checkpoints.py` with the
+test dependencies above. The tests use loopback HTTP, Moto S3, real Git,
+the shipped unpack script and supervisor with a deterministic command.
+Each simulated Pod gets a fresh directory. No live scheduler, node placement,
+cloud permissions or external agent session is tested.
+
 ## Shared orchestrator state
 
 The coordinator defaults to SQLite for local runs. To share task, report,

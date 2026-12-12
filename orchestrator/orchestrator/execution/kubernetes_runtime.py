@@ -190,11 +190,14 @@ class KubernetesRuntime:
                 "request_hash": canonical_request(request)[1],
                 "url": self.shared.upload_url(session.execution_id, int(deadline + 60)),
             }
+        prompt = request.prompt
+        if session.checkpoint_summary:
+            prompt = f"{prompt}\n\n{session.checkpoint_summary}"
         payload = json.dumps(
             {
                 **extra,
                 "base_sha": request.base_sha,
-                "worker_args": build_args(request.prompt),
+                "worker_args": build_args(prompt),
                 "test_command": DockerRuntime._container_test_command(
                     request.test_command
                 ),
