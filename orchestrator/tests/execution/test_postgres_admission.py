@@ -279,3 +279,21 @@ def test_pressure_deadline_does_not_mark_failed_or_consume_a_new_attempt(harness
     assert h.outbox.completion_outcome("wait", 1) is None
     assert h.outbox.event_for_request(_request("wait")).state == "RETRY_WAIT"
     assert not active(h)
+
+
+@pg
+def test_wait_for_another_coordinators_unbound_claim_preserves_intent(harness):
+    h = harness
+    h.assignments.enable_admission(1, 1)
+    request = _request("claimed")
+    h.save_task(request.task_id)
+    event = h.outbox.prepare_intent(request)
+    assert h.outbox.claim_specific(event.event_id, "other") is not None
+    executor = h.executor()
+    executor._dispatch_recovery_deadline_s = 0.02
+    with pytest.raises(AdmissionPendingError):
+        executor.submit(request)
+    pending = h.outbox.get_event(event.event_id)
+    assert pending.state == "CLAIMED" and pending.assignment_id is None
+    assert h.outbox.completion_outcome(request.task_id, 1) is None
+    assert not active(h)
