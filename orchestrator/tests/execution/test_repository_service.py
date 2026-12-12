@@ -268,3 +268,15 @@ def test_noop_attempt_pins_the_base_without_a_synthetic_merge(case):
     frozen = service.attempt_ref(case.task.id, 2, lease.fencing_token)
     assert case.tip(frozen) == case.tip("HEAD") == case.base
     assert case.tip("refs/heads/codefury/project") == case.base
+
+
+def test_recover_failed_decision_without_republishing(case):
+    # Simulate a crash after the status commit but before DAG completion.
+    case.state.set_task_status(case.task.id, "failed")
+    case.state.close()
+    with pytest.raises(AttemptLeaseLostError):
+        case.review(case.report.model_copy(update={"summary": "changed"}))
+    outcome = case.review()
+    assert outcome.status == "failed" and "previous publication failed" in outcome.blockers[0]
+    assert case.tip("HEAD") == case.base
+    assert case.resolved == [(case.task.id, 1, False)]
