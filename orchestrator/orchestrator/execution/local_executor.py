@@ -6,6 +6,7 @@ import math
 import re
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Self
 
 from orchestrator.execution.artifacts import ArtifactStore
@@ -22,7 +23,9 @@ from orchestrator.execution.git_bundle import import_execution_bundle
 from orchestrator.execution.process_runtime import ProcessRuntime
 from orchestrator.execution.registry import ExecutionRegistry
 from orchestrator.execution.runner import Runner, RunnerResult
-from orchestrator.execution.runtime import RuntimeResult, WorkerRuntime
+from orchestrator.execution.runtime import RuntimeResult, SharedArtifactRuntime, WorkerRuntime
+from orchestrator.execution.s3_artifacts import S3Artifacts, StorageUnavailable
+from orchestrator.execution.staged_result import decode_staged
 from orchestrator.execution.tests_runner import TestResult
 from orchestrator.execution.worktree_manager import WorktreeManager
 
@@ -42,6 +45,7 @@ class LocalExecutor:
         max_workers: int = 3,
         runtime: WorkerRuntime | None = None,
         execution_store: ExecutionStore | None = None,
+        shared_artifacts: S3Artifacts | None = None,
     ) -> None:
         if max_workers < 1:
             raise ValueError("max_workers must be >= 1")
@@ -58,15 +62,23 @@ class LocalExecutor:
         if not math.isfinite(self.worker_timeout_s) or self.worker_timeout_s <= 0:
             raise ValueError("worker_timeout_s must be a positive finite number")
         self._durable_lifecycle: DurableExecutionLifecycle | None = None
+        self.shared_artifacts = shared_artifacts
+        self._shared_runtime: SharedArtifactRuntime | None = None
+        if shared_artifacts is not None:
+            if not isinstance(self.runtime, SharedArtifactRuntime) or execution_store is None:
+                raise ValueError("shared artifacts require a durable shared-artifact runtime")
+            self.runtime.configure_artifacts(shared_artifacts)
+            self._shared_runtime = self.runtime
         if execution_store is not None:
             execution_store.bind_repository(self.repo_id, self._repo_root)
+            execution_store.bind_artifacts(shared_artifacts.identity if shared_artifacts else None)
             self._durable_lifecycle = DurableExecutionLifecycle(
                 store=execution_store,
-                artifacts=ArtifactStore(execution_store.artifact_root),
+                artifacts=shared_artifacts or ArtifactStore(execution_store.artifact_root),
                 runtime=self.runtime,
                 worktrees=worktrees,
             )
-            self._durable_lifecycle.recover()
+            self._durable_lifecycle.recover(self._resume_staged)
         self._registry = ExecutionRegistry(
             repo_id=self.repo_id,
             worktrees=worktrees,
@@ -120,7 +132,12 @@ class LocalExecutor:
             "cancelled",
         }:
             raise RuntimeError("execution artifacts are not complete")
-        return self._durable_lifecycle.artifacts.read(handle.execution_id)
+        if self.shared_artifacts and stored.artifact_path != self.shared_artifacts.pointer(handle.execution_id):
+            raise RuntimeError("unexpected shared artifact pointer")
+        pair = self._durable_lifecycle.artifacts.read(handle.execution_id)
+        if pair[0] != stored.result:
+            raise RuntimeError("artifact result does not match durable row")
+        return pair
 
     def wait(self, handle: ExecutionHandle) -> ExecutionResult:
         return self._registry.wait(handle)
@@ -201,8 +218,23 @@ class LocalExecutor:
                     )
         return replace(request, repo_id=self.repo_id)
 
+    def _resume_staged(self, request: ExecutionRequest, execution_id: str) -> ExecutionResult:
+        assert self.shared_artifacts is not None
+        with TemporaryDirectory() as scratch:
+            try:
+                staged = decode_staged(
+                    self.shared_artifacts.staged(execution_id),
+                    execution_id, request, Path(scratch),
+                )
+            except StorageUnavailable:
+                raise
+            except RuntimeError as exc:
+                return self._error_result(request, ExecutionHandle(execution_id), exc)
+            return self._execute(request, ExecutionHandle(execution_id), False, staged=staged)
+
     def _execute(
-        self, request: ExecutionRequest, handle: ExecutionHandle, allow_reuse: bool
+        self, request: ExecutionRequest, handle: ExecutionHandle, allow_reuse: bool,
+        *, staged: RuntimeResult | None = None,
     ) -> ExecutionResult:
         lifecycle = self._durable_lifecycle
         runtime_kind = getattr(self.runtime, "kind", None)
@@ -222,30 +254,36 @@ class LocalExecutor:
         runtime_result: RuntimeResult | None = None
         failure: Exception | None = None
         try:
-            worktree = self.worktrees.create(
-                request.task_id,
-                request.base_sha,
-                allow_reuse=allow_reuse,
-            )
-            diff_ref = self.worktrees.branch_name(request.task_id)
-            if lifecycle is None:
-                session = self.runtime.prepare(
-                    request, repo_root=self._repo_root, worktree=worktree
-                )
+            if staged is not None:
+                # No second dispatch. Only use the existing service-owned worktree.
+                worktree = self.worktrees.worktree_path(request.task_id)
+                diff_ref = self.worktrees.branch_name(request.task_id)
+                runtime_result = staged
             else:
-                execution_id = handle.execution_id
-                session = self.runtime.prepare(
-                    request,
-                    repo_root=self._repo_root,
-                    worktree=worktree,
-                    execution_id=execution_id,
-                    service_id=lifecycle.store.service_id,
-                    on_container_created=lambda container_id, name: (
-                        lifecycle.container_created(execution_id, container_id, name)
-                    ),
-                    on_cleanup_failed=lambda: lifecycle.cleanup_failed(execution_id),
+                worktree = self.worktrees.create(
+                    request.task_id,
+                    request.base_sha,
+                    allow_reuse=allow_reuse,
                 )
-            runtime_result = self.runtime.run(session, request, runner=self.runner)
+                diff_ref = self.worktrees.branch_name(request.task_id)
+                if lifecycle is None:
+                    session = self.runtime.prepare(
+                        request, repo_root=self._repo_root, worktree=worktree
+                    )
+                else:
+                    execution_id = handle.execution_id
+                    session = self.runtime.prepare(
+                        request,
+                        repo_root=self._repo_root,
+                        worktree=worktree,
+                        execution_id=execution_id,
+                        service_id=lifecycle.store.service_id,
+                        on_container_created=lambda container_id, name: (
+                            lifecycle.container_created(execution_id, container_id, name)
+                        ),
+                        on_cleanup_failed=lambda: lifecycle.cleanup_failed(execution_id),
+                    )
+                runtime_result = self.runtime.run(session, request, runner=self.runner)
             worker = runtime_result.worker
             tests = runtime_result.tests
             if runtime_result.bundle_path is not None:
@@ -260,23 +298,37 @@ class LocalExecutor:
                     expected_transfer_sha=runtime_result.transfer_sha,
                     commit_message=request.commit_message,
                 )
-                self.worktrees.reset_to_commit(
+                if staged is None or not self.worktrees.staged_commit_present(
                     request.task_id, request.base_sha, trusted_commit
-                )
+                ):
+                    self.worktrees.reset_to_commit(
+                        request.task_id, request.base_sha, trusted_commit
+                    )
             elif runtime_result.transfer_sha is not None:
                 raise RuntimeError("runtime returned a transfer SHA without a bundle")
-            self.worktrees.commit(request.task_id, request.commit_message)
+            if self.shared_artifacts is None:
+                self.worktrees.commit(request.task_id, request.commit_message)
             commit_sha = self.worktrees.branch_tip(request.task_id)
+            if (
+                self.shared_artifacts and runtime_result.transfer_sha is None
+                and commit_sha.lower() != request.base_sha.lower()
+            ):
+                raise RuntimeError("worker branch changed without a staged bundle")
             try:
                 changed_files = tuple(
                     self.worktrees.changed_files(request.task_id, request.base_sha)
                 )
             except RuntimeError:
                 pass
+        except StorageUnavailable:
+            # Keep the running row and Job fenced for startup recovery.
+            raise
         except Exception as exc:
             failure = exc
         finally:
-            if session is not None:
+            if session is not None and self._shared_runtime is not None:
+                self._shared_runtime.release_staging(session)
+            elif session is not None:
                 cleanup_succeeded = True
                 for teardown in (self.runtime.terminate, self.runtime.cleanup):
                     try:
@@ -298,6 +350,9 @@ class LocalExecutor:
                         self._durable_lifecycle.cleanup_failed(handle.execution_id)
 
         if failure is not None:
+            if self.shared_artifacts:
+                # Never promote an unverified local tip after a staging/import failure.
+                worktree = diff_ref = commit_sha = changed_files = None
             return self._error_result(
                 request,
                 handle,

@@ -263,6 +263,29 @@ class WorktreeManager:
         if self._git(["branch", "--list", branch], cwd=self.repo_root).stdout.strip():
             self._git(["branch", "-D", branch], cwd=self.repo_root)
 
+    def staged_commit_present(self, worker_id: str, base_sha: str, verified: str) -> bool:
+        """Recognize a crash after import, before the journal reached finalizing."""
+        path = self.worktree_path(worker_id)
+        branch = self._require(
+            self._git(["symbolic-ref", "HEAD"], cwd=path), "inspect worker branch"
+        ).strip()
+        status = self._require(self._git(["status", "--porcelain"], cwd=path), "status")
+        if branch != f"refs/heads/{self.branch_name(worker_id)}" or status:
+            raise RuntimeError("recovery worktree changed; refusing to overwrite")
+        current = self.branch_tip(worker_id)
+        if current.lower() == base_sha.lower():
+            return False
+        # Reimport may change commit timestamps. Nothing else may differ.
+        def identity(sha: str) -> str:
+            return self._require(
+                self._git(["show", "-s", "--format=%T%n%P%n%an%n%ae%n%cn%n%ce%n%B", sha], cwd=path),
+                "inspect staged commit",
+            )
+
+        if identity(current) != identity(verified):
+            raise RuntimeError("recovery branch does not match staged output")
+        return True
+
     def reset_to_commit(self, worker_id: str, base_sha: str, commit_sha: str) -> None:
         """Materialize a verified commit in the reserved worktree and advance its branch."""
         path = self.worktree_path(worker_id)

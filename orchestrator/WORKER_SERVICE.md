@@ -11,6 +11,69 @@ keeps its execution journal in SQLite and does not require PostgreSQL, Kubernete
 or a separate queue. A coordinator may separately use PostgreSQL for shared
 orchestrator state and LangGraph checkpoints.
 
+## Shared Kubernetes artifacts (ANC-13)
+
+Opt-in only. The default remains local storage. For a **fresh** Worker Service
+execution DB with `execution.runtime: kubernetes`, rebuild the worker image from
+this revision (the supervisor now performs a single upload). On the trusted
+Worker Service host, install the optional SDK alongside the usual requirements:
+
+```bash
+python -m pip install 'botocore>=1.36,<2'
+export CODEFURY_S3_BUCKET=codefury-private
+export CODEFURY_S3_ENDPOINT=https://objects.example.org
+export AWS_DEFAULT_REGION=us-east-1
+# Start the Worker Service as below with your configured SDK credential chain.
+```
+
+Use a private bucket supporting SigV4, strong read-after-write, and conditional
+`PutObject` with `If-None-Match: *`. Enforce conditional writes, no deletes and
+no public access in bucket policy. Scope controller access to Get/Put for
+`codefury/v1/<service_id>/*` and the ability to distinguish missing objects
+(404) from denied reads (403). Use credentials valid through each run. Pin
+the endpoint and bucket: restarting with a different store fails closed.
+Keep SQLite and the controller clone persistent. This is not failover for
+a lost controller disk.
+
+- Allow the Pod to reach **only** the configured S3 host on TCP 443 in
+  addition to normal worker policy. Trust the endpoint CA in both images.
+  HTTP is accepted only for loopback tests. No SDK, bucket credentials or
+  service account token are passed to the Pod.
+- A unique execution ID is reserved once per repository/task/attempt. A
+  short-lived URL permits one conditional PUT to its `staged` key only.
+  Treat the URL as a secret; do not log request bodies or URL queries.
+  The supervisor uploads one SHA-256-framed report and optional Git bundle
+  (64 MiB total limit) before returning. Lost, **unuploaded** work is not
+  recoverable. A missing upload is a failed attempt, never implicit success.
+- Staging is untrusted. The controller checks the request hash, schema,
+  checksum, test consistency and Git transfer parent, then publishes the
+  service-generated result, logs and reviewed bundle under their digests.
+  A conditional `manifest.json` PUT commits the set. Only after read-back
+  validation does SQLite conditionally commit its pointer and terminal state.
+  Identical writes are safe to repeat; conflicting manifests are rejected.
+- On an ambiguous storage error, restore access and restart the Worker
+  Service. It recovers running uploads and finishes pending publications
+  without rerunning commands. Failed Job cleanup keeps the workspace fenced
+  until a subsequent startup confirms cleanup. Resolve any corrupt immutable
+  publication manually; it is never silently replaced.
+- The Manager still reviews over the existing HTTP API and imports into its
+  own clone. For separate hosts, use an authenticated SSH loopback tunnel
+  (`ssh -N -L 127.0.0.1:8765:127.0.0.1:8765 worker-host`) and point the
+  Manager at `http://127.0.0.1:8765`. Never expose the service publicly.
+  Verify the Manager can inspect the report and commit after the Pod is gone.
+
+Local proof, from `orchestrator/`:
+
+```bash
+python -m pip install 'moto[server]>=5.1,<6' 'botocore>=1.36,<2'
+python -m pytest -q tests/execution/test_s3_artifacts.py
+```
+
+This runs real Git clones, the worker supervisor subprocess, loopback
+Worker Service HTTP and Moto S3. The Kubernetes API and Pod loss are
+simulated. It does not prove cloud IAM, CNI enforcement, a physical
+two-host deployment or a particular S3 vendor's conditional semantics.
+
 ## Shared orchestrator state
 
 The coordinator defaults to SQLite for local runs. To share task, report,

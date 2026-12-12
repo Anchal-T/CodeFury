@@ -99,6 +99,23 @@ class ExecutionStore(
             )
             return service_id
 
+    def bind_artifacts(self, identity: str | None) -> None:
+        """Refuse silent fallback or changing stores under pending publications."""
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT value FROM service_meta WHERE key='shared_artifacts'"
+            ).fetchone()
+            if row:
+                if row["value"] != identity:
+                    raise RuntimeError("Worker Service artifact backend mismatch")
+            elif identity is not None:
+                if conn.execute("SELECT 1 FROM executions LIMIT 1").fetchone():
+                    raise RuntimeError("use a fresh execution DB for shared artifacts")
+                conn.execute(
+                    "INSERT INTO service_meta(key, value) VALUES ('shared_artifacts', ?)",
+                    (identity,),
+                )
+
     def bind_repository(self, repo_id: str, repo_root: Path) -> None:
         """Bind this durable store to one repository identity and canonical path.
 

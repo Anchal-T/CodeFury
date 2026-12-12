@@ -28,10 +28,16 @@ hit the wrong cluster.
 
 Each Job pod gets private `emptyDir` volumes for the workspace and
 scratch/output (sized by `workspace_size` / `ephemeral_storage`); no
-PVC or StorageClass is required. Results are copied out of the still-
+PVC or StorageClass is required. By default results are copied out of the still-
 running worker Pod before the Job is deleted, so a pod that dies
 mid-supervisor loses its workspace (Docker parity); completed
 artifacts already copied to the coordinator are durable.
+
+For opt-in [S3 staging and publication](../../orchestrator/WORKER_SERVICE.md#shared-kubernetes-artifacts-anc-13),
+rebuild the worker image and allow **only** its S3 HTTPS endpoint in your
+own deployment policy. This repository does not enable public egress.
+Once the supervisor uploads the completed output, the Worker Service
+can recover it even if the Pod disappears before exec returns.
 
 ## Build and load the worker image
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 
 from orchestrator.execution.artifacts import ArtifactError, ArtifactStore
@@ -13,7 +14,8 @@ from orchestrator.execution.git_bundle import (
     create_git_bundle,
     verify_execution_bundle,
 )
-from orchestrator.execution.runtime import RuntimeReconciliation, WorkerRuntime
+from orchestrator.execution.runtime import RuntimeReconciliation, SharedArtifactRuntime, WorkerRuntime
+from orchestrator.execution.s3_artifacts import S3Artifacts
 from orchestrator.execution.worktree_manager import WorktreeManager
 
 logger = logging.getLogger(__name__)
@@ -24,7 +26,7 @@ class DurableExecutionLifecycle:
         self,
         *,
         store: ExecutionStore,
-        artifacts: ArtifactStore,
+        artifacts: ArtifactStore | S3Artifacts,
         runtime: WorkerRuntime,
         worktrees: WorktreeManager,
     ) -> None:
@@ -33,8 +35,23 @@ class DurableExecutionLifecycle:
         self.runtime = runtime
         self.worktrees = worktrees
 
-    def recover(self) -> None:
+    def recover(
+        self, resume: Callable[[ExecutionRequest, str], ExecutionResult] | None = None
+    ) -> None:
         records = self.store.executions()
+        if isinstance(self.artifacts, S3Artifacts):
+            # Never let the generic orphan sweep see a partial view of the
+            # executions. If storage is unavailable, abort before reconciliation.
+            for record in records:
+                if record.state not in {"running", "finalizing"}:
+                    continue
+                self.store.set_cleanup_pending(record.execution_id, True)
+                if record.state == "running":
+                    assert resume is not None
+                    self.finalize(record.request, resume(record.request, record.execution_id))
+                else:
+                    self._resume_publication(record)
+            records = self.store.executions()
         try:
             reconciliation = self.runtime.reconcile(
                 records, service_id=self.store.service_id
@@ -59,27 +76,11 @@ class DurableExecutionLifecycle:
     def finalize(
         self, request: ExecutionRequest, result: ExecutionResult
     ) -> ExecutionResult:
-        bundle: bytes | None = None
+        shared = isinstance(self.artifacts, S3Artifacts)
+        if shared:
+            self.store.set_cleanup_pending(result.execution_id, True)
         try:
-            if (
-                result.commit_sha is not None
-                and result.diff_ref is not None
-                and result.commit_sha.lower() != request.base_sha.lower()
-            ):
-                bundle = create_git_bundle(
-                    self.worktrees.repo_root,
-                    result.diff_ref,
-                    request.base_sha,
-                    result.commit_sha,
-                )
-                if bundle is None:
-                    raise ArtifactError("worker commit bundle was unexpectedly empty")
-                verify_execution_bundle(
-                    self.worktrees.repo_root,
-                    bundle,
-                    base_sha=request.base_sha,
-                    expected_sha=result.commit_sha,
-                )
+            bundle = self._bundle(request, result)
         except Exception as exc:
             result = replace(
                 result,
@@ -95,12 +96,56 @@ class DurableExecutionLifecycle:
         stored_result, stored_bundle = self.artifacts.read(result.execution_id)
         self._validate_pair(request, result, stored_result, stored_bundle)
         self.store.complete(result.execution_id, result, path)
+        if shared:
+            try:
+                assert isinstance(self.runtime, SharedArtifactRuntime)
+                self.runtime.cleanup_published(self.store.get(result.execution_id), self.store.service_id)
+            except (OSError, RuntimeError):
+                logger.exception("Job cleanup deferred until Worker Service restart")
+            else:
+                self.cleanup_succeeded(result.execution_id)
         return result
+
+    def _resume_publication(self, record: StoredExecution) -> None:
+        assert isinstance(self.artifacts, S3Artifacts)
+        if record.result is None:
+            raise ArtifactError("missing durable result; refusing publication")
+        eid = record.execution_id
+        if not self.artifacts.published(eid):
+            self.artifacts.publish(record.result, self._bundle(record.request, record.result))
+        result, bundle = self.artifacts.read(eid)
+        self._validate_pair(record.request, record.result, result, bundle)
+        self.store.complete(eid, result, self.artifacts.pointer(eid))
+
+    def _bundle(self, request: ExecutionRequest, result: ExecutionResult) -> bytes | None:
+        bundle = None
+        if (
+            result.commit_sha is not None
+            and result.diff_ref is not None
+            and result.commit_sha.lower() != request.base_sha.lower()
+        ):
+            bundle = create_git_bundle(
+                self.worktrees.repo_root,
+                result.diff_ref,
+                request.base_sha,
+                result.commit_sha,
+            )
+            if bundle is None:
+                raise ArtifactError("worker commit bundle was unexpectedly empty")
+            verify_execution_bundle(
+                self.worktrees.repo_root,
+                bundle,
+                base_sha=request.base_sha,
+                expected_sha=result.commit_sha,
+            )
+        return bundle
 
     def container_created(
         self, execution_id: str, container_id: str, name: str
     ) -> None:
         self.store.set_container(execution_id, container_id, name)
+        if isinstance(self.artifacts, S3Artifacts):
+            self.store.set_cleanup_pending(execution_id, True)
 
     def cleanup_succeeded(self, execution_id: str) -> None:
         self.store.clear_container(execution_id)
