@@ -21,7 +21,9 @@ from orchestrator.memory.vector import FastEmbedder
 _LOG = logging.getLogger(__name__)
 
 
-def load_context(dsn: str, forbidden: tuple[str, ...]) -> RoleContext:
+def load_context(
+    dsn: str, forbidden: tuple[str, ...], *, domains_dir: Path | None = None
+) -> RoleContext:
     """The operator, not a checkout's config.yaml, owns the grants."""
     path = Path(os.environ["CODEFURY_CONTEXT_POLICY"])
     if not path.is_absolute():
@@ -31,14 +33,22 @@ def load_context(dsn: str, forbidden: tuple[str, ...]) -> RoleContext:
         raise ValueError("store context grants outside the repository")
     if policy.semantic and os.getenv("ORCHESTRATOR_SEMANTIC") == "0":
         raise ValueError("semantic context disabled by ORCHESTRATOR_SEMANTIC=0")
-    return RoleContext(dsn, policy, forbidden)
+    return RoleContext(dsn, policy, forbidden, domains_dir=domains_dir)
 
 
 class RoleContext:
     def __init__(
-        self, dsn: str, policy: Policy, forbidden: tuple[str, ...] = ()
+        self, dsn: str, policy: Policy, forbidden: tuple[str, ...] = (),
+        *, domains_dir: Path | None = None,
     ) -> None:
         self._policy = policy
+        repo = Path(policy.repo)
+        root = (repo / domains_dir).resolve() if domains_dir is not None else repo / "domains"
+        # A runtime directory outside the checkout cannot be in the Git index.
+        self._domains = (
+            PurePosixPath(root.relative_to(repo).as_posix())
+            if root.is_relative_to(repo) else PurePosixPath("domains")
+        )
         self._forbidden = forbidden
         self._ledger = ContextLedger(dsn, policy.tenant, policy.repo)
         self._index = RepositoryIndex(
@@ -136,6 +146,7 @@ class RoleContext:
             identity = [
                 self._policy.model_dump_json(),
                 self._forbidden,
+                str(self._domains),
                 revision,
                 task.id,
                 task.domain,
@@ -162,11 +173,10 @@ class RoleContext:
                 return role == "architect"
             if file.name.lower() != "repo_map.md":
                 return False
-            return (
-                role == "architect"
-                or "domains" not in file.parts
-                or file.parent.name == task.domain
-            )
+            if role == "architect" or not file.is_relative_to(self._domains):
+                return True
+            relative = file.relative_to(self._domains)
+            return len(relative.parts) == 2 and relative.parts[0] == task.domain
 
         def collect(kind: str, query: str, predicate) -> list[dict]:
             hits = self._index.search(

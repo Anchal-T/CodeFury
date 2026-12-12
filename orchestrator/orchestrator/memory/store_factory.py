@@ -43,7 +43,8 @@ def create_state_store(
             from orchestrator.memory.role_context import load_context
 
             store.role_context = load_context(
-                store.dsn, tuple(config.critic.forbidden_globs)
+                store.dsn, tuple(config.critic.forbidden_globs),
+                domains_dir=(config_base / config.paths.domains).resolve(),
             )
         return store
     raise ValueError(f"unknown storage backend {config.storage.backend!r}")

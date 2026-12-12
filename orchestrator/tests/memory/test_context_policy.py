@@ -51,3 +51,25 @@ def test_policy_outside_checkout_and_strict_fields(tmp_path, monkeypatch):
         Grant(reports="true")
     with pytest.raises(ValidationError):
         Grant(max_tokens=100000)
+
+
+def test_custom_domains_are_filtered_before_ranking(tmp_path, monkeypatch):
+    from orchestrator.contracts import Task
+    from orchestrator.memory.role_context import RoleContext
+
+    policy = Policy(tenant="t", repo=str(tmp_path.resolve()), roles={
+        "lead": Grant(paths=("docs/knowledge", "global"))
+    })
+    context = RoleContext("", policy, domains_dir=tmp_path / "docs" / "knowledge")
+    paths = ["docs/knowledge/frontend/repo_map.md", "docs/knowledge/backend/repo_map.md",
+             "global/repo_map.md"]
+
+    def search(revision, query, *, allow_path, limit, references):
+        return [dict(revision=revision, path=path, line=1, blob="b" * 40, symbol="", text=path)
+                for path in paths if allow_path(path)][:limit]
+
+    monkeypatch.setattr(context._index, "search", search)
+    task = Task(id="lead", parent_id=None, status="pending", goal="quote",
+                deliverable="code", level=2, domain="backend")
+    block = context.render("lead", task, policy.repo, "a" * 40)
+    assert paths[0] not in block and paths[1] in block and paths[2] in block
