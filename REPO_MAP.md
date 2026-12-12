@@ -79,7 +79,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `docker/worker.Dockerfile` — worker image with Git, pytest, non-root user, fake worker, and container supervisor.
 - `docker/worker_runtime.py` — runs the agent and tests in-container and exports a transfer bundle.
 - `docker/cache_server.py` — stdlib-only node-local Git bundle cache server: atomic verified publish, LRU eviction, token-gated streaming reads, and a publish CLI used by the runtime.
-- `docker/cache_store.py` — cache storage engine behind `cache_server.py`: verified atomic publish (digest + bundle verify + claimed-SHA binding), LRU eviction with staging accounting, per-repo token derivation, hit/miss/bytes-served counters.
+- `docker/cache_capacity.py` — lock cache publications, reserve staging capacity before streaming and evict least-recently used bundles.
+- `docker/cache_store.py` — cache storage engine behind `cache_server.py`: verified atomic publish (digest + bundle verify + claimed-SHA binding), per-repo token derivation, hit/miss/bytes-served counters.
 - `orchestrator/orchestrator/execution/base_git_bundle.py` — creates and verifies self-contained Git bundles to synchronize exact base commits to the Worker Service.
 - `orchestrator/orchestrator/execution/git_bundle.py` — creates and verifies container-result and reviewed-worker bundles, including trusted service commits.
 - `orchestrator/orchestrator/execution/git_bundle_utils.py` — shared Git bundle errors, revision validation, ancestry checks, and subprocess helpers.
