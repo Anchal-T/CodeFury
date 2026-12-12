@@ -13,7 +13,7 @@ def build_runtime(
     execution: ExecutionConfig, *, runner: Runner
 ) -> ProcessRuntime | DockerRuntime | KubernetesRuntime:
     if execution.runtime == "process":
-        return ProcessRuntime()
+        return ProcessRuntime(scrub_env_names=execution.credential_env_names())
     if execution.runtime == "docker":
         if not callable(getattr(runner, "build_args", None)):
             raise ValueError(

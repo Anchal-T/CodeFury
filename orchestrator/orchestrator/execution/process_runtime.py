@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
 from orchestrator.execution.executor import ExecutionRequest
@@ -15,6 +15,9 @@ class ProcessRuntime:
     """Run the agent and tests directly in the service-owned worktree."""
 
     kind = "process"
+
+    def __init__(self, scrub_env_names: Collection[str] = ()) -> None:
+        self.scrub_env_names = tuple(scrub_env_names)
 
     def prepare(
         self,
@@ -78,7 +81,10 @@ class ProcessRuntime:
             raise TypeError("ProcessRuntime requires a worktree path session")
         worker = runner.run(request.prompt, cwd=session)
         tests = run_tests(
-            list(request.test_command), cwd=session, timeout=request.test_timeout_s
+            list(request.test_command),
+            cwd=session,
+            timeout=request.test_timeout_s,
+            scrub_env_names=self.scrub_env_names,
         )
         return RuntimeResult(worker=worker, tests=tests)
 

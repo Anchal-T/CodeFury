@@ -41,8 +41,8 @@ from orchestrator.config_models import (
     canonical_worker_endpoint_key,
     parse_cpu_millicores,
     parse_memory_bytes,
+    validate_worker_endpoint,
 )
-from orchestrator.execution.service_auth import validate_worker_endpoint
 
 logger = logging.getLogger(__name__)
 

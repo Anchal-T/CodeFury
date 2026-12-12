@@ -44,7 +44,6 @@ from orchestrator.execution.remote_executor import RemoteExecutor
 from orchestrator.execution.review_delivery import ReviewDeliverer, pinned_remote
 from orchestrator.execution.scheduler import NoCapacityError
 from orchestrator.execution.serialization import execution_request_from_json
-from orchestrator.execution.service_auth import resolve_endpoint_token
 from orchestrator.execution.worktree_manager import WorktreeManager
 
 logger = logging.getLogger(__name__)
@@ -122,10 +121,7 @@ class DistributedExecutor:
                     poll_interval_s=poll_interval_s,
                     connection_recovery_deadline_s=connection_recovery_deadline_s,
                     max_backoff_s=max_backoff_s,
-                    auth_token=resolve_endpoint_token(
-                        node.base_url, auth_token_env=node.auth_token_env
-                    ),
-                    tls_ca_file=node.tls_ca_file,
+                    credentials=node.credentials,
                 )
                 for node in self.nodes
             }

@@ -8,7 +8,6 @@ from uuid import uuid4
 import pytest
 import yaml
 from click.testing import CliRunner
-
 from orchestrator.contracts import Task
 from orchestrator.execution.runner import worker_environment
 from orchestrator.graph.decompose import (
@@ -45,6 +44,14 @@ def test_child_environment_scrubs_service_tokens(monkeypatch):
 
     custom = {"CODEFURY_WORKER_READ_TOKEN": "read-secret", "OTHER": "yes"}
     assert worker_environment(custom) == {"OTHER": "yes"}
+
+    # A configured per-endpoint token env name (custom token_env in YAML)
+    # is scrubbed too when the runner plumbing passes it through.
+    monkeypatch.delenv("CODEFURY_WORKER_TOKEN", raising=False)
+    custom_named = {"CUSTOM_NODE_TOKEN": "node-secret", "OTHER": "yes"}
+    assert worker_environment(
+        custom_named, scrub_env_names={"CUSTOM_NODE_TOKEN"}
+    ) == {"OTHER": "yes"}
 
 
 @pytest.mark.skipif(not DSN, reason="set TEST_POSTGRES_DSN")

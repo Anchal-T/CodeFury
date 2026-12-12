@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Mapping
 
@@ -33,10 +34,12 @@ class AgentCliRunner:
         command: list[str] | None = None,
         timeout: float = 1800.0,
         env: Mapping[str, str] | None = None,
+        scrub_env_names: Collection[str] = (),
     ) -> None:
         self.command = list(command) if command else ["zcode"]
         self.timeout = timeout
         self.env = dict(env) if env else None
+        self.scrub_env_names = tuple(scrub_env_names)
 
     def build_args(self, prompt: str) -> list[str]:
         """Insert the prompt into the command.
@@ -63,7 +66,7 @@ class AgentCliRunner:
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=worker_environment(self.env),
+            env=worker_environment(self.env, scrub_env_names=self.scrub_env_names),
         )
         timed_out = False
         try:

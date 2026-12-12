@@ -14,6 +14,10 @@ from typing import Any, Self
 import httpx
 
 from orchestrator import telemetry
+from orchestrator.config_models import (
+    WorkerEndpointCredentials,
+    validate_worker_endpoint,
+)
 from orchestrator.execution.base_git_bundle import create_base_git_bundle
 from orchestrator.execution.executor import (
     ExecutionConflictError,
@@ -31,7 +35,6 @@ from orchestrator.execution.serialization import (
     execution_request_to_json,
     execution_result_from_json,
 )
-from orchestrator.execution.service_auth import httpx_verify, validate_worker_endpoint
 from orchestrator.execution.worktree_manager import WorktreeManager
 
 _TERMINAL_STATES = {"succeeded", "failed", "timed_out", "cancelled"}
@@ -62,19 +65,17 @@ class RemoteExecutor:
         connection_recovery_deadline_s: float = 60.0,
         max_backoff_s: float = 5.0,
         client: httpx.Client | None = None,
-        auth_token: str | None = None,
-        tls_verify: bool = True,
-        tls_ca_file: str | Path | None = None,
+        credentials: WorkerEndpointCredentials | None = None,
     ) -> None:
         endpoint = validate_worker_endpoint(base_url, label="RemoteExecutor base_url")
-        cleaned_token = auth_token.strip() if auth_token else None
-        if endpoint.requires_authentication and not cleaned_token:
+        self._credentials = credentials or WorkerEndpointCredentials()
+        cleaned_token = self._credentials.token_for(endpoint)
+        if client is not None and endpoint.requires_authentication:
             raise ValueError(
-                "RemoteExecutor requires service authentication for "
-                "non-loopback endpoints; pass auth_token "
-                "(see CODEFURY_WORKER_TOKEN)"
+                "pre-built HTTP clients are only supported for loopback "
+                "endpoints; pass credentials so token handling and TLS "
+                "verification stay managed by WorkerEndpointCredentials"
             )
-        verify = httpx_verify(tls_verify=tls_verify, tls_ca_file=tls_ca_file)
         if (
             not math.isfinite(request_timeout_s)
             or not math.isfinite(poll_interval_s)
@@ -98,7 +99,9 @@ class RemoteExecutor:
         self.max_backoff_s = max_backoff_s
         self._auth_token = cleaned_token
         self._client = client or httpx.Client(
-            base_url=self.base_url, timeout=request_timeout_s, verify=verify
+            base_url=self.base_url,
+            timeout=request_timeout_s,
+            verify=self._credentials.verify(),
         )
         self._owns_client = client is None
         self._lock = Lock()
@@ -461,10 +464,12 @@ class RemoteExecutor:
                 if content is not None:
                     kwargs["content"] = content
                 request_headers = dict(headers or {})
-                if self._auth_token and not any(
+                if not any(
                     key.lower() == "authorization" for key in request_headers
                 ):
-                    request_headers["Authorization"] = f"Bearer {self._auth_token}"
+                    request_headers.update(
+                        self._credentials.authorization_headers(self._auth_token)
+                    )
                 if content_type is not None:
                     request_headers["Content-Type"] = content_type
                 if request_headers:

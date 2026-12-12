@@ -13,10 +13,6 @@ import httpx
 from orchestrator.config_models import (
     WorkerNodeConfig,
     canonical_worker_endpoint_key,
-)
-from orchestrator.execution.service_auth import (
-    httpx_verify,
-    resolve_endpoint_token,
     validate_worker_endpoint,
 )
 
@@ -56,7 +52,9 @@ class NodeRegistry:
                 raise ValueError("worker node IDs must be nonempty strings")
             if not isinstance(node.base_url, str) or not node.base_url.strip():
                 raise ValueError(f"worker node {node.node_id!r} must have a base URL")
-            _validate_loopback_base_url(node.base_url, node.node_id)
+            validate_worker_endpoint(
+                node.base_url, label=f"worker node {node.node_id!r} base URL"
+            )
             endpoint_key = canonical_worker_endpoint_key(node.base_url)
             if endpoint_key in endpoint_ids:
                 raise ValueError(
@@ -66,18 +64,22 @@ class NodeRegistry:
             endpoint_ids[endpoint_key] = node.node_id
 
         self.timeout_s = float(timeout_s)
-        self._client = client or httpx.Client(
-            timeout=self.timeout_s, verify=httpx_verify()
-        )
+        self._tokens: dict[str, str | None] = {}
+        for node in self._nodes:
+            endpoint = validate_worker_endpoint(
+                node.base_url, label=f"worker node {node.node_id!r} base URL"
+            )
+            self._tokens[node.node_id] = node.credentials.token_for(endpoint)
+            if client is not None and endpoint.requires_authentication:
+                raise ValueError(
+                    "pre-built HTTP clients are only supported for loopback "
+                    "worker nodes; managed credentials own token handling "
+                    "and TLS verification for remote nodes"
+                )
+        self._client = client or httpx.Client(timeout=self.timeout_s, verify=True)
         self._owns_client = client is None
         self._injected_client = client is not None
         self._per_node_clients: dict[str, httpx.Client] = {}
-        self._tokens: dict[str, str | None] = {
-            node.node_id: resolve_endpoint_token(
-                node.base_url, auth_token_env=node.auth_token_env
-            )
-            for node in self._nodes
-        }
         self._service_ids: dict[str, str] = {}
         self._lock = Lock()
 
@@ -88,8 +90,7 @@ class NodeRegistry:
             existing = self._per_node_clients.get(node.node_id)
             if existing is None:
                 existing = httpx.Client(
-                    timeout=self.timeout_s,
-                    verify=httpx_verify(tls_ca_file=node.tls_ca_file),
+                    timeout=self.timeout_s, verify=node.credentials.verify()
                 )
                 self._per_node_clients[node.node_id] = existing
             return existing
@@ -133,7 +134,7 @@ class NodeRegistry:
     def _probe_node(self, node: WorkerNodeConfig) -> WorkerNodeStatus:
         try:
             token = self._tokens.get(node.node_id)
-            headers = {"Authorization": f"Bearer {token}"} if token else None
+            headers = node.credentials.authorization_headers(token) or None
             response = self._client_for(node).get(
                 f"{node.base_url.rstrip('/')}/health",
                 timeout=self.timeout_s,
@@ -200,9 +201,3 @@ def _offline(node: WorkerNodeConfig) -> WorkerNodeStatus:
         capacity_slots=0,
         active_executions=0,
     )
-
-
-def _validate_loopback_base_url(base_url: str, node_id: str) -> None:
-    # Name retained for call-site readability; rules are the shared ANC-24
-    # endpoint rules (HTTPS anywhere, HTTP loopback-only).
-    validate_worker_endpoint(base_url, label=f"worker node {node_id!r} base URL")

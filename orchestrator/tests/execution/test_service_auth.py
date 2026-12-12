@@ -1,22 +1,26 @@
-"""Scoped service authentication, endpoint rules, and redaction (ANC-24)."""
+"""Scoped tokens, endpoint rules, and credential resolution (ANC-24).
+
+Endpoint shapes and ``WorkerEndpointCredentials`` live in ``config_models``;
+request authentication lives in ``execution/service_auth``.
+"""
 
 from __future__ import annotations
 
 import pytest
-from orchestrator.execution.redaction import redact_secrets
-from orchestrator.execution.service_auth import (
+from orchestrator.config_models import (
     ENV_FULL_TOKEN,
     ENV_READ_TOKEN,
+    WorkerEndpointCredentials,
+    is_loopback_host,
+    validate_worker_endpoint,
+)
+from orchestrator.execution.service_auth import (
     FULL_SCOPES,
     SCOPE_EXECUTE,
     SCOPE_READ,
     SCOPE_REVIEW,
     ServiceAuthenticator,
     ServiceAuthError,
-    httpx_verify,
-    is_loopback_host,
-    resolve_endpoint_token,
-    validate_worker_endpoint,
 )
 
 
@@ -64,11 +68,49 @@ def test_loopback_detection() -> None:
     assert not is_loopback_host(None)
 
 
-def test_tls_verification_cannot_be_disabled() -> None:
-    with pytest.raises(ValueError, match="must not be disabled"):
-        httpx_verify(tls_verify=False)
-    assert httpx_verify() is True
-    assert httpx_verify(tls_ca_file="/tmp/ca.pem") == "/tmp/ca.pem"
+def test_credentials_verify_is_always_on() -> None:
+    import ssl
+
+    context = WorkerEndpointCredentials().verify()
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+    with_ca = WorkerEndpointCredentials(
+        tls_ca_file=ssl.get_default_verify_paths().cafile
+    ).verify()
+    assert with_ca.verify_mode == ssl.CERT_REQUIRED
+
+
+def test_credentials_headers_and_scrub_names() -> None:
+    credentials = WorkerEndpointCredentials(token_env="CUSTOM_TOKEN")
+    assert credentials.authorization_headers(None) == {}
+    assert credentials.authorization_headers("abc") == {
+        "Authorization": "Bearer abc"
+    }
+    assert credentials.env_names_to_scrub() == frozenset(
+        {ENV_FULL_TOKEN, ENV_READ_TOKEN, "CUSTOM_TOKEN"}
+    )
+
+
+def test_credentials_token_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    remote = validate_worker_endpoint(
+        "https://worker.internal:8765", label="test endpoint"
+    )
+    loopback = validate_worker_endpoint(
+        "http://127.0.0.1:8765", label="test endpoint"
+    )
+    monkeypatch.delenv(ENV_FULL_TOKEN, raising=False)
+    with pytest.raises(ValueError, match="CODEFURY_WORKER_TOKEN"):
+        WorkerEndpointCredentials().token_for(remote)
+    assert WorkerEndpointCredentials().token_for(loopback) is None
+
+    monkeypatch.setenv(ENV_FULL_TOKEN, "from-env")
+    assert WorkerEndpointCredentials().token_for(remote) == "from-env"
+    monkeypatch.setenv("CUSTOM_TOKEN", "custom")
+    assert (
+        WorkerEndpointCredentials(token_env="CUSTOM_TOKEN").token_for(remote)
+        == "custom"
+    )
 
 
 def test_authenticator_scopes_and_failures() -> None:
@@ -127,58 +169,3 @@ def test_same_token_in_both_env_slots_gets_full_scopes() -> None:
         {ENV_FULL_TOKEN: "shared", ENV_READ_TOKEN: "shared"}
     )
     assert auth.authenticate("Bearer shared") == FULL_SCOPES
-
-
-def test_resolve_endpoint_token_requires_auth_for_remote(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(ENV_FULL_TOKEN, raising=False)
-    with pytest.raises(ValueError, match="CODEFURY_WORKER_TOKEN"):
-        resolve_endpoint_token(
-            "https://worker.internal:8765", auth_token_env=None
-        )
-    monkeypatch.setenv(ENV_FULL_TOKEN, "from-env")
-    assert (
-        resolve_endpoint_token(
-            "https://worker.internal:8765", auth_token_env=None
-        )
-        == "from-env"
-    )
-    monkeypatch.setenv("CUSTOM_TOKEN", "custom")
-    assert (
-        resolve_endpoint_token(
-            "https://worker.internal:8765", auth_token_env="CUSTOM_TOKEN"
-        )
-        == "custom"
-    )
-
-
-def test_resolve_endpoint_token_allows_loopback_development(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv(ENV_FULL_TOKEN, raising=False)
-    assert (
-        resolve_endpoint_token("http://127.0.0.1:8765", auth_token_env=None)
-        is None
-    )
-
-
-@pytest.mark.parametrize(
-    ("text", "secret"),
-    [
-        ("Authorization: Bearer abc123def", "abc123def"),
-        ("token=hunter2", "hunter2"),
-        ("password: hunter2", "hunter2"),
-        ("api_key=AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
-        ("CODEFURY_WORKER_TOKEN=supersecretvalue", "supersecretvalue"),
-        ("connect postgres://user:p4ss@db.internal/x", "p4ss"),
-        ("-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----", "abc"),
-    ],
-)
-def test_redact_secrets_masks_secret_shapes(text: str, secret: str) -> None:
-    redacted = redact_secrets(text)
-    assert secret not in redacted
-    assert "***" in redacted
-
-
-def test_redact_secrets_leaves_ordinary_text_alone() -> None:
-    text = "execution failed after 3 attempts for task worker-1"
-    assert redact_secrets(text) == text
