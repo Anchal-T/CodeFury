@@ -157,6 +157,11 @@ class AssignmentStore:
         with self._transaction() as connection:
             return self.reserve_or_get_on(connection, request, candidates, runtime)
 
+    @property
+    def admission_enabled(self) -> bool:
+        """Local assignments are not subject to shared admission limits."""
+        return False
+
     def _check_admission(self, connection, request: ExecutionRequest) -> None:
         """Local SQLite has no shared admission policy."""
 
