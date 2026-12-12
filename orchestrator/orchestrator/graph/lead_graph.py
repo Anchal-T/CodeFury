@@ -203,17 +203,23 @@ def build_lead_graph(
             lead_task.status = "in_progress"
             store.save_task(lead_task)
             planning_context = ""
-            if domains_dir is not None and lead_task.domain:
-                planning_context = knowledge.read_latest(
-                    domains_dir / lead_task.domain / "repo_map.md"
+            shared = getattr(store, "role_context", None)
+            if shared is not None:
+                planning_context = await asyncio.to_thread(
+                    shared.plan, "lead", lead_task, repo_id, base_sha_provider
                 )
-            # Tier-3 seam (Phase 7): top-k relevant history supplements the
-            # markdown context — markdown stays primary, vectors add recall.
-            history = recall_context(memory, lead_task.goal)
-            if history:
-                planning_context = (
-                    f"{planning_context}\n\n{history}" if planning_context else history
-                )
+            else:
+                if domains_dir is not None and lead_task.domain:
+                    planning_context = knowledge.read_latest(
+                        domains_dir / lead_task.domain / "repo_map.md"
+                    )
+                # Tier-3 seam (Phase 7): top-k relevant history supplements the
+                # markdown context — markdown stays primary, vectors add recall.
+                history = recall_context(memory, lead_task.goal)
+                if history:
+                    planning_context = (
+                        f"{planning_context}\n\n{history}" if planning_context else history
+                    )
             children = decomposer.decompose(lead_task, context=planning_context)
             if not children:
                 blockers = ["lead produced no manager tasks"]

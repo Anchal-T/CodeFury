@@ -1,8 +1,8 @@
 # Pinned repository index (ANC-22)
 
 Use this from the **trusted coordinator**, not a worker or an unauthenticated
-endpoint. It does not run at publication time or inject anything into agents'
-prompts. The existing `reindex` and `recall` commands index history, not Git.
+endpoint. Building is explicit. Sharing with agents is [opt-in](#role-aware-context-anc-23).
+The existing `reindex` and `recall` commands index history, not Git.
 
 ## Build and query
 
@@ -93,3 +93,66 @@ fixture, not a latency target or an estimate of performance on other projects.
   all ten benchmark queries over 143 stored 384-dimensional vectors across both
   revisions. That checks ranking parity only, not speed or approximate recall.
   Keep the existing NumPy scorer and avoid extension privileges at this size.
+
+## Role-aware context (ANC-23)
+
+Off by default. To enable, build the index for the exact worker base and set
+`CODEFURY_CONTEXT_POLICY` to an absolute path to an operator-owned JSON file
+**outside the checkout**. For example:
+
+```json
+{
+  "tenant": "demo",
+  "repo": "/srv/checkout",
+  "semantic": false,
+  "roles": {
+    "worker": {"paths": ["src/billing", "domains/backend/repo_map.md"], "max_tokens": 1000},
+    "manager": {"paths": ["src/billing"], "reports": true, "max_tokens": 1500},
+    "lead": {"paths": ["domains/backend/repo_map.md"], "reports": true},
+    "architect": {"paths": ["domains/PROJECT_STATE.md", "REPO_MAP.md"]}
+  }
+}
+```
+
+Use the same tenant, canonical absolute coordinator Git root, exclusion settings
+and semantic mode as the build. Invoke `run`, `manage`, `lead` or `start` as
+usual. Refresh the index after publication to share the new revision. Missing
+grants deny access. Paths denote exact relative files or directories with
+component boundaries, not wildcard patterns. Keep grants narrow: a map file
+can itself describe other files. Do not put database credentials in the checkout.
+
+- Workers receive the strongest authorized code match, callers, explicitly
+  permitted direct-dependency reports and a matching map. Each attempt uses
+  its dispatch base, not the checkout's current HEAD. PostgreSQL pins the
+  evidence (even an empty result) by grant, task, revision and attempt so
+  a late index cannot silently change a previously generated prompt.
+- Managers prioritize reports and references. Leads prioritize domain maps.
+  Architects get maps and optionally reports, not source snippets. Planning
+  uses the coordinator's HEAD at the planning step. Built-in static planners
+  accept the context argument but still use the supplied goals as their plan.
+- Sharing a worker report requires an explicit `reports` grant. Only scoped
+  successful attempts, accepted at this **exact** project revision, qualify.
+  The receipt includes task ID, fencing token, tested worker SHA, goal, token
+  usage and pass status, never raw worker output. No retroactive attribution
+  of older reports. Workers and managers/leads only see their own domain;
+  architects can read across domains if explicitly granted. The 20 most
+  recent qualifying reports are considered for relevance. A concurrent move
+  of the publication ref can omit a receipt rather than mislabel its revision.
+- `max_tokens` (0–8192, default 1600) covers only added evidence, including
+  the warning, revision and JSON records. Each UTF-8 byte is charged as one
+  token, a conservative ceiling for byte-level BPE, not a provider-specific
+  tokenizer. Only excerpts shrink; provenance is kept intact or omitted with
+  the whole record. Each excerpt is at most 360 characters.
+- Invalid policy files are configuration errors. Missing snapshots, lookup
+  errors or a mismatched repository omit evidence, never substitute current
+  disk contents or global vector history. Use `semantic: true` with a
+  `--semantic` index and a locally available model for hybrid retrieval.
+
+This controls additional context, not OS access. Local worker and test children
+do not inherit `CODEFURY_CONTEXT_POLICY`, `CODEFURY_DATABASE_URL`, `DATABASE_URL`
+or `TEST_POSTGRES_DSN` in scoped mode. A local process running under the same
+OS user is **not** a tenant sandbox. Protect grants and credentials, provision
+separate control-plane state for unrelated tenants (existing task IDs are
+global), and run untrusted workers in isolation. The grant file is a trusted
+operator input, not an identity provider. Attempt pins and receipts are durable
+cache data and are not automatically evicted.

@@ -24,6 +24,7 @@ from orchestrator.graph.outcome_recorder import (
     OutcomeRecorder,
     RecordRequest,
 )
+from orchestrator.graph.worker_attempt_leases import record_publication
 from orchestrator.memory.store import StateStore
 
 if TYPE_CHECKING:
@@ -87,6 +88,7 @@ def _review_passing_report(
             status="failed", task_id=task.id, blockers=(blocker,)
         )
     else:
+        record_publication(store, worktrees, report)
         resolve()
         if runlog is not None:
             runlog.event("merge", task_id=task.id)

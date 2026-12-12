@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 from orchestrator.config_models import DEFAULT_FORBIDDEN_GLOBS
@@ -128,7 +129,13 @@ class RepositoryIndex:
         }
 
     def search(
-        self, revision: str, query: str, *, references: bool = False, limit: int = 5
+        self,
+        revision: str,
+        query: str,
+        *,
+        references: bool = False,
+        limit: int = 5,
+        allow_path: Callable[[str], bool] | None = None,
     ) -> list[dict]:
         revision = _validate_sha(revision, "search revision")
         if not 1 <= limit <= 100:
@@ -148,7 +155,11 @@ class RepositoryIndex:
                     rows.itersize = 16
                     rows.execute(_CANDIDATES, scope)
                     return rank(
-                        rows,
+                        (
+                            row
+                            for row in rows
+                            if allow_path is None or allow_path(row["path"])
+                        ),
                         revision,
                         query.strip(),
                         model=self._model,

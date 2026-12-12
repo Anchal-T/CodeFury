@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -27,6 +28,9 @@ def create_state_store(
     config: Config, config_base: Path
 ) -> "StateStore | PostgresStateStore":
     """Build a local SQLite store or the configured shared PostgreSQL store."""
+    scoped = "CODEFURY_CONTEXT_POLICY" in os.environ
+    if scoped and config.storage.backend != "postgres":
+        raise ValueError("scoped context requires PostgreSQL")
     if config.storage.backend == "sqlite":
         from orchestrator.memory.store import StateStore
 
@@ -34,5 +38,13 @@ def create_state_store(
     if config.storage.backend == "postgres":
         from orchestrator.memory.postgres_store import PostgresStateStore
 
-        return PostgresStateStore(require_postgres_dsn(config.storage))
+        store = PostgresStateStore(require_postgres_dsn(config.storage))
+        if scoped:
+            from orchestrator.memory.role_context import load_context
+
+            store.role_context = load_context(
+                store.dsn, tuple(config.critic.forbidden_globs),
+                domains_dir=(config_base / config.paths.domains).resolve(),
+            )
+        return store
     raise ValueError(f"unknown storage backend {config.storage.backend!r}")

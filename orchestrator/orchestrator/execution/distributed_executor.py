@@ -649,6 +649,10 @@ class DistributedExecutor:
             )
         return None
 
+    def context_revision(self, request: ExecutionRequest) -> str:
+        effective, _, _ = self._effective_remote_request(request)
+        return effective.base_sha
+
     def _effective_remote_request(
         self, request: ExecutionRequest
     ) -> tuple[ExecutionRequest, bool, str | None]:

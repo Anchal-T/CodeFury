@@ -6,13 +6,16 @@ import threading
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from orchestrator.contracts import Report, Task
 from orchestrator.memory import schedule_persistence
 from orchestrator.memory.postgres_attempts import AttemptLease, PostgresAttemptStore
 from orchestrator.memory.postgres_merge_queue import PostgresMergeQueue
 from orchestrator.memory.postgres_state_schema import apply_migrations
+
+if TYPE_CHECKING:
+    from orchestrator.memory.role_context import RoleContext
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,7 @@ class PostgresStateStore:
     """Persist task and report state in a shared PostgreSQL database."""
 
     requires_selector_event_loop = True
+    role_context: RoleContext | None = None
 
     def __init__(self, dsn: str) -> None:
         if not isinstance(dsn, str) or not dsn.strip():

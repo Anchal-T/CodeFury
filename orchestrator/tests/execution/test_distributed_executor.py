@@ -636,6 +636,7 @@ def test_cross_node_manager_retry_restores_reviewed_branch_tip(tmp_path: Path) -
         statuses[0] = _status(_NODE_CONFIGS[0], active=1, capacity=1)
         retry_request = _request("reviewed-retry", 2)
         effective_request = replace(retry_request, base_sha=previous_sha)
+        assert executor.context_revision(retry_request) == previous_sha
         retry_handle = executor.submit(retry_request)
         retry_remote_id = "worker-b-reviewed-retry-2"
         remotes["worker-b"].results[retry_remote_id] = _result(
