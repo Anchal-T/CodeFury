@@ -2,6 +2,9 @@
 !docker/
 !docker/worker.Dockerfile
 !docker/worker_runtime.py
+!docker/cache_server.py
+!docker/cache_store.py
+!docker/cache_capacity.py
 !orchestrator/
 !orchestrator/scripts/
 !orchestrator/scripts/fake_worker.py

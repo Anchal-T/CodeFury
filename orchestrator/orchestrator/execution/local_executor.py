@@ -20,11 +20,10 @@ from orchestrator.execution.executor import (
     ExecutionState,
 )
 from orchestrator.execution.git_bundle import import_execution_bundle
-from orchestrator.execution.kubernetes_runtime import KubernetesRuntime
 from orchestrator.execution.process_runtime import ProcessRuntime
 from orchestrator.execution.registry import ExecutionRegistry
 from orchestrator.execution.runner import Runner, RunnerResult
-from orchestrator.execution.runtime import RuntimeResult, WorkerRuntime
+from orchestrator.execution.runtime import RuntimeResult, SharedArtifactRuntime, WorkerRuntime
 from orchestrator.execution.s3_artifacts import S3Artifacts, StorageUnavailable
 from orchestrator.execution.staged_result import decode_staged
 from orchestrator.execution.tests_runner import TestResult
@@ -64,10 +63,12 @@ class LocalExecutor:
             raise ValueError("worker_timeout_s must be a positive finite number")
         self._durable_lifecycle: DurableExecutionLifecycle | None = None
         self.shared_artifacts = shared_artifacts
+        self._shared_runtime: SharedArtifactRuntime | None = None
         if shared_artifacts is not None:
-            if not isinstance(self.runtime, KubernetesRuntime) or execution_store is None:
-                raise ValueError("S3 artifacts require a durable Kubernetes Worker Service")
-            self.runtime.shared = shared_artifacts
+            if not isinstance(self.runtime, SharedArtifactRuntime) or execution_store is None:
+                raise ValueError("shared artifacts require a durable shared-artifact runtime")
+            self.runtime.configure_artifacts(shared_artifacts)
+            self._shared_runtime = self.runtime
         if execution_store is not None:
             execution_store.bind_repository(self.repo_id, self._repo_root)
             execution_store.bind_artifacts(shared_artifacts.identity if shared_artifacts else None)
@@ -310,7 +311,7 @@ class LocalExecutor:
             commit_sha = self.worktrees.branch_tip(request.task_id)
             if (
                 self.shared_artifacts and runtime_result.transfer_sha is None
-                and commit_sha != request.base_sha
+                and commit_sha.lower() != request.base_sha.lower()
             ):
                 raise RuntimeError("worker branch changed without a staged bundle")
             try:
@@ -325,8 +326,8 @@ class LocalExecutor:
         except Exception as exc:
             failure = exc
         finally:
-            if session is not None and self.shared_artifacts:
-                session.temp_dir.cleanup()
+            if session is not None and self._shared_runtime is not None:
+                self._shared_runtime.release_staging(session)
             elif session is not None:
                 cleanup_succeeded = True
                 for teardown in (self.runtime.terminate, self.runtime.cleanup):
