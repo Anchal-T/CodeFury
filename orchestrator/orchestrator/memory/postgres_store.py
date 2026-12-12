@@ -147,10 +147,12 @@ class PostgresStateStore:
                 self.connection().execute, "%s", task_id)
 
     def ready_tasks(self, parent_id: str | None = None) -> list[Task]:
-        """Pending tasks whose dependencies are all done, in save order."""
+        """Ready tasks by descending priority, in save order for ties."""
         with self._lock:
             payloads = schedule_persistence.fetch_ready_payloads(
-                self.connection().execute, "%s", parent_id, order_by="t.insertion_id")
+                self.connection().execute, "%s", parent_id,
+                order_by="COALESCE((t.payload::jsonb ->> 'priority')::int, 0) DESC, t.insertion_id",
+            )
         return [Task.model_validate_json(payload) for payload in payloads]
 
     def _record_schedule_event(

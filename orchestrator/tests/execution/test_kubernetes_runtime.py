@@ -356,6 +356,10 @@ def _owned_pod(pod_name: str, execution_id: str, uid: str = "pod-uid-1") -> dict
             "name": pod_name,
             "namespace": _NAMESPACE,
             "uid": uid,
+            "ownerReferences": [{
+                "kind": "Job", "name": job_name_for("svc1", execution_id),
+                "uid": "job-uid-1", "controller": True,
+            }],
             "labels": {
                 "io.codefury.managed": "true",
                 "io.codefury.runtime": "kubernetes",
@@ -557,8 +561,9 @@ def test_prepare_cache_miss_falls_back_and_populates(tmp_path: Path, git_init: A
     )
     assert isinstance(session2, _KubernetesSession)
     assert any(remote == "/tmp/base.bundle" for _pod, _local, remote in client2.cp_to_calls)
-    assert any(str(remote).startswith("/cache/.tmp/") for _p, _l, remote in client2.cp_to_calls)
-    assert any("publish" in argv for _pod, argv, _i, _t in client2.exec_calls)
+    [(_, argv, data, _)] = [call for call in client2.exec_calls if "publish" in call[1]]
+    assert data and len(data) == int(argv[3])
+    assert not any(remote.startswith("/cache/") for _, _, remote in client2.cp_to_calls)
 
 
 def test_prepare_populate_failure_is_swallowed(tmp_path: Path, git_init: Any) -> None:

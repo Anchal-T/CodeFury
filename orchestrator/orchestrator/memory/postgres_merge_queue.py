@@ -81,6 +81,9 @@ class PostgresMergeQueue:
         if task.status == "done" and (not row or row["outcome"] == "merged"):
             apply(task, report, attempt)  # Verify only, including pre-queue merges.
             return
+        if task.status == "failed" and row is None:
+            # A terminal pre-queue failure can be acknowledged but never republished.
+            raise RuntimeError("previous publication failed")
         if task.status == "failed" and row:
             if row["outcome"] == "conflict":
                 raise MergeConflictError(row["error"], row["conflicts"])

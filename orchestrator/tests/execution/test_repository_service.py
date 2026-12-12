@@ -299,3 +299,15 @@ def test_done_replay_after_target_rollback_does_not_claim_success(case):
     with pytest.raises(AttemptLeaseLostError):
         case.review()
     assert case.tip("HEAD") == case.base
+
+
+def test_recover_failed_decision_without_republishing(case):
+    # Simulate a crash after the status commit but before DAG completion.
+    case.state.set_task_status(case.task.id, "failed")
+    case.state.close()
+    with pytest.raises(AttemptLeaseLostError):
+        case.review(case.report.model_copy(update={"summary": "changed"}))
+    outcome = case.review()
+    assert outcome.status == "failed" and "previous publication failed" in outcome.blockers[0]
+    assert case.tip("HEAD") == case.base
+    assert case.resolved == [(case.task.id, 1, False)]

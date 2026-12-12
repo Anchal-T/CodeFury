@@ -110,6 +110,9 @@ class FakeClient(KubectlClient):
                     "namespace": "test-ns",
                     "uid": f"uid-{pod_name}",
                     "labels": labels,
+                    "ownerReferences": [{
+                        "kind": "Job", "name": name, "uid": metadata["uid"], "controller": True,
+                    }],
                 },
                 "spec": {"nodeName": "node-1"},
                 "status": {"phase": "Running", "podIP": "10.0.0.9"},
@@ -158,9 +161,12 @@ class FakeClient(KubectlClient):
         *,
         container: str | None = None,
         input_bytes: bytes | None = None,
+        input_file: Path | None = None,
         timeout_s: float | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         del container
+        if input_file is not None:
+            input_bytes = input_file.read_bytes()
         argv_list = list(argv)
         self.exec_calls.append((pod, argv_list, input_bytes, timeout_s))
         error = self.exec_errors.get(tuple(argv_list))
