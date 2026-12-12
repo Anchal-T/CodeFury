@@ -8,7 +8,11 @@ and routes through the normal retry or failure path instead of merging.
 
 from __future__ import annotations
 
-from orchestrator.contracts import Report
+import asyncio
+from collections.abc import Callable
+from typing import ParamSpec, TypeVar
+
+from orchestrator.contracts import CONFLICT_BLOCKER_PREFIX, Report
 
 MISSING_REVIEWED_SHA_BLOCKER = (
     "reviewed commit SHA missing; cannot verify the branch tip before merge"
@@ -22,3 +26,23 @@ def require_reviewed_tip(report: Report) -> Report:
             update={"blockers": [*report.blockers, MISSING_REVIEWED_SHA_BLOCKER]}
         )
     return report
+
+
+def conflict_blocker(task_id: str, paths: list[str]) -> str:
+    """Keep conflict routing identical across live and recovered decisions."""
+    files = ", ".join(paths) or "unknown files"
+    return f"{CONFLICT_BLOCKER_PREFIX} for {task_id}: files: {files}"
+
+
+_P = ParamSpec("_P")
+_Result = TypeVar("_Result")
+
+
+async def run_review(
+    state: object, review: Callable[_P, _Result], /, *args: _P.args, **kwargs: _P.kwargs
+) -> _Result:
+    """Await serialized publication without blocking other graphs on integration tests."""
+    if callable(getattr(state, "merge_queue", None)):
+        return await asyncio.to_thread(review, *args, **kwargs)
+    # Local SQLite connections may be bound to the event-loop thread.
+    return review(*args, **kwargs)

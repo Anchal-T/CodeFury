@@ -1,0 +1,91 @@
+# Optional ANC-18 projection. No finalizers: the owning Job takes the CR with it.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: codefuryexecutions.codefury.io
+spec:
+  group: codefury.io
+  scope: Namespaced
+  names: {kind: CodeFuryExecution, singular: codefuryexecution, plural: codefuryexecutions}
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - {name: Job, type: string, jsonPath: .status.jobPhase}
+        - {name: Pod, type: string, jsonPath: .status.podPhase}
+        - {name: Conflict, type: string, jsonPath: .status.conflict}
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [executionID, serviceID, jobUID]
+              x-kubernetes-validations:
+                - rule: self == oldSelf
+                  message: An execution binding cannot be changed
+              properties:
+                executionID: {type: string, minLength: 1, maxLength: 128}
+                serviceID: {type: string, minLength: 1, maxLength: 128}
+                jobUID: {type: string, minLength: 1, maxLength: 128}
+            status:
+              type: object
+              properties:
+                observedGeneration: {type: integer, format: int64}
+                jobPhase:
+                  type: string
+                  enum: [Missing, Pending, Active, Complete, Failed, Terminating, Unknown]
+                podPhase:
+                  type: string
+                  enum: [Missing, Pending, Running, Succeeded, Failed, Terminating, Unknown]
+                conflict:
+                  type: string
+                  enum: ["", Binding, DuplicateJob, JobIdentity, DuplicatePod, PodIdentity]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: codefury-observer, namespace: codefury-workers}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: codefury-observer, namespace: codefury-workers}
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["codefury.io"]
+    resources: ["codefuryexecutions"]
+    verbs: ["list"]
+  - apiGroups: ["codefury.io"]
+    resources: ["codefuryexecutions/status"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: codefury-observer, namespace: codefury-workers}
+subjects:
+  - {kind: ServiceAccount, name: codefury-observer, namespace: codefury-workers}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: codefury-observer}
+---
+# Worker Service (not worker Pods) creates the binding after recording the UID.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: codefury-register-execution, namespace: codefury-workers}
+rules:
+  - apiGroups: ["codefury.io"]
+    resources: ["codefuryexecutions"]
+    verbs: ["create", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: codefury-register-execution, namespace: codefury-workers}
+subjects:
+  - {kind: ServiceAccount, name: codefury-controller, namespace: codefury-workers}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: codefury-register-execution}

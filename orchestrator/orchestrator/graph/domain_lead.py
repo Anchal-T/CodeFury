@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 from orchestrator.contracts import CONFLICT_BLOCKER_PREFIX, Report, Task
 from orchestrator.execution.attempt_heartbeat import AttemptLeaseLostError
+from orchestrator.execution.integration_gate import IntegrationGate
 from orchestrator.execution.merge_errors import MergeConflictError
 from orchestrator.execution.repository_service import RepositoryService
 from orchestrator.execution.worktree_manager import WorktreeManager
@@ -66,6 +67,7 @@ def lead_review(
     store: StateStore,
     execution_attempts: dict[str, int] | None = None,
     review_resolver: Callable[[str, int, bool], None] | None = None,
+    integration: IntegrationGate | None = None,
 ) -> LeadDecision:
     """Review the latest state of every manager/reconciliation task.
 
@@ -96,7 +98,8 @@ def lead_review(
         if report.tests_passed and not report.blockers and report.commit_sha is not None:
             try:
                 RepositoryService(worktrees, store).publish(
-                    recon.id, report, (execution_attempts or {}).get(recon.id, 1)
+                    recon.id, report, (execution_attempts or {}).get(recon.id, 1),
+                    integration=integration,
                 )
             except AttemptLeaseLostError:
                 raise  # Leave the active owner and its review untouched.

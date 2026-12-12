@@ -25,6 +25,7 @@ class S3Artifacts:
     def __init__(self, client: Any, bucket: str, service_id: str) -> None:
         self.client = client
         self.bucket = bucket
+        self.service_id = service_id
         self.prefix = f"codefury/v1/{service_id}"
 
     @classmethod
@@ -85,6 +86,12 @@ class S3Artifacts:
 
     def published(self, execution_id: str) -> bool:
         return self._read(self._key(execution_id, "manifest.json")) is not None
+
+    def publish_checkpoint(self, execution_id: str, metadata: bytes) -> None:
+        self._create(self._key(execution_id, "checkpoint.json"), metadata)
+
+    def checkpoint(self, execution_id: str) -> bytes | None:
+        return self._read(self._key(execution_id, "checkpoint.json"))
 
     def staged(self, execution_id: str) -> bytes | None:
         return self._read(self._key(execution_id, "staged"))

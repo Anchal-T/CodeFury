@@ -25,7 +25,11 @@ class TestResult:
 
 
 def run_tests(
-    test_command: list[str], cwd: Path, timeout: float = TEST_TIMEOUT_S
+    test_command: list[str],
+    cwd: Path,
+    timeout: float = TEST_TIMEOUT_S,
+    *,
+    env: dict[str, str] | None = None,
 ) -> TestResult:
     """Run the test command in the worktree (list-form, shell=False).
 
@@ -37,7 +41,8 @@ def run_tests(
             test_command,
             cwd=str(cwd),
             shell=False,
-            env=worker_environment(),
+            env=worker_environment(env),
+            check=False,
             capture_output=True,
             text=True,
             timeout=timeout,

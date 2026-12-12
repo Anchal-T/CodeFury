@@ -422,6 +422,14 @@ def load_config(path: Path | None = None) -> Config:
         ),
         concurrency=ConcurrencyConfig(
             max_workers=int(conc_raw.get("max_workers", ConcurrencyConfig.max_workers)),
+            global_slots=(
+                _positive_int(conc_raw, "global_slots", 1, prefix="concurrency")
+                if "global_slots" in conc_raw else None
+            ),
+            project_slots=(
+                _positive_int(conc_raw, "project_slots", 1, prefix="concurrency")
+                if "project_slots" in conc_raw else None
+            ),
         ),
         retries=RetryConfig(
             max_worker_retries=int(
@@ -491,6 +499,14 @@ def load_config(path: Path | None = None) -> Config:
             raise ValueError(
                 "execution.remote_url must be an HTTP localhost URL for this prototype"
             )
+    slots = config.concurrency
+    if slots.global_slots is not None or slots.project_slots is not None:
+        if slots.global_slots is None or slots.project_slots is None:
+            raise ValueError("set both concurrency.global_slots and concurrency.project_slots")
+        if slots.project_slots > slots.global_slots:
+            raise ValueError("concurrency.project_slots cannot exceed global_slots")
+        if config.storage.backend != "postgres" or config.execution.executor != "distributed":
+            raise ValueError("shared concurrency slots require distributed execution with postgres")
     if config.concurrency.max_workers < 1:
         raise ValueError(
             f"concurrency.max_workers must be >= 1, got {config.concurrency.max_workers}"

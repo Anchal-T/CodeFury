@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -258,15 +259,28 @@ def test_killed_before_upload_does_not_invent_success(shared, system):
         store.bind_artifacts(None)
 
 
-def test_retry_cleanup_only_after_durable_publication(shared, system, monkeypatch):
+@pytest.mark.parametrize("fault", ["interrupted-delete", "duplicate-job"])
+def test_retry_cleanup_only_after_durable_publication(shared, system, monkeypatch, fault):
     store, artifacts = shared
     start, pod, _, request = system
 
     def fail_delete(*args, **kwargs):
         raise KubernetesError("interrupted delete")
 
+    publish = artifacts.publish
+
+    def duplicate_after_upload(*args, **kwargs):
+        path = publish(*args, **kwargs)
+        duplicate = copy.deepcopy(pod.list("Job")[0])
+        duplicate["metadata"].update(name="duplicate", uid="other-uid")
+        pod.apply(duplicate)
+        return path
+
     with start() as executor, monkeypatch.context() as patch:
-        patch.setattr(pod, "delete", fail_delete)
+        if fault == "duplicate-job":
+            patch.setattr(artifacts, "publish", duplicate_after_upload)
+        else:
+            patch.setattr(pod, "delete", fail_delete)
         handle = executor.submit(request)
         assert executor.wait(handle).state == "succeeded"
         assert store.get(handle.execution_id).cleanup_pending
@@ -275,6 +289,14 @@ def test_retry_cleanup_only_after_durable_publication(shared, system, monkeypatc
         )
         with pytest.raises(RuntimeError, match="cleanup"):
             executor.resolve_review(request.task_id, request.attempt)
+    if fault == "duplicate-job":
+        with start() as fenced:
+            assert store.get(handle.execution_id).cleanup_pending
+            with pytest.raises(RuntimeError, match="cleanup"):
+                fenced.resolve_review(request.task_id, request.attempt, retry=True)
+            assert pod.invocations == 1 and not pod.deleted_calls
+        # Simulate an operator removing the duplicate outside CodeFury.
+        del pod.objects[("Job", "duplicate")], pod.objects[("Pod", "duplicate-worker")]
     with start() as restarted:
         assert not store.get(handle.execution_id).cleanup_pending
         restarted.resolve_review(request.task_id, request.attempt)

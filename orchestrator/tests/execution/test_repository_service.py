@@ -5,10 +5,12 @@ import subprocess
 from uuid import uuid4
 
 import pytest
+
 from orchestrator.contracts import Report, Task
 from orchestrator.execution import repository_service as service
 from orchestrator.execution.attempt_heartbeat import AttemptLeaseLostError
 from orchestrator.execution.git_bundle import GitBundleError, import_git_bundle
+from orchestrator.execution.integration_gate import IntegrationGate
 from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.retry_policy import RetryPolicy
 from orchestrator.graph.domain_lead import lead_review
@@ -59,8 +61,9 @@ def test_symbolic_worker_branch_cannot_redirect_an_import(repo):
 
 
 class Review:
-    def __init__(self, repo, state):
+    def __init__(self, repo, state, python_bin):
         self.repo = repo
+        self.gate = IntegrationGate(repo, [python_bin, "-c", "pass"])
         self.state = state
         self.worktrees = WorktreeManager(repo, repo.parent / "workers")
         self.base = git(repo, "rev-parse", "HEAD")
@@ -106,6 +109,7 @@ class Review:
             worktrees=self.worktrees,
             retry_policy=RetryPolicy(max_worker_retries=1),
             store=self.state,
+            integration=self.gate,
             review_resolver=lambda *args: self.resolved.append(args),
         )
 
@@ -114,14 +118,14 @@ class Review:
 
 
 @pytest.fixture
-def case(repo):
+def case(repo, python_bin):
     dsn = os.environ.get("TEST_POSTGRES_DSN")
     if not dsn:
         pytest.skip("TEST_POSTGRES_DSN is not configured")
     pytest.importorskip("psycopg")
     with PostgresStateStore(dsn) as state:
         state.init_schema()
-        yield Review(repo, state)
+        yield Review(repo, state, python_bin)
 
 
 def test_publish_exact_tip_and_hierarchy_then_replay_after_restart(case):
@@ -229,6 +233,7 @@ def test_domain_reconciliation_uses_persisted_hierarchy(case):
         max_reconcile_attempts=1,
         worktrees=case.worktrees,
         store=case.state,
+        integration=case.gate,
     )
     assert result.merged_recons == [recon.id]
     assert case.tip(service.integration_ref(lead)) == case.tip("HEAD")
@@ -268,3 +273,41 @@ def test_noop_attempt_pins_the_base_without_a_synthetic_merge(case):
     frozen = service.attempt_ref(case.task.id, 2, lease.fencing_token)
     assert case.tip(frozen) == case.tip("HEAD") == case.base
     assert case.tip("refs/heads/codefury/project") == case.base
+
+
+def test_lost_git_acknowledgement_remains_replayable(case, monkeypatch):
+    transaction = service._Publication._transaction
+
+    def lose_ack(self, commands):
+        transaction(self, commands)
+        if any("refs/codefury/published/" in item for item in commands):
+            raise RuntimeError("Git acknowledgement lost")
+
+    monkeypatch.setattr(service._Publication, "_transaction", lose_ack)
+    with pytest.raises(AttemptLeaseLostError):
+        case.review()
+    assert not case.resolved
+    published = case.tip("HEAD")
+    assert published != case.base
+    assert case.review().status == "merged"
+    assert case.tip("HEAD") == published
+
+
+def test_done_replay_after_target_rollback_does_not_claim_success(case):
+    assert case.review().status == "merged"
+    git(case.repo, "update-ref", "refs/heads/main", case.base)
+    with pytest.raises(AttemptLeaseLostError):
+        case.review()
+    assert case.tip("HEAD") == case.base
+
+
+def test_recover_failed_decision_without_republishing(case):
+    # Simulate a crash after the status commit but before DAG completion.
+    case.state.set_task_status(case.task.id, "failed")
+    case.state.close()
+    with pytest.raises(AttemptLeaseLostError):
+        case.review(case.report.model_copy(update={"summary": "changed"}))
+    outcome = case.review()
+    assert outcome.status == "failed" and "previous publication failed" in outcome.blockers[0]
+    assert case.tip("HEAD") == case.base
+    assert case.resolved == [(case.task.id, 1, False)]
