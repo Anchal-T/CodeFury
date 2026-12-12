@@ -85,3 +85,24 @@ def test_adapter_can_publish_unchanged_uppercase_base(tmp_path, git_init):
             assert result.state == "succeeded", result.error
             assert runtime.cleaned and artifacts.read(result.execution_id) == (result, None)
             assert not trees.staged_commit_present(request.task_id, request.base_sha, "0" * 40)
+
+
+def test_checkpoint_publication_verifies_readback_without_a_server(tmp_path):
+    from unittest.mock import Mock
+
+    from orchestrator.execution.code_checkpoints import CodeCheckpoints
+
+    trees = WorktreeManager(tmp_path, tmp_path / "ws")
+    request = make_request(trees, base_sha="a" * 40, prompt="private prompt")
+    result = SimpleNamespace(execution_id="run", blocked_marker=True, commit_sha="b" * 40,
+                             changed_files=("out",), tests_passed=True)
+    storage = Mock()
+    storage.checkpoint.return_value = b"stale"
+    checkpoints = CodeCheckpoints(SimpleNamespace(service_id="controller"), storage, trees)
+    with pytest.raises(ArtifactError, match="read-back"):
+        checkpoints.publish(request, result, b"bundle")
+    key, metadata = storage.publish_checkpoint.call_args.args
+    assert key == "run" and request.prompt.encode() not in metadata
+    assert json.loads(metadata)["bundle_sha256"] == hashlib.sha256(b"bundle").hexdigest()
+    storage.checkpoint.return_value = metadata
+    checkpoints.publish(request, result, b"bundle")
