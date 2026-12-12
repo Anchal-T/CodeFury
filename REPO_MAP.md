@@ -195,6 +195,10 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/memory/test_knowledge_docs.py` — knowledge docs tests: missing-file reads, timestamped appends, history preservation.
 - `orchestrator/orchestrator/governance/__init__.py` — package marker for governance.
 - `orchestrator/orchestrator/governance/budget.py` — BudgetTracker: per-level token counters in token_usage, caps from config, BUDGET_EXHAUSTED_PREFIX blocker convention (exhausted budget = blocker, not hang).
+- `orchestrator/MODEL_GATEWAY.md` — local no-key gateway example, quota assumptions and recovery instructions.
+- `orchestrator/orchestrator/governance/chat_gateway.py` — opt-in, role-bound HTTPX chat adapter and provider token pricing.
+- `orchestrator/orchestrator/governance/postgres_budget.py` — scoped PostgreSQL holds and immutable model usage receipts.
+- `orchestrator/orchestrator/governance/provider_limit.py` — optional account-wide Redis Lua admission window with TTL.
 - `orchestrator/orchestrator/governance/retry_policy.py` — enforced retry caps (max_worker_retries + 1 total attempts) and escalation limits.
 - `CONTEXT.md` — domain glossary: roles, Task/Report/Reconciliation/Blocker, gates, retry cap.
 - `orchestrator/domains/PROJECT_STATE.md` — epic-level project state (Architect-maintained).
@@ -207,6 +211,10 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/test_main.py` — manage/lead/start/approve CLI tests, checkpoint resume, and safe refusal to overwrite an unowned worktree after a hard process stop.
 - `orchestrator/tests/graph/test_architect.py` — architect tests: epic planning gate, finalization, PROJECT_STATE appends, approved-leads resume.
 - `orchestrator/tests/test_fake_worker.py` — fake worker script behavior incl. failure mode and TOKENS_USED reporting.
+- `orchestrator/tests/governance/conftest.py` — opt-in local PostgreSQL and Redis test fixtures.
+- `orchestrator/tests/governance/test_chat_gateway.py` — mock provider, role checks, concurrent replay and ambiguous-response tests.
+- `orchestrator/tests/governance/test_postgres_budget.py` — concurrent caps, settlement, overrun and idempotency checks.
+- `orchestrator/tests/governance/test_provider_limit.py` — atomic Redis scope, TTL, configuration and fail-closed checks.
 - `orchestrator/tests/governance/test_retry_policy.py` — retry/escalation cap boundary tests.
 - `orchestrator/tests/governance/test_budget.py` — BudgetTracker tests: per-level accumulation, cap math, uncapped levels, blocker message contract.
 - `orchestrator/tests/test_token_report.py` — token report utility tests: per-level table, empty/missing databases.
