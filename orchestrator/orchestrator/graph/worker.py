@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from orchestrator.contracts import Report, Task
@@ -18,6 +19,7 @@ from orchestrator.execution.attempt_heartbeat import (
     AttemptLeaseLostError,
 )
 from orchestrator.execution.executor import (
+    ContextRevisionProvider,
     ExecutionOutcomeUnknownError,
     ExecutionRequest,
     ExecutionResult,
@@ -308,13 +310,7 @@ def _run_pipeline_body(
 
         resolved_base_sha = base_sha if base_sha is not None else base_sha_provider()
         shared = getattr(store, "role_context", None)
-        if shared is None:
-            prompt = build_worker_prompt(task, knowledge_context, feedback)
-        else:
-            context = shared.render(
-                "worker", task, repo_id, resolved_base_sha, attempt=attempt
-            )
-            prompt = context + build_worker_prompt(task, "", feedback)
+        prompt = build_worker_prompt(task, knowledge_context if shared is None else "", feedback)
         request = ExecutionRequest(
             repo_id=repo_id,
             task_id=task.id,
@@ -326,6 +322,13 @@ def _run_pipeline_body(
             test_timeout_s=tests_timeout,
             commit_message=f"worker({task.id}): {task.goal}",
         )
+        if shared is not None:
+            revision = (
+                executor.context_revision(request)
+                if isinstance(executor, ContextRevisionProvider) else resolved_base_sha
+            )
+            context = shared.render("worker", task, repo_id, revision, attempt=attempt)
+            request = replace(request, prompt=context + prompt)
         handle = executor.submit(request)
         result = executor.wait(handle)
         if heartbeat is not None:
