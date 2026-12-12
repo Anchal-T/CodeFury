@@ -33,3 +33,24 @@ def test_passing_report_with_commit_sha_is_unchanged() -> None:
 def test_failing_report_without_commit_sha_is_unchanged() -> None:
     report = make_report(passed=False, commit_sha=None, blockers=["tests failed"])
     assert require_reviewed_tip(report) is report
+
+
+def test_queued_review_yields_to_other_graphs():
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    from orchestrator.graph.merge_gate import run_review
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        other_graph = threading.Event()
+
+        def blocking_gate():
+            loop.call_soon_threadsafe(other_graph.set)
+            return other_graph.wait(timeout=2)
+
+        assert await run_review(SimpleNamespace(merge_queue=lambda: None), blocking_gate)
+        assert await run_review(object(), threading.get_ident) == threading.get_ident()
+
+    asyncio.run(scenario())

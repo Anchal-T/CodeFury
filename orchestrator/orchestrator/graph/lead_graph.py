@@ -27,6 +27,7 @@ from orchestrator.governance.retry_policy import RetryPolicy
 from orchestrator.graph.build_graph import TEST_TIMEOUT_S, build_graph
 from orchestrator.graph.decompose import DomainDecomposer, SingleWorkerDecomposer
 from orchestrator.graph.domain_lead import lead_review
+from orchestrator.graph.merge_gate import run_review
 from orchestrator.graph.outcome_recorder import (
     INTEGRATION_FAILED_BLOCKER,
     IntegrationGate,
@@ -244,7 +245,8 @@ def build_lead_graph(
             and r.get("task_id") not in in_reconciliation
         ]
         reports = [Report.model_validate(r) for r in state.get("reports", [])]
-        decision = lead_review(
+        decision = await run_review(
+            store, lead_review,
             lead=lead_task,
             manager_results=pending_results,
             reports=reports,
