@@ -8,7 +8,6 @@ from uuid import uuid4
 import pytest
 import yaml
 from click.testing import CliRunner
-
 from orchestrator.contracts import Task
 from orchestrator.execution.runner import worker_environment
 from orchestrator.graph.decompose import (
@@ -24,11 +23,35 @@ DSN = os.getenv("TEST_POSTGRES_DSN")
 
 def test_child_environment_unchanged_by_default(monkeypatch):
     monkeypatch.delenv("CODEFURY_CONTEXT_POLICY", raising=False)
+    monkeypatch.delenv("CODEFURY_WORKER_TOKEN", raising=False)
+    monkeypatch.delenv("CODEFURY_WORKER_READ_TOKEN", raising=False)
     assert worker_environment() is None
     custom = {"DATABASE_URL": "user", "OTHER": "yes"}
     assert worker_environment(custom) is custom
     monkeypatch.setenv("CODEFURY_CONTEXT_POLICY", "grants.json")
     assert worker_environment(custom) == {"OTHER": "yes"}
+
+
+def test_child_environment_scrubs_service_tokens(monkeypatch):
+    # ANC-24: a configured worker-service token triggers scrubbing even
+    # without the context-policy feature, so task subprocesses never
+    # inherit coordinator credentials.
+    monkeypatch.delenv("CODEFURY_CONTEXT_POLICY", raising=False)
+    monkeypatch.setenv("CODEFURY_WORKER_TOKEN", "service-secret")
+    inherited = worker_environment()
+    assert inherited is not None
+    assert "CODEFURY_WORKER_TOKEN" not in inherited
+
+    custom = {"CODEFURY_WORKER_READ_TOKEN": "read-secret", "OTHER": "yes"}
+    assert worker_environment(custom) == {"OTHER": "yes"}
+
+    # A configured per-endpoint token env name (custom token_env in YAML)
+    # is scrubbed too when the runner plumbing passes it through.
+    monkeypatch.delenv("CODEFURY_WORKER_TOKEN", raising=False)
+    custom_named = {"CUSTOM_NODE_TOKEN": "node-secret", "OTHER": "yes"}
+    assert worker_environment(
+        custom_named, scrub_env_names={"CUSTOM_NODE_TOKEN"}
+    ) == {"OTHER": "yes"}
 
 
 @pytest.mark.skipif(not DSN, reason="set TEST_POSTGRES_DSN")

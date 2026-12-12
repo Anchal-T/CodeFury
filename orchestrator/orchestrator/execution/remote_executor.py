@@ -10,11 +10,14 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Lock
 from typing import Any, Self
-from urllib.parse import urlsplit
 
 import httpx
 
 from orchestrator import telemetry
+from orchestrator.config_models import (
+    WorkerEndpointCredentials,
+    validate_worker_endpoint,
+)
 from orchestrator.execution.base_git_bundle import create_base_git_bundle
 from orchestrator.execution.executor import (
     ExecutionConflictError,
@@ -27,6 +30,7 @@ from orchestrator.execution.executor import (
     ExecutionState,
 )
 from orchestrator.execution.git_bundle import GitBundleError, import_git_bundle
+from orchestrator.execution.redaction import redact_secrets
 from orchestrator.execution.serialization import (
     execution_request_to_json,
     execution_result_from_json,
@@ -61,14 +65,17 @@ class RemoteExecutor:
         connection_recovery_deadline_s: float = 60.0,
         max_backoff_s: float = 5.0,
         client: httpx.Client | None = None,
+        credentials: WorkerEndpointCredentials | None = None,
     ) -> None:
-        parsed_url = urlsplit(base_url)
-        if parsed_url.scheme != "http" or parsed_url.hostname not in {
-            "localhost",
-            "127.0.0.1",
-            "::1",
-        }:
-            raise ValueError("RemoteExecutor is restricted to an HTTP localhost URL")
+        endpoint = validate_worker_endpoint(base_url, label="RemoteExecutor base_url")
+        self._credentials = credentials or WorkerEndpointCredentials()
+        cleaned_token = self._credentials.token_for(endpoint)
+        if client is not None and endpoint.requires_authentication:
+            raise ValueError(
+                "pre-built HTTP clients are only supported for loopback "
+                "endpoints; pass credentials so token handling and TLS "
+                "verification stay managed by WorkerEndpointCredentials"
+            )
         if (
             not math.isfinite(request_timeout_s)
             or not math.isfinite(poll_interval_s)
@@ -90,8 +97,11 @@ class RemoteExecutor:
         self.max_request_attempts = max_request_attempts
         self.connection_recovery_deadline_s = connection_recovery_deadline_s
         self.max_backoff_s = max_backoff_s
+        self._auth_token = cleaned_token
         self._client = client or httpx.Client(
-            base_url=self.base_url, timeout=request_timeout_s
+            base_url=self.base_url,
+            timeout=request_timeout_s,
+            verify=self._credentials.verify(),
         )
         self._owns_client = client is None
         self._lock = Lock()
@@ -454,6 +464,12 @@ class RemoteExecutor:
                 if content is not None:
                     kwargs["content"] = content
                 request_headers = dict(headers or {})
+                if not any(
+                    key.lower() == "authorization" for key in request_headers
+                ):
+                    request_headers.update(
+                        self._credentials.authorization_headers(self._auth_token)
+                    )
                 if content_type is not None:
                     request_headers["Content-Type"] = content_type
                 if request_headers:
@@ -476,7 +492,16 @@ class RemoteExecutor:
                 detail = response.json().get("detail", response.text)
             except (ValueError, AttributeError):
                 detail = response.text
-            message = f"Worker Service {method} {path} failed ({response.status_code}): {detail}"
+            if response.status_code in {401, 403}:
+                raise RemoteExecutionError(
+                    redact_secrets(
+                        f"Worker Service rejected credentials ({response.status_code}) "
+                        f"for {method} {path}; check the configured service token"
+                    )
+                )
+            message = redact_secrets(
+                f"Worker Service {method} {path} failed ({response.status_code}): {detail}"
+            )
             if (
                 method.upper() == "POST"
                 and path == "/executions"

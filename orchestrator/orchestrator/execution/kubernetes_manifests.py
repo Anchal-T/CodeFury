@@ -198,6 +198,7 @@ def build_job_manifest(
     workspace_size: str,
     worker_uid: int = DEFAULT_WORKER_UID,
     service_account_name: str = "codefury-worker",
+    runtime_class_name: str | None = None,
 ) -> dict[str, Any]:
     worker_container = {
         "name": "worker",
@@ -233,6 +234,8 @@ def build_job_manifest(
             },
         ],
     }
+    if runtime_class_name:
+        pod_spec["runtimeClassName"] = runtime_class_name
     canonicalize_quantities(pod_spec)
     job_annotations = dict(annotations)
     job_annotations[ANNOTATION_SPEC_HASH] = spec_hash(pod_spec)

@@ -20,6 +20,12 @@ from orchestrator.execution.assignment_store import (
     PendingReviewDelivery,
     StoredAssignment,
 )
+from orchestrator.execution.dispatch_dispatcher import DispatchDispatcher
+from orchestrator.execution.dispatch_outbox import (
+    DeliveryOutcome,
+    StoredDispatchEvent,
+    request_identity_without_prompt,
+)
 from orchestrator.execution.executor import (
     AdmissionPendingError,
     ExecutionConflictError,
@@ -30,12 +36,6 @@ from orchestrator.execution.executor import (
     ExecutionRequestError,
     ExecutionResult,
     ExecutionState,
-)
-from orchestrator.execution.dispatch_dispatcher import DispatchDispatcher
-from orchestrator.execution.dispatch_outbox import (
-    DeliveryOutcome,
-    StoredDispatchEvent,
-    request_identity_without_prompt,
 )
 from orchestrator.execution.node_registry import NodeRegistry, WorkerNodeStatus
 from orchestrator.execution.postgres_assignment_store import PostgresAssignmentStore
@@ -121,6 +121,7 @@ class DistributedExecutor:
                     poll_interval_s=poll_interval_s,
                     connection_recovery_deadline_s=connection_recovery_deadline_s,
                     max_backoff_s=max_backoff_s,
+                    credentials=node.credentials,
                 )
                 for node in self.nodes
             }

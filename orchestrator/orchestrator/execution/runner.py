@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol, runtime_checkable
+
+from orchestrator.config_models import ENV_FULL_TOKEN, ENV_READ_TOKEN
 
 if TYPE_CHECKING:
     from orchestrator.config import ExecutionConfig
@@ -24,15 +27,46 @@ if TYPE_CHECKING:
 TOKENS_USED_PATTERN = re.compile(r"^TOKENS_USED:\s*(\d+)\s*$", re.MULTILINE)
 
 
-def worker_environment(env: dict[str, str] | None = None) -> dict[str, str] | None:
-    """Do not implicitly pass scoped coordinator grants or DB URLs to children."""
-    if "CODEFURY_CONTEXT_POLICY" not in os.environ:
-        return env
-    excluded = {
-        "CODEFURY_CONTEXT_POLICY", "CODEFURY_DATABASE_URL", "DATABASE_URL", "TEST_POSTGRES_DSN",
+#: Coordinator credentials that must never reach worker/test subprocesses.
+#: The ANC-24 service tokens join the pre-existing DB/context exclusions;
+#: their presence also triggers scrubbing on its own (previously only the
+#: context-policy variable did, which let worker children inherit tokens
+#: whenever role context was unused). Configured per-endpoint token env
+#: names arrive via ``scrub_env_names`` from
+#: ``WorkerEndpointCredentials.env_names_to_scrub``.
+_EXCLUDED_ENV = frozenset(
+    {
+        "CODEFURY_CONTEXT_POLICY",
+        "CODEFURY_DATABASE_URL",
+        "DATABASE_URL",
+        "TEST_POSTGRES_DSN",
+        ENV_FULL_TOKEN,
+        ENV_READ_TOKEN,
     }
+)
+_TRIGGER_ENV = frozenset(
+    {"CODEFURY_CONTEXT_POLICY", ENV_FULL_TOKEN, ENV_READ_TOKEN}
+)
+
+
+def worker_environment(
+    env: dict[str, str] | None = None,
+    *,
+    scrub_env_names: Collection[str] = (),
+) -> dict[str, str] | None:
+    """Do not implicitly pass scoped coordinator grants or DB URLs to children."""
+    configured = {name.upper() for name in scrub_env_names}
     source = os.environ if env is None else env
-    return {key: value for key, value in source.items() if key.upper() not in excluded}
+    triggered = (
+        "CODEFURY_CONTEXT_POLICY" in os.environ
+        or any(key.upper() in _TRIGGER_ENV | configured for key in source)
+    )
+    if not triggered:
+        return env
+    excluded = _EXCLUDED_ENV | configured
+    return {
+        key: value for key, value in source.items() if key.upper() not in excluded
+    }
 
 
 def tokens_from_output(*outputs: str) -> int:
@@ -100,6 +134,7 @@ def build_runner(execution: ExecutionConfig) -> Runner:
             lambda exec_cfg: AgentCliRunner(
                 command=exec_cfg.worker_command,
                 timeout=exec_cfg.worker_timeout_s,
+                scrub_env_names=exec_cfg.credential_env_names(),
             ),
         )
     builder = RUNNER_BUILDERS.get(execution.harness)

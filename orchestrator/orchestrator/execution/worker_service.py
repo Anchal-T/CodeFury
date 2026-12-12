@@ -9,11 +9,12 @@ from threading import Lock
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 from orchestrator import telemetry
 from orchestrator.config import load_config
+from orchestrator.config_models import is_loopback_host
 from orchestrator.execution.base_git_bundle import (
     has_git_commit,
     import_base_git_bundle,
@@ -28,12 +29,26 @@ from orchestrator.execution.executor import (
 )
 from orchestrator.execution.git_bundle import GitBundleError, create_git_bundle
 from orchestrator.execution.local_executor import LocalExecutor
+from orchestrator.execution.redaction import redact_secrets
+from orchestrator.execution.request_limits import (
+    DEFAULT_MAX_BUNDLE_BYTES,
+    DEFAULT_MAX_REQUEST_BYTES,
+    RequestSizeLimitMiddleware,
+    RequestTooLargeError,
+)
 from orchestrator.execution.runner import build_runner
 from orchestrator.execution.runtime_factory import build_runtime
 from orchestrator.execution.s3_artifacts import S3Artifacts
 from orchestrator.execution.serialization import (
     execution_request_from_json,
     execution_result_to_json,
+)
+from orchestrator.execution.service_auth import (
+    SCOPE_EXECUTE,
+    SCOPE_READ,
+    SCOPE_REVIEW,
+    ServiceAuthenticator,
+    ServiceAuthError,
 )
 from orchestrator.execution.worktree_manager import WorktreeManager, find_repo_root
 
@@ -223,8 +238,20 @@ def create_app(
     service_id: str | None = None,
     supported_runtimes: Sequence[str] | None = None,
     capacity_slots: int | None = None,
+    authenticator: ServiceAuthenticator | None = None,
+    max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
+    max_bundle_bytes: int = DEFAULT_MAX_BUNDLE_BYTES,
 ) -> FastAPI:
-    """Build the Worker Service app around a service-owned LocalExecutor."""
+    """Build the Worker Service app around a service-owned LocalExecutor.
+
+    Without an ``authenticator`` (or with a disabled one) the app keeps the
+    loopback development behaviour: identity pinning via
+    ``X-CodeFury-Service-ID`` only. ``main()`` refuses to bind a
+    non-loopback host in that mode.
+    """
+    if max_request_bytes < 1 or max_bundle_bytes < 1:
+        raise ValueError("worker service body size limits must be positive")
+    auth = authenticator or ServiceAuthenticator({})
     runtime_name = type(executor.runtime).__name__.removesuffix("Runtime").lower()
     service = _WorkerService(
         executor,
@@ -241,9 +268,45 @@ def create_app(
     )
     app = FastAPI(title="CodeFury Worker Service", version="0.1.0")
     app.state.worker_service = service
+    app.add_middleware(
+        RequestSizeLimitMiddleware,
+        max_request_bytes=max_request_bytes,
+        max_bundle_bytes=max_bundle_bytes,
+    )
+
+    async def _http_exception_handler(
+        request: Request, exc: HTTPException
+    ) -> JSONResponse:
+        detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": redact_secrets(detail)},
+        )
+
+    async def _too_large_handler(
+        request: Request, exc: RequestTooLargeError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=413,
+            content={
+                "detail": f"request body exceeds the limit of {exc.args[0]} bytes"
+            },
+        )
+
+    app.add_exception_handler(HTTPException, _http_exception_handler)
+    app.add_exception_handler(RequestTooLargeError, _too_large_handler)
+
+    def authorize(request: Request, scope: str) -> None:
+        try:
+            auth.require(request.headers.get("authorization"), scope)
+        except ServiceAuthError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail=exc.detail
+            ) from exc
 
     @app.get("/health")
-    def health() -> dict[str, Any]:
+    def health(request: Request) -> dict[str, Any]:
+        authorize(request, SCOPE_READ)
         return {
             "status": "ok",
             "service_id": service.service_id,
@@ -254,11 +317,13 @@ def create_app(
 
     @app.get("/bases/{base_sha}")
     def base_status(
+        request: Request,
         base_sha: str,
         expected_service_id: str | None = Header(
             default=None, alias="X-CodeFury-Service-ID"
         ),
     ) -> dict[str, bool]:
+        authorize(request, SCOPE_READ)
         return {
             "present": service.base_present(
                 base_sha, expected_service_id=expected_service_id
@@ -273,6 +338,7 @@ def create_app(
             default=None, alias="X-CodeFury-Service-ID"
         ),
     ) -> Response:
+        authorize(request, SCOPE_EXECUTE)
         service._require_service_identity(expected_service_id)
         bundle = await request.body()
         service.import_base(base_sha, bundle, expected_service_id=expected_service_id)
@@ -280,12 +346,14 @@ def create_app(
 
     @app.post("/executions", status_code=202)
     def submit_execution(
+        request: Request,
         payload: dict[str, Any],
         traceparent: str | None = Header(default=None),
         expected_service_id: str | None = Header(
             default=None, alias="X-CodeFury-Service-ID"
         ),
     ) -> dict[str, str]:
+        authorize(request, SCOPE_EXECUTE)
         with telemetry.span("worker.accept", traceparent=traceparent):
             handle = service.submit(payload, expected_service_id=expected_service_id)
         try:
@@ -296,7 +364,8 @@ def create_app(
         return {"execution_id": handle.execution_id, "state": state}
 
     @app.get("/executions/{execution_id}")
-    def execution_status(execution_id: str) -> dict[str, str]:
+    def execution_status(request: Request, execution_id: str) -> dict[str, str]:
+        authorize(request, SCOPE_READ)
         try:
             state = executor.status(ExecutionHandle(execution_id))
         except ExecutionNotFoundError as exc:
@@ -306,18 +375,25 @@ def create_app(
         return {"execution_id": execution_id, "state": state}
 
     @app.get("/executions/{execution_id}/result")
-    def execution_result(execution_id: str) -> dict[str, Any]:
+    def execution_result(
+        request: Request, execution_id: str
+    ) -> dict[str, Any]:
+        authorize(request, SCOPE_READ)
         return execution_result_to_json(service.result_for(execution_id))
 
     @app.get("/executions/{execution_id}/bundle")
-    def execution_bundle(execution_id: str) -> Response:
+    def execution_bundle(request: Request, execution_id: str) -> Response:
+        authorize(request, SCOPE_READ)
         bundle = service.bundle_for(execution_id)
         if bundle is None:
             return Response(status_code=204)
         return Response(content=bundle, media_type="application/vnd.git.bundle")
 
     @app.post("/executions/{execution_id}/cancel")
-    def cancel_execution(execution_id: str) -> dict[str, bool]:
+    def cancel_execution(
+        request: Request, execution_id: str
+    ) -> dict[str, bool]:
+        authorize(request, SCOPE_EXECUTE)
         handle = ExecutionHandle(execution_id)
         try:
             executor.status(handle)
@@ -330,11 +406,13 @@ def create_app(
 
     @app.post("/reviews", status_code=204)
     def resolve_review(
+        request: Request,
         payload: ReviewRequest,
         expected_service_id: str | None = Header(
             default=None, alias="X-CodeFury-Service-ID"
         ),
     ) -> Response:
+        authorize(request, SCOPE_REVIEW)
         service.resolve_review(payload, expected_service_id=expected_service_id)
         return Response(status_code=204)
 
@@ -352,8 +430,31 @@ def main() -> None:
         help="Repository ID expected in ExecutionRequest (usually the orchestrator repo path).",
     )
     parser.add_argument("--config", type=Path, default=Path("config.yaml"))
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--ssl-certfile", type=Path, default=None)
+    parser.add_argument("--ssl-keyfile", type=Path, default=None)
+    parser.add_argument(
+        "--max-request-bytes", type=int, default=DEFAULT_MAX_REQUEST_BYTES
+    )
+    parser.add_argument(
+        "--max-bundle-bytes", type=int, default=DEFAULT_MAX_BUNDLE_BYTES
+    )
     args = parser.parse_args()
+    if (args.ssl_certfile is None) != (args.ssl_keyfile is None):
+        parser.error("--ssl-certfile and --ssl-keyfile must be given together")
+    authenticator = ServiceAuthenticator.from_env()
+    if not is_loopback_host(args.host):
+        if not authenticator.enabled:
+            parser.error(
+                "refusing to bind a non-loopback Worker Service without "
+                "service authentication: set CODEFURY_WORKER_TOKEN"
+            )
+        if args.ssl_certfile is None:
+            parser.error(
+                "refusing to bind a non-loopback Worker Service without TLS: "
+                "pass --ssl-certfile and --ssl-keyfile"
+            )
 
     import uvicorn
 
@@ -383,10 +484,15 @@ def main() -> None:
                     service_id=execution_store.service_id,
                     supported_runtimes=[config.execution.runtime],
                     capacity_slots=config.concurrency.max_workers,
+                    authenticator=authenticator,
+                    max_request_bytes=args.max_request_bytes,
+                    max_bundle_bytes=args.max_bundle_bytes,
                 ),
-                host="127.0.0.1",
+                host=args.host,
                 port=args.port,
                 log_level="info",
+                ssl_certfile=str(args.ssl_certfile) if args.ssl_certfile else None,
+                ssl_keyfile=str(args.ssl_keyfile) if args.ssl_keyfile else None,
             )
         finally:
             executor.shutdown()

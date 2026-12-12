@@ -57,6 +57,7 @@ def build_executor(
                 config.execution.remote_recovery_deadline_s
             ),
             max_backoff_s=config.execution.remote_max_backoff_s,
+            credentials=config.execution.remote_credentials,
         )
     if config.execution.executor == "distributed":
         assignment_db = config.paths.assignment_db

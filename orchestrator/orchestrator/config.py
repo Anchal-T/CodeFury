@@ -15,7 +15,6 @@ import re
 import shlex
 from pathlib import Path
 from typing import cast
-from urllib.parse import urlsplit
 
 import yaml
 
@@ -34,14 +33,15 @@ from orchestrator.config_models import (
     ExecutionConfig,
     KubernetesRuntimeConfig,
     PathsConfig,
-    parse_cpu_millicores,
-    parse_memory_bytes,
     RetryConfig,
     RuntimeKind,
     StorageBackend,
     StorageConfig,
     WorkerNodeConfig,
     canonical_worker_endpoint_key,
+    parse_cpu_millicores,
+    parse_memory_bytes,
+    validate_worker_endpoint,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,32 +80,12 @@ def _positive_float(
 
 
 def _validate_worker_node_url(url: str, node_id: str) -> None:
-    """Require a root HTTP URL addressed strictly to a loopback host."""
-    try:
-        parsed = urlsplit(url)
-        hostname = parsed.hostname
-        parsed.port
-    except ValueError as err:
-        raise ValueError(
-            f"execution.nodes URL for {node_id!r} must be a valid loopback HTTP URL"
-        ) from err
+    """Require a worker origin URL under the ANC-24 transport rules.
 
-    if parsed.scheme != "http" or hostname is None:
-        raise ValueError(
-            f"execution.nodes URL for {node_id!r} must be a loopback HTTP URL"
-        )
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError(
-            f"execution.nodes URL for {node_id!r} must not include credentials"
-        )
-    if hostname.lower() not in {"localhost", "127.0.0.1", "::1"}:
-        raise ValueError(
-            f"execution.nodes URL for {node_id!r} must use a loopback host"
-        )
-    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
-        raise ValueError(
-            f"execution.nodes URL for {node_id!r} must not include a path, query, or fragment"
-        )
+    HTTPS is accepted for any host; plain HTTP only for loopback hosts.
+    The shared validator owns the details; the label keeps node context.
+    """
+    validate_worker_endpoint(url, label=f"execution.nodes URL for {node_id!r}")
 
 
 def _worker_nodes(value: object) -> list[WorkerNodeConfig]:
@@ -135,7 +115,28 @@ def _worker_nodes(value: object) -> list[WorkerNodeConfig]:
                 "execution.nodes contains duplicate endpoint for node IDs "
                 f"{endpoint_ids[endpoint_key]!r} and {node_id!r}"
             )
-        nodes.append(WorkerNodeConfig(node_id=node_id, base_url=url.rstrip("/")))
+        token_env = raw.get("token_env")
+        if token_env is not None and (
+            not isinstance(token_env, str) or not token_env.strip()
+        ):
+            raise ValueError(
+                f"execution.nodes[{index}].token_env must be a nonempty string"
+            )
+        tls_ca_file = raw.get("tls_ca_file")
+        if tls_ca_file is not None and (
+            not isinstance(tls_ca_file, str) or not tls_ca_file.strip()
+        ):
+            raise ValueError(
+                f"execution.nodes[{index}].tls_ca_file must be a nonempty string"
+            )
+        nodes.append(
+            WorkerNodeConfig(
+                node_id=node_id,
+                base_url=url.rstrip("/"),
+                auth_token_env=token_env.strip() if token_env else None,
+                tls_ca_file=tls_ca_file.strip() if tls_ca_file else None,
+            )
+        )
         node_ids.add(node_id)
         endpoint_ids[endpoint_key] = node_id
     return nodes
@@ -197,6 +198,12 @@ def _kubernetes_config(section: dict, *, runtime: RuntimeKind) -> KubernetesRunt
         raise ValueError(
             f"{prefix}.cache_port must be <= 65535, got {cache_port}"
         )
+    require_runtime_class_raw = section.get("require_runtime_class", False)
+    if not isinstance(require_runtime_class_raw, bool):
+        raise ValueError(
+            f"{prefix}.require_runtime_class must be a boolean, "
+            f"got {require_runtime_class_raw!r}"
+        )
     config = KubernetesRuntimeConfig(
         context=_optional_str(section, "context", prefix=prefix),
         namespace=_optional_str(section, "namespace", prefix=prefix),
@@ -223,6 +230,8 @@ def _kubernetes_config(section: dict, *, runtime: RuntimeKind) -> KubernetesRunt
         pull_policy=str(section.get("pull_policy", "IfNotPresent")).strip()
         or "IfNotPresent",
         kubectl_bin=str(section.get("kubectl_bin", "kubectl")).strip() or "kubectl",
+        runtime_class=_optional_str(section, "runtime_class", prefix=prefix),
+        require_runtime_class=require_runtime_class_raw,
         cache_enabled=cache_enabled_raw,
         cache_secret_name=cache_secret_name_raw.strip(),
         cache_port=cache_port,
@@ -238,6 +247,11 @@ def _kubernetes_config(section: dict, *, runtime: RuntimeKind) -> KubernetesRunt
     ):
         raise ValueError(
             "execution.kubernetes.memory_request must not exceed memory_limit"
+        )
+    if config.require_runtime_class and not config.runtime_class:
+        raise ValueError(
+            "execution.kubernetes.require_runtime_class needs "
+            "execution.kubernetes.runtime_class to name the required RuntimeClass"
         )
     if runtime == "kubernetes":
         if not config.context:
@@ -388,6 +402,12 @@ def load_config(path: Path | None = None) -> Config:
         execution=ExecutionConfig(
             executor=str(exec_raw.get("executor", "local")).lower(),
             remote_url=str(exec_raw.get("remote_url", "http://127.0.0.1:8765")),
+            remote_token_env=str(
+                exec_raw.get("remote_token_env", "CODEFURY_WORKER_TOKEN")
+            ).strip(),
+            remote_tls_ca_file=_optional_str(
+                exec_raw, "remote_tls_ca_file", prefix="execution"
+            ),
             nodes=_worker_nodes(exec_raw.get("nodes", [])),
             health_timeout_s=health_timeout_s,
             remote_request_timeout_s=_positive_float(
@@ -490,15 +510,9 @@ def load_config(path: Path | None = None) -> Config:
             "execution.nodes must contain at least one node for distributed execution"
         )
     if config.execution.executor == "remote":
-        remote_url = urlsplit(config.execution.remote_url)
-        if remote_url.scheme != "http" or remote_url.hostname not in {
-            "localhost",
-            "127.0.0.1",
-            "::1",
-        }:
-            raise ValueError(
-                "execution.remote_url must be an HTTP localhost URL for this prototype"
-            )
+        validate_worker_endpoint(
+            config.execution.remote_url, label="execution.remote_url"
+        )
     slots = config.concurrency
     if slots.global_slots is not None or slots.project_slots is not None:
         if slots.global_slots is None or slots.project_slots is None:

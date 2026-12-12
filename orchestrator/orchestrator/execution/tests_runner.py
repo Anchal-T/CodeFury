@@ -7,6 +7,7 @@ cap; the execution layer owns every subprocess concern.
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,6 +31,7 @@ def run_tests(
     timeout: float = TEST_TIMEOUT_S,
     *,
     env: dict[str, str] | None = None,
+    scrub_env_names: Collection[str] = (),
 ) -> TestResult:
     """Run the test command in the worktree (list-form, shell=False).
 
@@ -41,7 +43,7 @@ def run_tests(
             test_command,
             cwd=str(cwd),
             shell=False,
-            env=worker_environment(env),
+            env=worker_environment(env, scrub_env_names=scrub_env_names),
             check=False,
             capture_output=True,
             text=True,

@@ -9,6 +9,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `REPO_MAP.md` — this file: one line per file in the repo.
 - `docs/adr/0002-executor-boundary.md` — proposed Executor contract, current call sites, and baseline for ANC-5.
 - `docs/repository-index.md` — pinned repository index CLI, scope, limits, retrieval benchmark and alternative parser/storage checks.
+- `docs/execution-security.md` — ANC-24 cloud boundary runbook: scoped service authentication, HTTPS endpoint rules, restricted Kubernetes identity checks, gVisor/CNI enforcement caveats, worker-Pod access audit, and residual risks.
 - `orchestrator-build-plan.md` — architecture & phased build plan (untracked, local-only).
 - `orchestrator/.env.example` — template for env-supplied secrets (Z_AI_API_KEY); no .env loader exists in the package.
 - `orchestrator/.gitignore` — ignores Python caches, .venv, .env, and ephemeral workspaces/data/logs.
@@ -39,7 +40,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/cli_epic.py` — Phase 4 epic CLI commands (start/approve): epic planning, duplicate-id rejection, configured state store, approved-leads resume, pending_approval gate.
 - `orchestrator/orchestrator/__main__.py` — enables `python -m orchestrator`.
 - `orchestrator/orchestrator/config.py` — config loader and validation for SQLite/PostgreSQL storage, durable DB paths, remote recovery/backoff, local/remote/distributed Executors, worker nodes, runtimes, harness, retries, and budgets.
-- `orchestrator/orchestrator/config_models.py` — typed configuration for shared storage backend, durable execution/assignment paths, remote reconnect settings, worker nodes, runtimes, and execution limits.
+- `orchestrator/orchestrator/config_models.py` — typed configuration for shared storage backend, durable execution/assignment paths, remote reconnect settings, worker nodes, runtimes, and execution limits; also ANC-24 worker-endpoint shapes (`WorkerEndpoint` validation and `WorkerEndpointCredentials`: token env resolution, Authorization headers, TLS context, subprocess scrub names).
 - `orchestrator/orchestrator/prompts.py` — builds the worker prompt from a Task contract, prepending the latest Tier-1 knowledge section and (on retries, Phase 10) the previous-attempt feedback block.
 - `orchestrator/orchestrator/contracts.py` — Task/Report pydantic models (incl. pending_approval status), the only objects crossing levels; Report includes reviewed commit SHA and critic warnings.
 - `orchestrator/orchestrator/logging_setup.py` — thread-safe JSONL RunLogger; setup_logging opens logs/run_<UTC ts>.jsonl per invocation.
@@ -75,7 +76,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/attempt_heartbeat.py` — renews durable attempt leases during blocking executor calls and rejects results after lease loss.
 - `orchestrator/orchestrator/execution/local_executor.py` — service-side execution lifecycle with optional durable recovery, pinned worktree, runtime, tests, trusted commit, cleanup, terminal result, and Worker Service capacity/identity reporting.
 - `orchestrator/orchestrator/execution/registry.py` — thread-safe execution registry with SQLite-backed idempotency, bounded durable start transitions, safe same-handle recovery, review-scoped workspace reservations, and queued/running capacity counts.
-- `orchestrator/orchestrator/execution/runner.py` — harness contract layer (Phase 9): Runner protocol, RunnerResult (incl. runner-reported tokens_used), agent-CLI TOKENS_USED convention, and the config→runner factory with an extensible harness registry.
+- `orchestrator/orchestrator/execution/runner.py` — harness contract layer (Phase 9): Runner protocol, RunnerResult (incl. runner-reported tokens_used), agent-CLI TOKENS_USED convention, config→runner factory with an extensible harness registry, and worker subprocess environment scrubbing (context-policy grants, DB URLs, ANC-24 service tokens).
 - `orchestrator/orchestrator/execution/cli_runner.py` — built-in agent-CLI harness adapter: cross-platform worker subprocess wrapper (injectable worker_command, {prompt} injection, psutil tree-kill on timeout, token attribution from output); ZCodeRunner kept as alias.
 - `orchestrator/orchestrator/execution/merge_errors.py` — MergeConflictError and git conflict-output parsing (split from worktree_manager.py).
 - `orchestrator/orchestrator/execution/build_executor.py` — selects local, remote, or distributed execution and injects the configured shared PostgreSQL assignment store plus dispatch outbox when enabled.
@@ -100,6 +101,9 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/git_bundle_utils.py` — shared Git bundle errors, revision validation, ancestry checks, and subprocess helpers.
 - `orchestrator/orchestrator/execution/repository_service.py` — fences reviewed Git publication, pins immutable attempts, and updates integration refs by compare-and-set.
 - `orchestrator/orchestrator/execution/remote_executor.py` — HTTP Executor client with base synchronization, expected service-identity POST preconditions, bounded reconnect polling, explicit unknown outcomes, in-memory handle reattachment, and verified result import.
+- `orchestrator/orchestrator/execution/service_auth.py` — ANC-24 scoped bearer authentication for the Worker Service (execute/read/review scopes, constant-time token comparison); endpoint/credential shapes live in `config_models`.
+- `orchestrator/orchestrator/execution/redaction.py` — secret-pattern redaction for Worker Service error details and remote-client diagnostics.
+- `orchestrator/orchestrator/execution/request_limits.py` — Worker Service request/bundle body-size limit middleware (413 on oversized content-length or streamed bodies).
 - `orchestrator/orchestrator/execution/distributed_executor.py` — durable coordinator routing with injectable SQLite or PostgreSQL assignment storage, pinned Worker Service execution, bounded reconnects, capacity retention, review delivery through an outbox, and optional PostgreSQL dispatch-outbox delivery/reconciliation.
 - `orchestrator/orchestrator/execution/dispatch_outbox.py` — durable dispatch-intent records, idempotency identity, claim/delivery outcome types, and stale-claim fencing error for the transactional outbox.
 - `orchestrator/orchestrator/execution/postgres_dispatch_outbox.py` — PostgreSQL dispatch outbox (assignment schema v2): atomic Stage A intent+schedule-event prepare, Stage B assignment reserve/bind with frozen effective request and payload-hash re-verification, and outbox reads.
@@ -120,11 +124,12 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `deploy/kubernetes/namespace.yaml` — codefury-workers namespace for execution resources.
 - `deploy/kubernetes/rbac.yaml` — controller ServiceAccount with namespace-scoped Job/Pod management plus named-secret read for the cache token; permissionless worker and git-cache ServiceAccounts.
 - `deploy/kubernetes/observer.yaml` — optional CodeFuryExecution CRD, status-only observer identity and namespaced registration permissions.
-- `deploy/kubernetes/networkpolicy.yaml` — deny-by-default ingress/egress NetworkPolicies for the worker namespace (DNS egress only).
+- `deploy/kubernetes/networkpolicy.yaml` — deny-by-default ingress/egress NetworkPolicies for the worker namespace (DNS and Git-cache exceptions for workers only; no artifact-storage egress).
+- `deploy/kubernetes/runtimeclass-gvisor.yaml` — optional gVisor (runsc) RuntimeClass for sandboxed worker Pods; inert until a cluster node provides runsc.
 - `deploy/kubernetes/git-cache-daemonset.yaml` — per-node Git cache DaemonSet serving immutable bundles from a bounded emptyDir volume.
 - `deploy/kubernetes/README.md` — local kind cluster setup, image loading, RBAC/NetworkPolicy caveats, configuration, and teardown.
-- `orchestrator/orchestrator/execution/worker_service.py` — FastAPI base-sync/execution endpoints, submit-time expected service-identity checks, and health metadata for durable identity, runtime, capacity, and active work.
-- `orchestrator/orchestrator/execution/node_registry.py` — static loopback Worker Node registry with duplicate canonical endpoint rejection, validated health, stable service identity, runtime capabilities, and capacity snapshots.
+- `orchestrator/orchestrator/execution/worker_service.py` — FastAPI base-sync/execution endpoints, submit-time expected service-identity checks, health metadata, ANC-24 scoped service authentication, request/bundle size limits, and optional TLS serving.
+- `orchestrator/orchestrator/execution/node_registry.py` — static Worker Node registry (loopback HTTP or authenticated HTTPS) with duplicate canonical endpoint rejection, validated health, stable service identity, runtime capabilities, and capacity snapshots.
 - `orchestrator/orchestrator/execution/scheduler.py` — deterministic lowest-relative-utilization selection with runtime, capacity, live-load, and durable-reservation filters.
 - `orchestrator/orchestrator/execution/assignment_store.py` — SQLite-backed coordinator assignments, atomic capacity reservations, immutable remote handles/results/review decisions, pending review-delivery outbox, and Manager retry context.
 - `orchestrator/orchestrator/execution/postgres_assignment_store.py` — PostgreSQL coordinator assignments with versioned schema (v3 adds shared admission limits), serialized capacity reservations, immutable reviews, transactional review-delivery outbox, and shared-connection transactions for the dispatch outbox.
@@ -158,6 +163,12 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_postgres_admission.py` — 10/50-task pressure, cross-coordinator admission races, lease expiry, blocked DAG tasks and replay.
 - `orchestrator/tests/execution/test_serialization.py` — JSON round-trips for ExecutionRequest and ExecutionResult.
 - `orchestrator/tests/execution/test_worker_service.py` — API/base-commit synchronization, submit-time service-identity preconditions, terminal-result idempotency, duplicate submissions, lost-response retry, and health/capacity reporting tests.
+- `orchestrator/tests/execution/test_service_auth.py` — ANC-24 endpoint-rule, scoped-token, TLS-verification, and credential-resolution unit tests.
+- `orchestrator/tests/execution/test_redaction.py` — secret-redaction pattern tests (bearer/key-value/env-assignment/URL-credential/PEM shapes).
+- `orchestrator/tests/execution/test_worker_service_security.py` — adversarial Worker Service tests: unauthenticated/wrong-scope rejection on every protected endpoint, authenticated execution flow, and request/bundle size limits.
+- `orchestrator/tests/execution/test_remote_executor_security.py` — RemoteExecutor/NodeRegistry transport tests: insecure configuration rejection, Authorization header behaviour, 401 handling, and error-detail redaction.
+- `orchestrator/tests/execution/test_kubernetes_security.py` — Kubernetes security invariants: RuntimeClass wiring and required-sandbox preflight, hardened worker Pod baseline, RBAC/NetworkPolicy/RuntimeClass manifest audits.
+- `orchestrator/tests/execution/test_kubernetes_security_e2e.py` — gated real-cluster security tests (CODEFURY_K8S_E2E=1): restricted controller identity via impersonation, worker-Pod credential/network probes under an enforced CNI, and gVisor probe Pod.
 - `orchestrator/tests/execution/test_worker_service_recovery.py` — service-restart retrieval of persisted execution results, Git bundles, and stable health identity.
 - `orchestrator/tests/execution/test_execution_store_repository.py` — repository database binding, canonical path handling, and startup rejection before recovery.
 - `orchestrator/tests/execution/test_worker_service_crash.py` — kills the running Worker Service to verify process retry fencing and Docker ownership-based recovery.

@@ -99,6 +99,7 @@ class KubernetesRuntime:
             self._jobs, self._client, poll_interval_s=config.poll_interval_s
         )
         self._cache = NodeCacheStager(self._client, config)
+        self._runtime_class_checked = False
 
     def prepare(
         self,
@@ -121,6 +122,7 @@ class KubernetesRuntime:
         )
         session: KubernetesSession | None = None
         try:
+            self._ensure_required_runtime_class()
             manifest = self._build_job_manifest(
                 request, job_name, labels, annotations
             )
@@ -338,7 +340,28 @@ class KubernetesRuntime:
             memory_limit=memory_limit,
             ephemeral_storage=self.config.ephemeral_storage,
             workspace_size=self.config.workspace_size,
+            runtime_class_name=self.config.runtime_class,
         )
+
+    def _ensure_required_runtime_class(self) -> None:
+        """Fail explicitly when a required sandbox RuntimeClass is unavailable."""
+        if self._runtime_class_checked or not self.config.require_runtime_class:
+            return
+        name = self.config.runtime_class
+        if not name:  # config load enforces this; direct construction may not
+            raise KubernetesError(
+                "execution.kubernetes.require_runtime_class needs "
+                "execution.kubernetes.runtime_class"
+            )
+        found = self._client.get("runtimeclass", name)
+        if found is None or not found.get("handler"):
+            raise KubernetesError(
+                f"required RuntimeClass {name!r} is not available in cluster "
+                f"{self.config.context!r}; refusing to run worker Pods without "
+                "the configured sandbox (see deploy/kubernetes/"
+                "runtimeclass-gvisor.yaml)"
+            )
+        self._runtime_class_checked = True
 
     @staticmethod
     def _identity_labels(
