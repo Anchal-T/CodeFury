@@ -266,3 +266,25 @@ def test_token_derivation_matches_cross_boundary_vector(tmp_path: Path) -> None:
     assert derive_cache_token(secret, _KEY) == expected
     store = cache_server.CacheStore(cache_dir=tmp_path / "cache", token=secret)
     assert store.is_authorized(expected, _KEY) is True
+
+
+def test_staging_pressure_blocks_upload_and_publication(tmp_path: Path, bundle_path) -> None:
+    from io import BytesIO
+
+    bundle, sha = bundle_path
+    data = bundle.read_bytes()
+    store = cache_server.CacheStore(tmp_path / "cache", max_bytes=len(data) * 3 // 2)
+    staged = _copy_of(bundle, store.cache_dir / ".tmp")
+    upload = BytesIO(data)
+    with pytest.raises(ValueError, match="capacity"):
+        store.upload(upload, len(data), _KEY, sha, _digest(bundle))
+    assert upload.tell() == 0
+    with pytest.raises(ValueError, match="capacity"):
+        store.publish(key=_KEY, sha=sha, expected_sha256=_digest(bundle),
+                      tmp_path=_copy_of(bundle, store.cache_dir / ".tmp"))
+    assert not store.entry_path(_KEY, sha).exists()
+    staged.unlink()
+    with pytest.raises(ValueError, match="incomplete"):
+        store.upload(BytesIO(data[:-1]), len(data), _KEY, sha, _digest(bundle))
+    assert not list((store.cache_dir / ".tmp").iterdir())
+    assert store.upload(upload, len(data), _KEY, sha, _digest(bundle)) == len(data)

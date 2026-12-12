@@ -87,6 +87,13 @@ class ExecutionConflictError(RuntimeError):
 
 
 @runtime_checkable
+class RecoveryPlanner(Protocol):
+    """Optional hints for ordering outstanding attempts under shared admission."""
+
+    def recovery_hints(self, attempts: dict[str, int]) -> tuple[set[str], float]: ...
+
+
+@runtime_checkable
 class Executor(Protocol):
     def submit(self, request: ExecutionRequest) -> ExecutionHandle: ...
     def status(self, handle: ExecutionHandle) -> ExecutionState: ...

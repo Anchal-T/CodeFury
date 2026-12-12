@@ -15,7 +15,7 @@ from orchestrator.execution.git_bundle import (
     create_git_bundle,
     verify_execution_bundle,
 )
-from orchestrator.execution.runtime import RuntimeReconciliation, WorkerRuntime
+from orchestrator.execution.runtime import RuntimeReconciliation, SharedArtifactRuntime, WorkerRuntime
 from orchestrator.execution.s3_artifacts import S3Artifacts
 from orchestrator.execution.worktree_manager import WorktreeManager
 
@@ -105,6 +105,7 @@ class DurableExecutionLifecycle:
         self.store.complete(result.execution_id, result, path)
         if shared:
             try:
+                assert isinstance(self.runtime, SharedArtifactRuntime)
                 self.runtime.cleanup_published(self.store.get(result.execution_id), self.store.service_id)
             except (OSError, RuntimeError):
                 logger.exception("Job cleanup deferred until Worker Service restart")

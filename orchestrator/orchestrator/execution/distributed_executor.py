@@ -285,7 +285,6 @@ class DistributedExecutor:
         # leave the surrounding attempt heartbeat running throughout.
         bounded = (
             outcome.state != "ACKNOWLEDGED"
-            and isinstance(self._assignments, PostgresAssignmentStore)
             and self._assignments.admission_enabled
         )
         while time.monotonic() < deadline and (
@@ -303,7 +302,14 @@ class DistributedExecutor:
             refreshed = self._outbox.get_event(event.event_id)
             if refreshed is not None:
                 event = refreshed
-        if bounded and outcome.state == "RETRY_WAIT":
+        if bounded and outcome.state == "CLAIMED":
+            # A competing coordinator may bind the claim during our last wait.
+            event = self._outbox.get_event(event.event_id) or event
+        if bounded and (
+            outcome.state == "RETRY_WAIT"
+            or (outcome.state == "CLAIMED" and existing is None
+                and event.assignment_id is None and outcome.assignment_id is None)
+        ):
             raise AdmissionPendingError(
                 None, "dispatch still queued for admission; resume the same attempt",
                 request=request,
@@ -382,6 +388,11 @@ class DistributedExecutor:
             ) != request_identity_without_prompt(stored):
                 raise
             return stored, self._outbox.prepare_intent(stored)
+
+    def recovery_hints(self, attempts: dict[str, int]) -> tuple[set[str], float]:
+        if self._outbox is None:
+            return set(), 0.0
+        return self._outbox.recovery_hints(self.repo_id, attempts)
 
     def reconcile_dispatch_outbox(self, *, limit: int = 10) -> list:
         """Deliver/reconcile all due durable dispatch intents (startup path)."""

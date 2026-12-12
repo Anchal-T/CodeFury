@@ -5,7 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from orchestrator.execution.s3_artifacts import S3Artifacts
 
 from orchestrator.execution.executor import ExecutionRequest
 from orchestrator.execution.runner import Runner, RunnerResult
@@ -57,3 +60,14 @@ class WorkerRuntime(Protocol):
     def terminate(self, session: object) -> None: ...
 
     def cleanup(self, session: object) -> None: ...
+
+
+@runtime_checkable
+class SharedArtifactRuntime(Protocol):
+    """Runtime capability for staged results and deferred remote cleanup."""
+
+    def configure_artifacts(self, artifacts: S3Artifacts) -> None: ...
+
+    def release_staging(self, session: object) -> None: ...
+
+    def cleanup_published(self, record: object, service_id: str) -> None: ...

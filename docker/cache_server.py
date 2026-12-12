@@ -7,20 +7,19 @@ import os
 import sys
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from cache_capacity import _sweep_tmp, publication_lock
 from cache_store import (
     DEFAULT_CACHE_PORT,
     CacheStore,
     _env_port,
-    _sweep_tmp,
     hash_stream,
 )
 
 _CHUNK_SIZE = 256 * 1024
-_USAGE = "usage: cache_server.py [serve | publish <tmp_path> <key> <sha> <expected_sha256>]"
+_USAGE = "usage: cache_server.py [serve | publish <size> <key> <sha> <expected_sha256>]"
 
 
 class CacheRequestHandler(BaseHTTPRequestHandler):
@@ -142,7 +141,8 @@ def serve(
 ) -> None:
     if store is None:
         store = CacheStore.from_env()
-        _sweep_tmp(store.cache_dir, max_age_s=None)
+        with publication_lock(store.cache_dir):
+            _sweep_tmp(store.cache_dir, max_age_s=None)
     server = create_server(host, _env_port() if port is None else port, store)
     try:
         server.serve_forever()
@@ -168,13 +168,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if len(args) != 5:
             print(_USAGE, file=sys.stderr)
             return 2
-        _, tmp_path, key, sha, expected = args
+        _, length, key, sha, expected = args
         try:
-            size = CacheStore.from_env().publish(
-                key=key,
-                sha=sha,
-                expected_sha256=expected,
-                tmp_path=Path(tmp_path),
+            size = CacheStore.from_env().upload(
+                sys.stdin.buffer, int(length), key, sha, expected
             )
         except (OSError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
