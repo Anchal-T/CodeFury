@@ -17,7 +17,7 @@ from langgraph.constants import END, START
 from langgraph.graph import StateGraph
 
 from orchestrator.contracts import Report, Task
-from orchestrator.execution.executor import Executor
+from orchestrator.execution.executor import Executor, RecoveryPlanner
 from orchestrator.execution.tests_runner import TEST_TIMEOUT_S
 from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.budget import BudgetTracker
@@ -249,6 +249,19 @@ def build_graph(
         outstanding_attempts: dict[str, tuple[int, str]] | None = None,
         recovered_reports: dict[str, tuple[int, str, Report]] | None = None,
     ) -> ScheduleRunResult:
+        if outstanding_attempts and isinstance(executor, RecoveryPlanner):
+            # Claims change task insertion order. If all local runners wait for
+            # admission, nobody can collect the workers holding those slots.
+            bound, wait_s = executor.recovery_hints(
+                {tid: attempt for tid, (attempt, _) in outstanding_attempts.items()}
+            )
+            outstanding_attempts = dict(
+                sorted(outstanding_attempts.items(), key=lambda item: item[0] not in bound)
+            )
+            # Wait once, without a lock. A live owner renewing during this
+            # interval still wins: the usual fenced claim remains mandatory.
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
         return await DependencyScheduleDriver(
             scheduler=scheduler,
             worker_runner=worker_runner,

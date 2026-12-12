@@ -389,6 +389,11 @@ class DistributedExecutor:
                 raise
             return stored, self._outbox.prepare_intent(stored)
 
+    def recovery_hints(self, attempts: dict[str, int]) -> tuple[set[str], float]:
+        if self._outbox is None:
+            return set(), 0.0
+        return self._outbox.recovery_hints(self.repo_id, attempts)
+
     def reconcile_dispatch_outbox(self, *, limit: int = 10) -> list:
         """Deliver/reconcile all due durable dispatch intents (startup path)."""
         if self._dispatcher is None:
