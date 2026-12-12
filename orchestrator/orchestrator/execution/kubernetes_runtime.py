@@ -276,6 +276,14 @@ class KubernetesRuntime:
             blocked_marker=blocked_marker,
         )
 
+    def configure_artifacts(self, artifacts: S3Artifacts) -> None:
+        self.shared = artifacts
+
+    def release_staging(self, session: object) -> None:
+        if not isinstance(session, _KubernetesSession):
+            raise TypeError("expected a Kubernetes session")
+        session.temp_dir.cleanup()
+
     def cleanup_published(self, record: object, service_id: str) -> None:
         self._recovery.reconcile_record(record, service_id)
 

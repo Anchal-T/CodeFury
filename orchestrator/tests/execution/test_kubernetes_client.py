@@ -252,3 +252,16 @@ def test_missing_context_is_not_live_proof_of_job_absence() -> None:
     client = FakeKubectlClient(lambda args, _: _completed(args, 1, stderr=b"context not found"))
     with pytest.raises(KubernetesError, match="context not found"):
         client.get("Job", "job-1")
+
+
+def test_exec_streams_bundle_from_file(tmp_path, monkeypatch) -> None:
+    bundle = tmp_path / "upload.bundle"
+    bundle.write_bytes(b"binary\x00data")
+
+    def run(command, *, stdin, input, **kwargs):
+        assert command[-5:] == ["exec", "pod-0", "-i", "--", "publish"]
+        assert input is None and stdin.read() == bundle.read_bytes()
+        return _completed(command)
+
+    monkeypatch.setattr(kubernetes_client.subprocess, "run", run)
+    KubectlClient(context="ctx", namespace="ns").exec("pod-0", ["publish"], input_file=bundle)

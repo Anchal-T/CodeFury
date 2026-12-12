@@ -209,6 +209,32 @@ class PostgresDispatchOutbox(DispatchTransitionOperations):
             ).fetchone()
         return _from_row(row) if row is not None else None
 
+    def recovery_hints(
+        self, repo_id: str, attempts: dict[str, int]
+    ) -> tuple[set[str], float]:
+        """Bound work owns slots; try it first, after this snapshot's leases expire."""
+        if not attempts or not self._assignments.admission_enabled:
+            return set(), 0.0
+        with self._assignments.lock:
+            rows = self._assignments.raw_connection().execute(
+                """
+                SELECT p.task_id, d.assignment_id,
+                       GREATEST(0, EXTRACT(EPOCH FROM (
+                           GREATEST(a.lease_expires_at,
+                               CASE WHEN d.state='CLAIMED' THEN d.claim_expires_at END)
+                           - clock_timestamp()
+                       ))) AS wait_s
+                FROM unnest(%s::text[], %s::integer[]) AS p(task_id, attempt)
+                LEFT JOIN dispatch_outbox d ON d.repo_id=%s
+                    AND d.task_id=p.task_id AND d.attempt=p.attempt
+                LEFT JOIN task_attempts a ON a.task_id=p.task_id
+                    AND a.attempt=p.attempt AND a.state='leased'
+                """,
+                (list(attempts), list(attempts.values()), repo_id),
+            ).fetchall()
+        bound = {row["task_id"] for row in rows if row["assignment_id"] is not None}
+        return bound, max(float(row["wait_s"]) for row in rows)
+
     def completion_outcome(self, task_id: str, attempt: int) -> str | None:
         connection = self._assignments.raw_connection()
         with self._assignments.lock:

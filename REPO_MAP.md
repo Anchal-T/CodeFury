@@ -79,7 +79,8 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `docker/worker.Dockerfile` — worker image with Git, pytest, non-root user, fake worker, and container supervisor.
 - `docker/worker_runtime.py` — runs the agent and tests in-container and exports a transfer bundle.
 - `docker/cache_server.py` — stdlib-only node-local Git bundle cache server: atomic verified publish, LRU eviction, token-gated streaming reads, and a publish CLI used by the runtime.
-- `docker/cache_store.py` — cache storage engine behind `cache_server.py`: verified atomic publish (digest + bundle verify + claimed-SHA binding), LRU eviction with staging accounting, per-repo token derivation, hit/miss/bytes-served counters.
+- `docker/cache_capacity.py` — lock cache publications, reserve staging capacity before streaming and evict least-recently used bundles.
+- `docker/cache_store.py` — cache storage engine behind `cache_server.py`: verified atomic publish (digest + bundle verify + claimed-SHA binding), per-repo token derivation, hit/miss/bytes-served counters.
 - `orchestrator/orchestrator/execution/base_git_bundle.py` — creates and verifies self-contained Git bundles to synchronize exact base commits to the Worker Service.
 - `orchestrator/orchestrator/execution/git_bundle.py` — creates and verifies container-result and reviewed-worker bundles, including trusted service commits.
 - `orchestrator/orchestrator/execution/git_bundle_utils.py` — shared Git bundle errors, revision validation, ancestry checks, and subprocess helpers.
@@ -159,12 +160,15 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_dispatch_dispatcher.py` — core dispatch delivery tests against real PostgreSQL: submit through the outbox, pre-HTTP crash, capacity, definitive rejection, changed-payload rejection, prior-review binding, and repository-scoped claims.
 - `orchestrator/tests/execution/test_dispatch_recovery.py` — dispatch recovery fault injection against real PostgreSQL: lost response/restart recovery, identity change, late conflict pinning, replay prompt recovery, expired claims, ambiguous-then-422 retention, and terminal replay without re-execution.
 - `orchestrator/tests/execution/test_dispatch_restart_e2e.py` — real process-level restart: a coordinator subprocess dies after Worker Service acceptance; a fresh coordinator recovers the same remote execution with exactly one physical worker start.
+- `orchestrator/tests/execution/coordinator_drill.py` — subprocess entry points for a bounded PostgreSQL manager and deterministic process-runtime work in an isolated Git clone.
+- `orchestrator/tests/execution/test_coordinator_drill.py` — recovery lease checks and a 50-task hard-kill/restart/replay drill with a real Worker Service, worker concurrency trace and publication checks.
 - `orchestrator/tests/execution/kubernetes_test_support.py` — in-memory kubectl fake shared by the Kubernetes unit suites (Job→Pod cascade, scripted exec/cp, result/bundle materialization).
 - `orchestrator/tests/execution/test_kubernetes_client.py` — kubectl client unit tests over an in-memory fake: argv shapes, 404 handling, UID-verified deletes, exec stdin, timeouts.
 - `orchestrator/tests/execution/test_kubernetes_job.py` — deterministic naming, Job manifest correctness, quantity canonicalization, and ensure/reuse/ownership-conflict/drift tests over an in-memory store.
 - `orchestrator/tests/execution/test_kubernetes_runtime.py` — KubernetesRuntime unit tests over fakes: prepare callback and in-pod unpack, supervisor run/timeout, result collection/validation, verified cleanup, reconcile/fencing, factory compatibility.
 - `orchestrator/tests/execution/test_kubernetes_observer.py` — fault injection for stale identities, duplicate resources, watch interruption, restart and polling fallback.
 - `orchestrator/tests/execution/test_kubernetes_observer_e2e.py` — opt-in live API test for status-only permissions, immutable bindings, relisting and UID-preconditioned cleanup.
+- `orchestrator/tests/execution/test_staged_result.py` — validate staged output, runtime adapters and immutable publication without a server.
 - `orchestrator/tests/execution/test_s3_artifacts.py` — loopback S3/Worker Service integration with Git clones, Pod loss, crash recovery, duplicate publication and cleanup fencing.
 - `orchestrator/tests/execution/test_kubernetes_config.py` — kubernetes configuration loading/validation tests (explicit context/namespace, quantity and request-vs-limit checks; storage_class accepted but unused).
 - `orchestrator/tests/execution/kubernetes_test_support.py` — in-memory kubectl fake shared by the Kubernetes unit suites (Job→Pod cascade, scripted exec/cp, result/bundle materialization).
