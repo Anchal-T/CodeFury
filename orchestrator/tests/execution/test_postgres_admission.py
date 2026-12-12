@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
-from unittest.mock import Mock
 
 import pytest
 from dispatch_dispatcher_support import (
@@ -16,12 +16,15 @@ from dispatch_dispatcher_support import (
     _request,
     pg_scope,  # noqa: F401
 )
+from local_executor_support import _git
 from orchestrator.config import load_config
 from orchestrator.contracts import Task
 from orchestrator.execution.executor import AdmissionPendingError
+from orchestrator.execution.integration_gate import IntegrationGate
 from orchestrator.execution.postgres_assignment_store import PostgresAssignmentStore
 from orchestrator.execution.postgres_dispatch_outbox import PostgresDispatchOutbox
 from orchestrator.execution.scheduler import NoCapacityError
+from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.retry_policy import RetryPolicy
 from orchestrator.graph.dag_driver import DependencyScheduleDriver
 from orchestrator.graph.dependency_scheduler import DependencyScheduler
@@ -215,14 +218,24 @@ def test_live_submit_waits_for_capacity_then_reuses_intent(harness):
     assert not active(h)
 
 
-def driver(h, executor, tasks):
+def driver(h, executor, tasks, git_init):
+    # The stub workers report a no-op commit. Back their claims with real refs
+    # so this test exercises the same publication fences as a Manager run.
+    repo = h.tmp_path / "integration"
+    git_init(repo)
+    _git(["commit", "--allow-empty", "-m", "base"], repo)
+    trees = WorktreeManager(repo, h.tmp_path / "workspaces")
+    base = trees.head_sha()
+    for remote in h.remotes.values():
+        remote.commit_sha = base
     for item in tasks:
         h.state.save_task(item)
+        _git(["branch", trees.branch_name(item.id), base], repo)
     runner = make_worker_runner(
         store=h.state,
         executor=executor,
         repo_id="repo-dispatch-test",
-        base_sha_provider=lambda: "a" * 40,
+        base_sha_provider=trees.head_sha,
         worker_timeout_s=30,
         test_command=["python", "-c", "pass"],
         max_workers=3,
@@ -231,19 +244,20 @@ def driver(h, executor, tasks):
         DependencyScheduler(tasks, already_failed=["broken"]),
         runner,
         store=h.state,
-        worktrees=Mock(),
+        worktrees=trees,
+        integration=IntegrationGate(repo, [sys.executable, "-c", "pass"]),
         retry_policy=RetryPolicy(),
-        base_sha_provider=lambda: "a" * 40,
+        base_sha_provider=trees.head_sha,
     )
 
 
 @pg
-def test_real_dag_conserves_slots_and_excludes_failed_prerequisites(harness):
+def test_real_dag_conserves_slots_and_excludes_failed_prerequisites(harness, git_init):
     h = harness
     h.assignments.enable_admission(3, 2)
     tasks = [task(f"d{i}") for i in range(10)]
     tasks.extend([task("dependent", 2, ["d0"]), task("blocked", 9, ["broken"])])
-    run = asyncio.run(driver(h, h.executor(), tasks).run())
+    run = asyncio.run(driver(h, h.executor(), tasks, git_init).run())
     assert set(run.merged) == {f"d{i}" for i in range(10)} | {"dependent"}
     assert run.blocked == ["blocked"]
     assert "blocked" not in run.dispatched
@@ -267,14 +281,14 @@ def test_expired_attempt_cannot_reserve(harness):
 
 
 @pg
-def test_pressure_deadline_does_not_mark_failed_or_consume_a_new_attempt(harness):
+def test_pressure_deadline_does_not_mark_failed_or_consume_a_new_attempt(harness, git_init):
     h = harness
     h.assignments.enable_admission(1, 1)
     executor = h.executor()
     executor._dispatch_recovery_deadline_s = 0.02
     h.registry.statuses = [replace(s, capacity_slots=0) for s in h.registry.statuses]
     with pytest.raises(AdmissionPendingError):
-        asyncio.run(driver(h, executor, [task("wait")]).run())
+        asyncio.run(driver(h, executor, [task("wait")], git_init).run())
     assert h.state.get_task("wait").status == "in_progress"
     assert h.outbox.completion_outcome("wait", 1) is None
     assert h.outbox.event_for_request(_request("wait")).state == "RETRY_WAIT"
