@@ -1,4 +1,4 @@
-"""Health discovery for statically configured loopback worker nodes."""
+"""Health discovery for statically configured worker nodes (ANC-24)."""
 
 from __future__ import annotations
 
@@ -7,13 +7,17 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import Lock
-from urllib.parse import urlsplit
 
 import httpx
 
 from orchestrator.config_models import (
     WorkerNodeConfig,
     canonical_worker_endpoint_key,
+)
+from orchestrator.execution.service_auth import (
+    httpx_verify,
+    resolve_endpoint_token,
+    validate_worker_endpoint,
 )
 
 _MAX_CONCURRENT_PROBES = 8
@@ -62,10 +66,34 @@ class NodeRegistry:
             endpoint_ids[endpoint_key] = node.node_id
 
         self.timeout_s = float(timeout_s)
-        self._client = client or httpx.Client(timeout=self.timeout_s)
+        self._client = client or httpx.Client(
+            timeout=self.timeout_s, verify=httpx_verify()
+        )
         self._owns_client = client is None
+        self._injected_client = client is not None
+        self._per_node_clients: dict[str, httpx.Client] = {}
+        self._tokens: dict[str, str | None] = {
+            node.node_id: resolve_endpoint_token(
+                node.base_url, auth_token_env=node.auth_token_env
+            )
+            for node in self._nodes
+        }
         self._service_ids: dict[str, str] = {}
         self._lock = Lock()
+
+    def _client_for(self, node: WorkerNodeConfig) -> httpx.Client:
+        if self._injected_client:
+            return self._client
+        if node.tls_ca_file:
+            existing = self._per_node_clients.get(node.node_id)
+            if existing is None:
+                existing = httpx.Client(
+                    timeout=self.timeout_s,
+                    verify=httpx_verify(tls_ca_file=node.tls_ca_file),
+                )
+                self._per_node_clients[node.node_id] = existing
+            return existing
+        return self._client
 
     def probe(self) -> list[WorkerNodeStatus]:
         """Probe configured nodes concurrently and return results in config order."""
@@ -93,6 +121,8 @@ class NodeRegistry:
     def close(self) -> None:
         if self._owns_client:
             self._client.close()
+            for per_node_client in self._per_node_clients.values():
+                per_node_client.close()
 
     def __enter__(self) -> NodeRegistry:
         return self
@@ -102,8 +132,12 @@ class NodeRegistry:
 
     def _probe_node(self, node: WorkerNodeConfig) -> WorkerNodeStatus:
         try:
-            response = self._client.get(
-                f"{node.base_url.rstrip('/')}/health", timeout=self.timeout_s
+            token = self._tokens.get(node.node_id)
+            headers = {"Authorization": f"Bearer {token}"} if token else None
+            response = self._client_for(node).get(
+                f"{node.base_url.rstrip('/')}/health",
+                timeout=self.timeout_s,
+                headers=headers,
             )
             response.raise_for_status()
             health = _parse_health(response.json())
@@ -169,24 +203,6 @@ def _offline(node: WorkerNodeConfig) -> WorkerNodeStatus:
 
 
 def _validate_loopback_base_url(base_url: str, node_id: str) -> None:
-    try:
-        parsed = urlsplit(base_url)
-        hostname = parsed.hostname
-        parsed.port
-    except ValueError as err:
-        raise ValueError(
-            f"worker node {node_id!r} must use a loopback HTTP base URL"
-        ) from err
-
-    if parsed.scheme != "http" or hostname is None:
-        raise ValueError(f"worker node {node_id!r} must use a loopback HTTP base URL")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError(
-            f"worker node {node_id!r} base URL must not include credentials"
-        )
-    if hostname.lower() not in {"localhost", "127.0.0.1", "::1"}:
-        raise ValueError(f"worker node {node_id!r} base URL must use a loopback host")
-    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
-        raise ValueError(
-            f"worker node {node_id!r} base URL must not include a path, query, or fragment"
-        )
+    # Name retained for call-site readability; rules are the shared ANC-24
+    # endpoint rules (HTTPS anywhere, HTTP loopback-only).
+    validate_worker_endpoint(base_url, label=f"worker node {node_id!r} base URL")

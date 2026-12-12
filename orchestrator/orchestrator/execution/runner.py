@@ -24,15 +24,37 @@ if TYPE_CHECKING:
 TOKENS_USED_PATTERN = re.compile(r"^TOKENS_USED:\s*(\d+)\s*$", re.MULTILINE)
 
 
+#: Coordinator credentials that must never reach worker/test subprocesses.
+#: The ANC-24 service tokens join the pre-existing DB/context exclusions;
+#: their presence also triggers scrubbing on its own (previously only the
+#: context-policy variable did, which let worker children inherit tokens
+#: whenever role context was unused).
+_EXCLUDED_ENV = frozenset(
+    {
+        "CODEFURY_CONTEXT_POLICY",
+        "CODEFURY_DATABASE_URL",
+        "DATABASE_URL",
+        "TEST_POSTGRES_DSN",
+        "CODEFURY_WORKER_TOKEN",
+        "CODEFURY_WORKER_READ_TOKEN",
+    }
+)
+_TRIGGER_ENV = frozenset(
+    {"CODEFURY_CONTEXT_POLICY", "CODEFURY_WORKER_TOKEN", "CODEFURY_WORKER_READ_TOKEN"}
+)
+
+
 def worker_environment(env: dict[str, str] | None = None) -> dict[str, str] | None:
     """Do not implicitly pass scoped coordinator grants or DB URLs to children."""
-    if "CODEFURY_CONTEXT_POLICY" not in os.environ:
-        return env
-    excluded = {
-        "CODEFURY_CONTEXT_POLICY", "CODEFURY_DATABASE_URL", "DATABASE_URL", "TEST_POSTGRES_DSN",
-    }
     source = os.environ if env is None else env
-    return {key: value for key, value in source.items() if key.upper() not in excluded}
+    triggered = "CODEFURY_CONTEXT_POLICY" in os.environ or any(
+        key.upper() in _TRIGGER_ENV for key in source
+    )
+    if not triggered:
+        return env
+    return {
+        key: value for key, value in source.items() if key.upper() not in _EXCLUDED_ENV
+    }
 
 
 def tokens_from_output(*outputs: str) -> int:

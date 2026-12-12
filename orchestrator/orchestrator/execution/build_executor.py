@@ -13,6 +13,7 @@ from orchestrator.execution.postgres_dispatch_outbox import PostgresDispatchOutb
 from orchestrator.execution.remote_executor import RemoteExecutor
 from orchestrator.execution.runner import build_runner
 from orchestrator.execution.runtime_factory import build_runtime
+from orchestrator.execution.service_auth import resolve_endpoint_token
 from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.memory.store_factory import require_postgres_dsn
 
@@ -57,6 +58,11 @@ def build_executor(
                 config.execution.remote_recovery_deadline_s
             ),
             max_backoff_s=config.execution.remote_max_backoff_s,
+            auth_token=resolve_endpoint_token(
+                config.execution.remote_url,
+                auth_token_env=config.execution.remote_token_env or None,
+            ),
+            tls_ca_file=config.execution.remote_tls_ca_file,
         )
     if config.execution.executor == "distributed":
         assignment_db = config.paths.assignment_db

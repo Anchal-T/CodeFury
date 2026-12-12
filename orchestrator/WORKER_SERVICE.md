@@ -351,11 +351,28 @@ python -m orchestrator.execution.worker_service \
 ```
 
 `--repo-id` must match the ID used by the orchestrator (currently its resolved
-integration repository path). The API binds to `127.0.0.1` only and has no
-production authentication; do not expose it publicly or use it with an
-untrusted repository. `execution.worker_timeout_s` must match the orchestrator
-config. For a no-LLM smoke run, point `worker_command` at
+integration repository path). By default the API binds to `127.0.0.1` with no
+authentication (loopback development mode); do not expose it publicly or use
+it with an untrusted repository. `execution.worker_timeout_s` must match the
+orchestrator config. For a no-LLM smoke run, point `worker_command` at
 `orchestrator/scripts/fake_worker.py` relative to the worker repository root.
+
+### Authenticated HTTPS mode (ANC-24)
+
+For a private cloud deployment, set a coordinator token in the service
+environment and serve TLS; the service refuses a non-loopback bind without
+both. Scopes: the full token (`CODEFURY_WORKER_TOKEN`) may execute, read,
+and review; the optional `CODEFURY_WORKER_READ_TOKEN` is read-only
+(status/result/bundle). Request bodies are capped by `--max-request-bytes`
+(default 16 MiB) and `--max-bundle-bytes` (default 256 MiB). See
+`docs/execution-security.md` for the full boundary and its limits.
+
+```bash
+CODEFURY_WORKER_TOKEN='…' python -m orchestrator.execution.worker_service \
+  --repo-root … --repo-id … --config … \
+  --host 0.0.0.0 --port 8765 \
+  --ssl-certfile worker.crt --ssl-keyfile worker.key
+```
 
 ## Select RemoteExecutor
 
@@ -370,6 +387,22 @@ execution:
     remote_recovery_deadline_s: 60
     remote_max_backoff_s: 5
 ```
+
+For an authenticated remote endpoint, use an `https://` URL and name the
+environment variable holding the coordinator token (never put the token in
+YAML); plain HTTP is accepted only for loopback hosts, and non-loopback
+endpoints without a token fail fast at startup:
+
+```yaml
+execution:
+    executor: remote
+    remote_url: https://worker.internal:8765
+    remote_token_env: CODEFURY_WORKER_TOKEN
+    # remote_tls_ca_file: /etc/codefury/ca.pem   # private CA only; verification is never disabled
+```
+
+Distributed `nodes:` entries accept the same per-node `token_env` and
+`tls_ca_file` keys. See `docs/execution-security.md`.
 
 `remote_recovery_deadline_s` bounds how long a `wait(handle)` call reconnects
 after transport failures; `remote_max_backoff_s` caps exponential reconnect

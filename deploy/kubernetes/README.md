@@ -172,8 +172,17 @@ kubectl --context kind-codefury -n codefury-workers get codefuryexecutions.codef
   credentials for context `kind-codefury`, so this ServiceAccount is unused
   locally. Its Role grants exactly what the runtime needs — `jobs` and
   `pods` (get/list/watch/create/delete), `pods/exec` (create/get, for log
-  streaming and exec into running tasks) — and deliberately **no**
+  streaming and exec into running tasks) — plus `get` on the single named
+  `codefury-cache-token` Secret (resourceNames-scoped, so the cache token
+  can be fetched for worker Pods), and deliberately **no** other
   `secrets`, `configmaps`, or persistent-volume access.
+- **Verify the restricted identity (ANC-24).** Never infer authorization
+  from the operator's kubeconfig: evaluate the ServiceAccounts themselves
+  with `kubectl auth can-i --as=system:serviceaccount:codefury-workers:<sa>`
+  (controller: create Jobs and get the one cache Secret, but not list
+  Secrets or create ClusterRoleBindings; worker: nothing at all). The
+  gated suite in `tests/execution/test_kubernetes_security_e2e.py`
+  (`CODEFURY_K8S_E2E=1`) automates this against the real cluster.
 - **Worker identity (`codefury-worker`).** Worker Pods run under this
   ServiceAccount with `automountServiceAccountToken: false` and no
   RoleBinding: a worker Pod receives no API token and holds zero Kubernetes
@@ -210,6 +219,22 @@ throwaway Pod in `codefury-workers` and attempt egress that the policy
 should block (e.g. DNS to a resolver outside `kube-system`, or a connection
 to a Pod in another namespace). The attempt must fail/time out. Under
 kindnet it will succeed — that proves the policy is stored but unenforced.
+The gated probe tests in `tests/execution/test_kubernetes_security_e2e.py`
+run exactly these checks under `CODEFURY_K8S_CNI_ENFORCED=1` once Cilium or
+Calico is installed; worker Pods get no egress exception for artifact
+storage (controller-only, see `codefury-controller-egress-artifacts`).
+
+### Optional gVisor sandbox (ANC-24)
+
+`runtimeclass-gvisor.yaml` defines the `gvisor` RuntimeClass (`runsc`
+handler). It only takes effect on nodes where the runsc runtime is
+installed; applying the manifest alone changes nothing. Enable it via
+`execution.kubernetes.runtime_class: gvisor`, and set
+`require_runtime_class: true` to make the controller fail explicitly before
+the first Job when the class is unavailable instead of silently running
+worker Pods on the default runtime. The gated probe test
+(`CODEFURY_K8S_GVISOR=1`) runs a worker-labelled Pod under the class and
+execs a command inside the sandbox.
 
 ## Teardown
 

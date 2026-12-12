@@ -83,6 +83,11 @@ class KubernetesRuntimeConfig:
     termination_grace_s: int = 30
     pull_policy: str = "IfNotPresent"
     kubectl_bin: str = "kubectl"
+    #: Optional RuntimeClass for worker Pods (e.g. gVisor ``runsc``); the
+    #: cluster must provide it (see deploy/kubernetes/runtimeclass-gvisor.yaml).
+    runtime_class: str | None = None
+    #: Fail explicitly when the configured RuntimeClass is unavailable.
+    require_runtime_class: bool = False
     cache_enabled: bool = True
     cache_secret_name: str = "codefury-cache-token"
     cache_port: int = 8080
@@ -92,6 +97,11 @@ class KubernetesRuntimeConfig:
 class WorkerNodeConfig:
     node_id: str
     base_url: str
+    #: Environment variable holding this node's service token (ANC-24).
+    #: Required for non-loopback endpoints; loopback nodes may omit it.
+    auth_token_env: str | None = None
+    #: Optional CA bundle file for this node's HTTPS endpoint.
+    tls_ca_file: str | None = None
 
 
 def canonical_worker_endpoint_key(base_url: str) -> tuple[str, str, int]:
@@ -114,6 +124,11 @@ class ExecutionConfig:
     #: Which adapter dispatches executions: local process pool, Worker Service, or nodes.
     executor: str = "local"
     remote_url: str = "http://127.0.0.1:8765"
+    #: Environment variable holding the single-remote service token (ANC-24).
+    #: Required when remote_url is a non-loopback HTTPS endpoint.
+    remote_token_env: str = "CODEFURY_WORKER_TOKEN"
+    #: Optional CA bundle for the single-remote HTTPS endpoint.
+    remote_tls_ca_file: str | None = None
     nodes: list[WorkerNodeConfig] = field(default_factory=list)
     health_timeout_s: float = 2.0
     remote_request_timeout_s: float = 10.0

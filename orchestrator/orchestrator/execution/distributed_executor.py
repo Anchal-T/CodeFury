@@ -20,6 +20,12 @@ from orchestrator.execution.assignment_store import (
     PendingReviewDelivery,
     StoredAssignment,
 )
+from orchestrator.execution.dispatch_dispatcher import DispatchDispatcher
+from orchestrator.execution.dispatch_outbox import (
+    DeliveryOutcome,
+    StoredDispatchEvent,
+    request_identity_without_prompt,
+)
 from orchestrator.execution.executor import (
     AdmissionPendingError,
     ExecutionConflictError,
@@ -31,12 +37,6 @@ from orchestrator.execution.executor import (
     ExecutionResult,
     ExecutionState,
 )
-from orchestrator.execution.dispatch_dispatcher import DispatchDispatcher
-from orchestrator.execution.dispatch_outbox import (
-    DeliveryOutcome,
-    StoredDispatchEvent,
-    request_identity_without_prompt,
-)
 from orchestrator.execution.node_registry import NodeRegistry, WorkerNodeStatus
 from orchestrator.execution.postgres_assignment_store import PostgresAssignmentStore
 from orchestrator.execution.postgres_dispatch_outbox import PostgresDispatchOutbox
@@ -44,6 +44,7 @@ from orchestrator.execution.remote_executor import RemoteExecutor
 from orchestrator.execution.review_delivery import ReviewDeliverer, pinned_remote
 from orchestrator.execution.scheduler import NoCapacityError
 from orchestrator.execution.serialization import execution_request_from_json
+from orchestrator.execution.service_auth import resolve_endpoint_token
 from orchestrator.execution.worktree_manager import WorktreeManager
 
 logger = logging.getLogger(__name__)
@@ -121,6 +122,10 @@ class DistributedExecutor:
                     poll_interval_s=poll_interval_s,
                     connection_recovery_deadline_s=connection_recovery_deadline_s,
                     max_backoff_s=max_backoff_s,
+                    auth_token=resolve_endpoint_token(
+                        node.base_url, auth_token_env=node.auth_token_env
+                    ),
+                    tls_ca_file=node.tls_ca_file,
                 )
                 for node in self.nodes
             }

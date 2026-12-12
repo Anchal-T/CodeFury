@@ -1,0 +1,26 @@
+# Optional gVisor sandbox RuntimeClass (ANC-24).
+#
+# Applying this manifest only *names* the class; worker Pods run under gVisor
+# only when the cluster actually has a node with the runsc runtime installed
+# and registered (see https://gvisor.dev/docs/user_guide/install/) and the
+# controller config sets execution.kubernetes.runtime_class: gvisor.
+# Set execution.kubernetes.require_runtime_class: true to make the runtime
+# fail explicitly when the class is unavailable instead of silently falling
+# back to the default runtime.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+  labels:
+    app.kubernetes.io/part-of: codefury
+handler: runsc
+overhead:
+  podFixed:
+    cpu: 100m
+    memory: 64Mi
+# Scheduling is intentionally unconstrained here: pin gVisor nodes with a
+# nodeSelector in the RuntimeClass only in clusters dedicated to sandboxed
+# execution, e.g.
+# scheduling:
+#   nodeSelector:
+#     sandbox: gvisor

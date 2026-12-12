@@ -96,8 +96,10 @@ def test_registry_rejects_duplicate_canonical_worker_endpoints() -> None:
 
 
 def test_registry_rejects_other_ipv4_loopback_addresses() -> None:
+    # Plain HTTP is restricted to the canonical loopback hosts even in the
+    # loopback range (ANC-24 shared endpoint validation).
     node = WorkerNodeConfig("worker-a", "http://127.0.0.2:8765")
-    with pytest.raises(ValueError, match="loopback host"):
+    with pytest.raises(ValueError, match="non-loopback"):
         NodeRegistry([node])
 
 

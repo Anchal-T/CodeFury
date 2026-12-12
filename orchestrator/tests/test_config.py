@@ -584,16 +584,19 @@ def test_invalid_node_configuration_is_rejected(
 @pytest.mark.parametrize(
     "url",
     [
-        "https://127.0.0.1:8765",
+        # ANC-24: HTTPS is accepted for any host (loopback included); plain
+        # HTTP stays loopback-only, and origin-only shape is still required.
         "http://example.com:8765",
         "http://192.168.1.10:8765",
         "http://127.0.0.2:8765",
         "http://localhost.evil:8765",
         "http://user@127.0.0.1:8765",
         "http://127.0.0.1:8765/prefix",
+        "https://user@127.0.0.1:8765",
+        "https://127.0.0.1:8765/prefix",
     ],
 )
-def test_worker_node_urls_must_be_loopback_http_origins(
+def test_worker_node_urls_must_be_secure_origins(
     tmp_path: Path, url: str
 ) -> None:
     config_file = tmp_path / "config.yaml"
@@ -603,3 +606,72 @@ def test_worker_node_urls_must_be_loopback_http_origins(
     )
     with pytest.raises(ValueError, match="execution.nodes URL"):
         load_config(config_file)
+
+
+def test_https_worker_node_loads_with_token_env_and_ca(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "execution:\n"
+        "  executor: distributed\n"
+        "  nodes:\n"
+        "    - id: worker-remote\n"
+        "      url: https://worker.internal:8765\n"
+        "      token_env: WORKER_REMOTE_TOKEN\n"
+        "      tls_ca_file: /etc/codefury/ca.pem\n",
+        encoding="utf-8",
+    )
+    config = load_config(config_file)
+    node = config.execution.nodes[0]
+    assert node.base_url == "https://worker.internal:8765"
+    assert node.auth_token_env == "WORKER_REMOTE_TOKEN"
+    assert node.tls_ca_file == "/etc/codefury/ca.pem"
+
+
+def test_https_remote_url_loads_with_token_env(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "execution:\n"
+        "  executor: remote\n"
+        "  remote_url: https://worker.internal:8765\n"
+        "  remote_token_env: WORKER_REMOTE_TOKEN\n"
+        "  remote_tls_ca_file: /etc/codefury/ca.pem\n",
+        encoding="utf-8",
+    )
+    config = load_config(config_file)
+    assert config.execution.remote_token_env == "WORKER_REMOTE_TOKEN"
+    assert config.execution.remote_tls_ca_file == "/etc/codefury/ca.pem"
+
+
+def test_plain_http_remote_url_is_rejected(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "execution:\n"
+        "  executor: remote\n"
+        "  remote_url: http://worker.internal:8765\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="execution.remote_url"):
+        load_config(config_file)
+
+
+def test_require_runtime_class_needs_a_named_class(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "execution:\n"
+        "  kubernetes:\n"
+        "    require_runtime_class: true\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="require_runtime_class"):
+        load_config(config_file)
+
+    config_file.write_text(
+        "execution:\n"
+        "  kubernetes:\n"
+        "    runtime_class: gvisor\n"
+        "    require_runtime_class: true\n",
+        encoding="utf-8",
+    )
+    config = load_config(config_file)
+    assert config.execution.kubernetes.runtime_class == "gvisor"
+    assert config.execution.kubernetes.require_runtime_class is True
