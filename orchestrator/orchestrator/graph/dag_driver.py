@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from orchestrator.config_models import CriticConfig
 from orchestrator.contracts import Report, Task
-from orchestrator.execution.executor import ExecutionOutcomeUnknownError
+from orchestrator.execution.executor import AdmissionPendingError, ExecutionOutcomeUnknownError
 from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.retry_policy import RetryPolicy
 from orchestrator.graph.dependency_scheduler import (
@@ -340,6 +340,10 @@ class DependencyScheduleDriver:
             task, attempt = in_flight.pop(fut)
             try:
                 report = fut.result()
+            except AdmissionPendingError:
+                # This is not an ambiguous worker result. Leave the original
+                # dispatch outstanding for resume, without failing its children.
+                raise
             except ExecutionOutcomeUnknownError:
                 self.handle_unknown_completion(task, attempt)
             else:

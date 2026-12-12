@@ -158,6 +158,8 @@ class StorageConfig:
 @dataclass
 class ConcurrencyConfig:
     max_workers: int = 3
+    global_slots: int | None = None
+    project_slots: int | None = None
 
 
 @dataclass

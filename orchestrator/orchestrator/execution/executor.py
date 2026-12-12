@@ -50,6 +50,10 @@ class ExecutionOutcomeUnknownError(RuntimeError):
         self.request = request
 
 
+class AdmissionPendingError(ExecutionOutcomeUnknownError):
+    """The admission wait ended before assignment; preserve the durable intent."""
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionResult:
     execution_id: str
