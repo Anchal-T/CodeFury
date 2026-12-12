@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from orchestrator.execution.artifacts import ArtifactError, ArtifactStore
+from orchestrator.execution.code_checkpoints import CodeCheckpoints
 from orchestrator.execution.execution_store import ExecutionStore, StoredExecution
 from orchestrator.execution.executor import ExecutionRequest, ExecutionResult
 from orchestrator.execution.git_bundle import (
@@ -34,6 +35,10 @@ class DurableExecutionLifecycle:
         self.artifacts = artifacts
         self.runtime = runtime
         self.worktrees = worktrees
+        self.checkpoints = (
+            CodeCheckpoints(store, artifacts, worktrees)
+            if isinstance(artifacts, S3Artifacts) else None
+        )
 
     def recover(
         self, resume: Callable[[ExecutionRequest, str], ExecutionResult] | None = None
@@ -95,6 +100,8 @@ class DurableExecutionLifecycle:
         path = self.artifacts.publish(result, bundle)
         stored_result, stored_bundle = self.artifacts.read(result.execution_id)
         self._validate_pair(request, result, stored_result, stored_bundle)
+        if self.checkpoints:
+            self.checkpoints.publish(request, result, stored_bundle)
         self.store.complete(result.execution_id, result, path)
         if shared:
             try:
@@ -114,6 +121,8 @@ class DurableExecutionLifecycle:
             self.artifacts.publish(record.result, self._bundle(record.request, record.result))
         result, bundle = self.artifacts.read(eid)
         self._validate_pair(record.request, record.result, result, bundle)
+        if self.checkpoints:
+            self.checkpoints.publish(record.request, result, bundle)
         self.store.complete(eid, result, self.artifacts.pointer(eid))
 
     def _bundle(self, request: ExecutionRequest, result: ExecutionResult) -> bytes | None:

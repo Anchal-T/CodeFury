@@ -20,3 +20,4 @@ class KubernetesSession:
     pod_name: str = ""
     pod_uid: str = ""
     cleaned: bool = False
+    checkpoint_summary: str | None = None

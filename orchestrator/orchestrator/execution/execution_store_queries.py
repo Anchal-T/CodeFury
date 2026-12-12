@@ -19,6 +19,16 @@ class ExecutionQueryOperations:
             )
         return [execution_from_row(row) for row in rows]
 
+    def get_attempt(
+        self: ExecutionStoreHost, repo_id: str, task_id: str, attempt: int
+    ) -> StoredExecution | None:
+        with self._lock:
+            row = self._conn().execute(
+                "SELECT * FROM executions WHERE repo_id=? AND task_id=? AND attempt=?",
+                (repo_id, task_id, attempt),
+            ).fetchone()
+        return execution_from_row(row) if row else None
+
     def get(self: ExecutionStoreHost, execution_id: str) -> StoredExecution | None:
         with self._lock:
             row = (

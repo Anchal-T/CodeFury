@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from typing import Self
 
 from orchestrator.execution.artifacts import ArtifactStore
+from orchestrator.execution.code_checkpoints import CheckpointSession
 from orchestrator.execution.durable_lifecycle import DurableExecutionLifecycle
 from orchestrator.execution.execution_store import ExecutionStore
 from orchestrator.execution.executor import (
@@ -69,6 +70,8 @@ class LocalExecutor:
                 raise ValueError("S3 artifacts require a durable Kubernetes Worker Service")
             self.runtime.shared = shared_artifacts
         if execution_store is not None:
+            if shared_artifacts and shared_artifacts.service_id != execution_store.service_id:
+                raise ValueError("S3 namespace must match the durable Worker Service")
             execution_store.bind_repository(self.repo_id, self._repo_root)
             execution_store.bind_artifacts(shared_artifacts.identity if shared_artifacts else None)
             self._durable_lifecycle = DurableExecutionLifecycle(
@@ -98,7 +101,11 @@ class LocalExecutor:
         self.shutdown()
 
     def submit(self, request: ExecutionRequest) -> ExecutionHandle:
-        return self._registry.submit(self._normalize_request(request))
+        request = self._normalize_request(request)
+        lifecycle = self._durable_lifecycle
+        if lifecycle and lifecycle.checkpoints:
+            lifecycle.checkpoints.preflight(request)
+        return self._registry.submit(request)
 
     def status(self, handle: ExecutionHandle) -> ExecutionState:
         return self._registry.status(handle)
@@ -259,6 +266,9 @@ class LocalExecutor:
                 diff_ref = self.worktrees.branch_name(request.task_id)
                 runtime_result = staged
             else:
+                summary = None
+                if allow_reuse and lifecycle and lifecycle.checkpoints:
+                    summary = lifecycle.checkpoints.restore(request)
                 worktree = self.worktrees.create(
                     request.task_id,
                     request.base_sha,
@@ -282,6 +292,10 @@ class LocalExecutor:
                         ),
                         on_cleanup_failed=lambda: lifecycle.cleanup_failed(execution_id),
                     )
+                if summary:
+                    if not isinstance(session, CheckpointSession):
+                        raise RuntimeError("runtime cannot attach a code/task checkpoint")
+                    session.checkpoint_summary = summary
                 runtime_result = self.runtime.run(session, request, runner=self.runner)
             worker = runtime_result.worker
             tests = runtime_result.tests
