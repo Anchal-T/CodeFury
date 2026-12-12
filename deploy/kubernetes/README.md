@@ -1,12 +1,14 @@
 # CodeFury on Kubernetes (ANC-11) — cluster setup
 
 Plain YAML manifests (no Helm). Everything workload-related lives in the
-dedicated `codefury-workers` namespace; there are no cluster-scoped resources.
+dedicated `codefury-workers` namespace. The optional observer installs a
+cluster-scoped **definition**, not a cluster-wide controller or ClusterRole.
 
 | File | Contents |
 | --- | --- |
 | `namespace.yaml` | `codefury-workers` Namespace, labelled `app.kubernetes.io/part-of=codefury`. |
 | `rbac.yaml` | `codefury-controller` ServiceAccount + namespaced Role/RoleBinding (trusted runtime identity); `codefury-worker` ServiceAccount with token automount off and no permissions (workload identity). |
+| `observer.yaml` | Optional CodeFuryExecution CRD and namespaced observer / registration permissions. |
 | `networkpolicy.yaml` | Default deny-all NetworkPolicy for the namespace, plus one egress allowance: DNS (53/UDP+TCP) to `kube-system`. No ingress allowances. |
 
 ## Prerequisites
@@ -106,6 +108,57 @@ error falls back to direct transfer. Enable/disable with
 `execution.kubernetes.cache_enabled` in `orchestrator/config.yaml`.
 Cache access is scoped to this namespace's trusted development use —
 the bearer token is a shared secret, not multi-tenant isolation.
+
+## Optional execution observer (ANC-18)
+
+Use a **disposable** kind cluster with the namespace and RBAC above, kubectl
+and Kubernetes 1.32 (tested API version). From the repository root:
+
+```bash
+kubectl --context kind-codefury apply -f deploy/kubernetes/observer.yaml
+kubectl --context kind-codefury wait --for=condition=Established crd/codefuryexecutions.codefury.io
+cd orchestrator
+CODEFURY_K8S_OBSERVER_E2E=1 python -m pytest -q tests/execution/test_kubernetes_observer_e2e.py
+python -m orchestrator.execution.kubernetes_observer --context kind-codefury --namespace codefury-workers
+```
+
+The test expects an empty execution namespace and admin impersonation rights.
+It creates suspended Jobs, not running workloads. It checks the registrar and
+observer roles, immutable binding, stale UID rejection, watch expiry, duplicate
+Jobs and idempotent status. The last command runs continuously; add `--once`
+for one pass. The local admin context is for testing only. For a restricted
+observer use a kubeconfig context authenticated as `codefury-observer`, **not**
+the Worker Service or a worker Pod. The observer can list Jobs, Pods and
+bindings, watch Pods, and read/patch only the status subresource. It needs
+no database connection, secrets, artifact credentials, exec or delete rights.
+
+In another shell set `CODEFURY_K8S_OBSERVER=1` on the **Worker Service**
+before starting it with the Kubernetes runtime. Inspect active bindings:
+
+```bash
+kubectl --context kind-codefury -n codefury-workers get codefuryexecutions.codefury.io
+```
+
+- After the service records the Job UID it attempts to create a binding
+  named after the Job. The immutable spec contains only service ID,
+  execution ID and Job UID. Job garbage collection removes the binding.
+  No finalizers, worker payloads or task logs. Registration is best-effort:
+  a crash in this gap can leave no projection for that Job.
+- A bounded Pod watch wakes a fresh list. Disconnects, missed events and
+  Job-only changes converge via periodic relists (10-second watch plus
+  1-second debounce by default). A changed status is patched with atomic
+  tests on CR UID and resource version. This is a snapshot, not history.
+- During startup of a worker Pod, a conflict or terminal Job hint prompts
+  a fresh check. A stale hint alone cannot stop a worker. Unset the flag
+  or stop the observer to use normal polling. Recovery always checks live
+  ownership, including duplicate Jobs/Pods and Pod controller UID; deletes
+  carry a server-enforced UID precondition. Conflicts leave cleanup pending.
+  Inspect the recorded and live UIDs before resolving conflicts manually.
+- PostgreSQL leases, attempt fences, admission and retry limits stay with
+  the coordinator. Only verified artifacts can establish worker success.
+  Missing Pods, completed Jobs and lost heartbeats never authorize this
+  observer to run, retry, reassign or publish anything. Ambiguous assignments
+  stay pinned; this does not implement automatic cross-node failover.
 
 ## Security model
 

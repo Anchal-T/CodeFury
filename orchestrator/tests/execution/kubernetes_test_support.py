@@ -110,6 +110,9 @@ class FakeClient(KubectlClient):
                     "namespace": "test-ns",
                     "uid": f"uid-{pod_name}",
                     "labels": labels,
+                    "ownerReferences": [{
+                        "kind": "Job", "name": name, "uid": metadata["uid"], "controller": True,
+                    }],
                 },
                 "spec": {"nodeName": "node-1"},
                 "status": {"phase": "Running", "podIP": "10.0.0.9"},

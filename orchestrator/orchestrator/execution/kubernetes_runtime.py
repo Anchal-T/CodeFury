@@ -43,6 +43,7 @@ from orchestrator.execution.kubernetes_manifests import (
     job_name_for,
     safe_label_value,
 )
+from orchestrator.execution.kubernetes_observation import ExecutionBinding
 from orchestrator.execution.kubernetes_recovery import KubernetesRecovery
 from orchestrator.execution.kubernetes_session import KubernetesSession
 from orchestrator.execution.runner import Runner, RunnerResult
@@ -136,13 +137,13 @@ class KubernetesRuntime:
             )
             if on_container_created is not None:
                 on_container_created(session.job_uid, f"{session.namespace}/{job_name}")
-            session.pod_name = self._recovery.wait_for_worker_pod(job_name)
-            pod_obj = self._client.get("pod", session.pod_name)
-            if pod_obj is None:
-                raise KubernetesTimeoutError(
-                    f"worker Pod {session.pod_name} disappeared before staging"
-                )
-            session.pod_uid = str((pod_obj.get("metadata") or {}).get("uid") or "")
+            binding = None
+            if service_id:
+                binding = ExecutionBinding(service_id, execution_component, session.job_uid)
+                if on_container_created is not None:
+                    binding.register(self._client)
+            session.pod_name = self._recovery.wait_for_worker_pod(job_name, binding=binding)
+            self._recovery.pin_worker_pod(session)
             discovered = (
                 self._cache.discover(session.pod_name)
                 if self.config.cache_enabled
@@ -164,7 +165,7 @@ class KubernetesRuntime:
                 temp_dir.cleanup()
                 raise
             self._recovery.cleanup_failed_prepare(
-                session, job_name, service_id, execution_component, on_cleanup_failed
+                session, job_name, on_cleanup_failed
             )
             temp_dir.cleanup()
             raise
@@ -284,7 +285,7 @@ class KubernetesRuntime:
         session.temp_dir.cleanup()
 
     def cleanup_published(self, record: object, service_id: str) -> None:
-        self._recovery.reconcile_record(record, service_id, {})
+        self._recovery.reconcile_record(record, service_id)
 
     def reconcile(
         self, executions: Sequence[object], *, service_id: str

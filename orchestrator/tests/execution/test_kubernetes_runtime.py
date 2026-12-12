@@ -364,6 +364,10 @@ def _owned_pod(pod_name: str, execution_id: str, uid: str = "pod-uid-1") -> dict
             "name": pod_name,
             "namespace": _NAMESPACE,
             "uid": uid,
+            "ownerReferences": [{
+                "kind": "Job", "name": job_name_for("svc1", execution_id),
+                "uid": "job-uid-1", "controller": True,
+            }],
             "labels": {
                 "io.codefury.managed": "true",
                 "io.codefury.runtime": "kubernetes",

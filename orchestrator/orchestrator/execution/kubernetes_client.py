@@ -7,6 +7,7 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
+from urllib.parse import quote
 
 __all__ = [
     "KubectlClient",
@@ -101,7 +102,7 @@ class KubectlClient:
         try:
             result = self.run(["get", kind, name, "-o", "json"])
         except KubernetesError as exc:
-            if "not found" in str(exc).lower():
+            if "(NotFound)" in str(exc):
                 return None
             raise
         return self._parse_json_object(
@@ -132,19 +133,34 @@ class KubectlClient:
     ) -> bool:
         """Delete an object, returning True only if it was present and deleted.
 
-        ``kubectl delete`` has no UID precondition flag, so when ``uid`` is
-        given the object's UID is verified immediately before deletion and
-        a mismatch raises OwnershipConflictError without deleting.
+        Job/Pod UID checks must be atomic with DELETE: a GET followed by a
+        delete-by-name can race with recreation under the same name.
         """
         if uid:
-            existing = self.get(kind, name)
-            if existing is None:
-                return False
-            actual_uid = str((existing.get("metadata") or {}).get("uid") or "")
-            if actual_uid != uid:
-                raise OwnershipConflictError(
-                    f"{kind} {name} UID {actual_uid} does not match expected {uid}"
+            prefix, plural = {
+                "job": ("/apis/batch/v1", "jobs"),
+                "pod": ("/api/v1", "pods"),
+            }[kind.lower()]
+            namespace = quote(self.namespace, safe="")
+            path = f"{prefix}/namespaces/{namespace}/{plural}/{quote(name, safe='')}"
+            options = {
+                "apiVersion": "v1",
+                "kind": "DeleteOptions",
+                "preconditions": {"uid": uid},
+                "propagationPolicy": "Background",
+            }
+            try:
+                self.run(
+                    ["delete", "--raw", path, "-f", "-"],
+                    input_bytes=json.dumps(options).encode(),
                 )
+            except KubernetesError as exc:
+                if "(NotFound)" in str(exc):
+                    return False
+                if "(Conflict)" in str(exc):
+                    raise OwnershipConflictError(f"{kind} {name} UID conflict") from exc
+                raise
+            return True
         args = ["delete", kind, name, "--ignore-not-found"]
         result = self.run(args, timeout_s=max(60.0, self.timeout_s))
         return "deleted" in decode_output(result.stdout).lower()
@@ -217,6 +233,7 @@ class KubectlClient:
         try:
             return subprocess.run(
                 command,
+                check=False,
                 capture_output=True,
                 timeout=effective_timeout,
                 input=input_bytes,
