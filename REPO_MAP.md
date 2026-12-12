@@ -41,6 +41,13 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/prompts.py` — builds the worker prompt from a Task contract, prepending the latest Tier-1 knowledge section and (on retries, Phase 10) the previous-attempt feedback block.
 - `orchestrator/orchestrator/contracts.py` — Task/Report pydantic models (incl. pending_approval status), the only objects crossing levels; Report includes reviewed commit SHA and critic warnings.
 - `orchestrator/orchestrator/logging_setup.py` — thread-safe JSONL RunLogger; setup_logging opens logs/run_<UTC ts>.jsonl per invocation.
+- `orchestrator/orchestrator/telemetry.py` — opt-in OpenTelemetry traces, redacted JSON events and loopback Prometheus execution metrics.
+- `orchestrator/requirements-observability.txt` — optional coordinator and Worker Service telemetry dependencies.
+- `deploy/observability/README.md` — local metrics, trace export, Grafana provisioning and verification instructions.
+- `deploy/observability/prometheus.yml` — loopback coordinator and Worker Service scrape targets.
+- `deploy/observability/provisioning/datasources/prometheus.yaml` — Grafana Prometheus datasource for CodeFury.
+- `deploy/observability/provisioning/dashboards/codefury.yaml` — Grafana local execution dashboard provider.
+- `deploy/observability/dashboards/execution.json` — execution health, latency, outcomes and reported tokens dashboard.
 - `orchestrator/orchestrator/graph/__init__.py` — package marker for graph nodes.
 - `orchestrator/orchestrator/graph/architect.py` — Level 3 epic planning with the pending_approval gate, epic finalization + PROJECT_STATE.md, and the checkpoint-aware approved-leads resume driver (stable thread ids).
 - `orchestrator/orchestrator/graph/domain_lead.py` — Level 2 lead review: merges reviewed reconciliation tips, releases executor reservations, dispatches conflict-only reconciliation once, escalates other failures.
@@ -246,6 +253,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/governance/test_budget.py` — BudgetTracker tests: per-level accumulation, cap math, uncapped levels, blocker message contract.
 - `orchestrator/tests/test_token_report.py` — token report utility tests: per-level table, empty/missing databases.
 - `orchestrator/tests/test_logging_setup.py` — RunLogger tests: timestamped file, JSON line format, ordering, thread-safety, idempotent close.
+- `orchestrator/tests/test_telemetry.py` — opt-in trace redaction, disabled path, queue and metric invariants.
 - `orchestrator/tests/test_cross_platform_audit.py` — suite-enforced portability audit (plan §7): no shell spawns/string commands/os.path, psutil-only kills, lightweight deps.
 - `orchestrator/tests/test_asyncio_runtime.py` — verifies the Windows async PostgreSQL entry point selects a selector event loop.
 - `orchestrator/tests/graph/test_merge_gate.py` — reviewed-tip gate: passing reports without a commit SHA gain a blocker; others unchanged.

@@ -12,6 +12,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from orchestrator import telemetry
 from orchestrator.contracts import Report, Task
 from orchestrator.execution.attempt_heartbeat import (
     AttemptAlreadyClaimedError,
@@ -152,9 +153,10 @@ def _run_worker_attempt(
     base_sha: str | None = None,
 ) -> Report:
     ensure_task_persisted(store, task)
-    lease = _claim_attempt(
-        store, task.id, attempt, lease_seconds=attempt_lease_seconds
-    )
+    with telemetry.span("attempt.claim", task_id=task.id, attempt=attempt):
+        lease = _claim_attempt(
+            store, task.id, attempt, lease_seconds=attempt_lease_seconds
+        )
     task.status = "in_progress"
     if lease is None:
         store.save_task(task)
@@ -329,11 +331,16 @@ def _run_pipeline_body(
             )
             context = shared.render("worker", task, repo_id, revision, attempt=attempt)
             request = replace(request, prompt=context + prompt)
-        handle = executor.submit(request)
-        result = executor.wait(handle)
+        with telemetry.span("dispatch", task_id=task.id, attempt=attempt):
+            handle = executor.submit(request)
+        with telemetry.span(
+            "execution.wait", task_id=task.id, attempt=attempt, execution_id=handle.execution_id
+        ):
+            result = executor.wait(handle)
         if heartbeat is not None:
             heartbeat.raise_if_lost()
         tokens_used = tokens_from_output(result.stdout, result.stderr)
+        telemetry.tokens(tokens_used)
         if budget is not None:
             budget.record(task.level, tokens_used)
 

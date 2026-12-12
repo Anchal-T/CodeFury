@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from orchestrator import telemetry
 from orchestrator.contracts import Report, Task
 from orchestrator.execution.attempt_heartbeat import AttemptLeaseLostError
 from orchestrator.execution.merge_errors import MergeConflictError
@@ -68,18 +69,21 @@ def _review_passing_report(
     integration: IntegrationGate | None,
 ) -> SingleReviewOutcome:
     try:
-        RepositoryService(worktrees, store).publish(
-            task.id, report, attempt or 1, integration=integration
-        )
+        with telemetry.span("manager.merge", task_id=task.id):
+            RepositoryService(worktrees, store).publish(
+                task.id, report, attempt or 1, integration=integration
+            )
     except AttemptLeaseLostError:
         raise  # Do not resolve another owner's review.
     except MergeConflictError as exc:
+        telemetry.merged("conflict")
         blocker = conflict_blocker(task.id, exc.conflicted_files)
         resolve()
         return SingleReviewOutcome(
             status="failed", task_id=task.id, blockers=(blocker,)
         )
     except RuntimeError as exc:
+        telemetry.merged("error")
         # A moved branch tip or a git failure: no merge happened, so the
         # Manager still owes a decision. Fail the task without retrying.
         blocker = f"merge failed for {task.id}: {exc}"
@@ -88,6 +92,7 @@ def _review_passing_report(
             status="failed", task_id=task.id, blockers=(blocker,)
         )
     else:
+        telemetry.merged("merged")
         record_publication(store, worktrees, report)
         resolve()
         if runlog is not None:

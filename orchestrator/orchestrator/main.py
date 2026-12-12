@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import click
 
+from orchestrator import telemetry
 from orchestrator.cli_epic import approve as approve_command
 from orchestrator.cli_epic import start as start_command
 from orchestrator.cli_eval import eval_command
@@ -50,6 +51,8 @@ from orchestrator.memory.vector import auto_memory, recall_context
 @click.group()
 def cli() -> None:
     """Hierarchical Multi-Agent Coding Orchestrator."""
+    telemetry.start("coordinator")
+    click.get_current_context().call_on_close(telemetry.stop)
 
 
 cli.add_command(start_command)
