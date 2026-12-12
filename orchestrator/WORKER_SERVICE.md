@@ -74,6 +74,45 @@ Worker Service HTTP and Moto S3. The Kubernetes API and Pod loss are
 simulated. It does not prove cloud IAM, CNI enforcement, a physical
 two-host deployment or a particular S3 vendor's conditional semantics.
 
+### Blocked work: code/task restart (ANC-19)
+
+With Kubernetes and shared S3 artifacts enabled, a worker that returns
+`BLOCKED.md` and a verified code revision also gets
+`codefury/v1/<service_id>/<execution_id>/checkpoint.json`. This immutable
+record binds the service, repository and request hashes, task, attempt, base
+and saved commit to the existing checksummed `result.bundle`. The bundle
+is incremental: retain the original trusted base and its history. An
+unchanged revision needs no bundle. The summary records progress, test
+status and the blocker marker, not raw logs, credentials or an agent prompt.
+
+1. The Worker Service verifies the result, writes and reads back the
+   checkpoint, then commits the SQLite result and releases the Job. A lost
+   checkpoint acknowledgement is recovered on startup without rerunning
+   the worker. No Pod is kept alive to wait for the next attempt.
+2. The Manager's regular retry limit and review decision still apply.
+   For a retry through this Worker Service, the distributed executor pins
+   the saved SHA automatically. Direct clients must authorize the retry
+   through review and use the same repository and task, the next attempt
+   number and that exact SHA. The checkpoint is not permission to run.
+3. Before admission and again on execution (including queued recovery),
+   the controller verifies ownership and the immutable artifacts. It
+   imports the bundle before staging the revision on a fresh Job. The
+   worker gets the summary alongside its new prompt, not S3 credentials.
+   Missing or mismatched checkpoints, including blocked results from older
+   versions without this record, fail closed instead of silently using HEAD.
+
+This is **code/task restart**, not exact session continuation. The CLI
+harness does not restore a transcript, process memory, uncommitted files,
+or tool state. The same durable Worker Service can place a new Job on
+another eligible node. This does not transfer review authority to a new
+Worker Service, watch dependencies, or change when the Manager retries.
+
+Run `python -m pytest -q tests/execution/test_code_checkpoints.py` with the
+test dependencies above. The tests use loopback HTTP, Moto S3, real Git,
+the shipped unpack script and supervisor with a deterministic command.
+Each simulated Pod gets a fresh directory. No live scheduler, node placement,
+cloud permissions or external agent session is tested.
+
 ## Shared orchestrator state
 
 The coordinator defaults to SQLite for local runs. To share task, report,
@@ -121,6 +160,49 @@ merge behavior and does not claim distributed fencing.
 Run `python -m pytest -q tests/execution/test_repository_service.py
 tests/graph/test_dag_driver_outbox.py` with `TEST_POSTGRES_DSN` set to a
 disposable test database.
+
+## Shared admission (ANC-15)
+
+For a PostgreSQL **distributed coordinator**, set both limits in its config:
+
+```yaml
+concurrency:
+  max_workers: 6    # local pipeline concurrency on this coordinator
+  global_slots: 5   # active assignments across this PostgreSQL schema
+  project_slots: 3  # active assignments per repo_id, across coordinators
+```
+
+A project is the existing repository ID, not a worker node. Use consistent
+repository IDs and globally distinct task IDs in a shared state schema. Install
+the same version on all coordinators. Assignment schema v3 records one policy
+per schema; new clients inherit the stored policy even if YAML omits the keys.
+Conflicting values fail startup rather than silently loosening limits. To change
+the policy, stop coordinators, drain active work, update the singleton
+`dispatch_admission_limits` row and matching configuration together, then
+restart. Schemas that never enable admission keep their previous behavior.
+
+Set `priority` on a Task (integer, default 0; larger goes first). The DAG
+orders ready tasks by priority and preserves insertion order for ties.
+The durable queue is the existing PostgreSQL dispatch outbox: priority,
+then intent creation time, then event ID. Among due intents, the project
+window is applied before the global one so a full project cannot crowd out
+another. Dependency failures, missing prerequisites, completed or expired
+attempts do not consume new assignment slots. Reservation rechecks the
+window under the existing assignment transaction lock. Reserved, queued,
+running and ambiguous assignments count until resolved; redelivery reuses
+a pinned assignment without consuming another slot. Kubernetes still places
+Pods. There is no extra queue daemon or Kafka dependency.
+
+Temporary capacity pressure reuses the same dispatch intent. If the dispatch
+recovery deadline elapses while still waiting for admission, the run pauses
+with an admission error instead of recording a failed worker result. Restore
+capacity and resume the same run once its attempt lease is reclaimable.
+An already running task is never preempted by a higher priority arrival.
+
+To exercise admission, set `TEST_POSTGRES_DSN` to a disposable local PostgreSQL
+database and run `python -m pytest -q tests/execution/test_postgres_admission.py`
+from `orchestrator/`. These tests use real database transactions with simulated
+worker endpoints; they do not create Pods.
 
 ## Prepare the worker repository
 

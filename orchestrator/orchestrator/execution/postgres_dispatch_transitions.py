@@ -19,6 +19,7 @@ from orchestrator.execution.dispatch_outbox import (
 )
 from orchestrator.execution.execution_store_models import TERMINAL_STATES
 from orchestrator.execution.executor import ExecutionConflictError
+from orchestrator.execution.postgres_admission import CLAIM_READY
 from orchestrator.execution.postgres_assignment_store import PostgresAssignmentStore
 from orchestrator.execution.serialization import execution_result_from_json
 
@@ -38,14 +39,14 @@ class DispatchTransitionOperations:
     ) -> list[DispatchClaim]:
         connection = self._assignments.raw_connection()
         with self._assignments.lock, connection.transaction():
-            rows = connection.execute(
+            query = CLAIM_READY if self._assignments.admission_enabled else (
                 "SELECT * FROM dispatch_outbox WHERE repo_id=%s AND ("
                 "(state IN ('PENDING', 'RETRY_WAIT', 'UNKNOWN') "
                 " AND available_at <= clock_timestamp()) "
                 "OR (state = 'CLAIMED' AND claim_expires_at <= clock_timestamp())) "
-                "ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT %s",
-                (repo_id, limit),
-            ).fetchall()
+                "ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT %s"
+            )
+            rows = connection.execute(query, (repo_id, limit)).fetchall()
             return [self._claim_row(connection, row, owner, lease_s) for row in rows]
 
     def claim_specific(

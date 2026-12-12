@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from orchestrator.execution.kubernetes_client import (
@@ -22,39 +22,17 @@ from orchestrator.execution.kubernetes_client import (
     OwnershipConflictError,
 )
 from orchestrator.execution.kubernetes_job import KubernetesJobManager
-from orchestrator.execution.kubernetes_session import KubernetesSession
-from orchestrator.execution.kubernetes_manifests import (
-    job_name_for,
-    safe_label_value,
+from orchestrator.execution.kubernetes_manifests import job_name_for, safe_label_value
+from orchestrator.execution.kubernetes_observation import (
+    ExecutionBinding,
+    Observation,
+    observe,
+    verify_owned_labels,
 )
+from orchestrator.execution.kubernetes_session import KubernetesSession
 from orchestrator.execution.runtime import RuntimeReconciliation
 
 logger = logging.getLogger(__name__)
-
-
-def verify_owned_labels(
-    obj: Mapping[str, Any], *, service_id: str | None, execution_id: str
-) -> None:
-    """Raise OwnershipConflictError unless labels prove this execution's."""
-    metadata = obj.get("metadata") or {}
-    labels = metadata.get("labels") or {}
-    if labels.get("io.codefury.managed") != "true" or (
-        labels.get("io.codefury.runtime") not in (None, "kubernetes")
-    ):
-        raise OwnershipConflictError("object is not a managed Kubernetes execution")
-    if service_id is not None and labels.get("io.codefury.service_id") != (
-        safe_label_value(service_id)
-    ):
-        raise OwnershipConflictError("object service_id label does not match")
-    if service_id is not None and labels.get("io.codefury.execution_id") != (
-        safe_label_value(execution_id)
-    ):
-        raise OwnershipConflictError("object execution_id label does not match")
-    if service_id is None and labels.get("io.codefury.execution_id") not in (
-        None,
-        safe_label_value(execution_id),
-    ):
-        raise OwnershipConflictError("object execution_id label does not match")
 
 
 class KubernetesRecovery:
@@ -100,7 +78,7 @@ class KubernetesRecovery:
             str((job.get("metadata") or {}).get("name") or ""): job for job in owned_jobs
         }
         record_ids = {
-            str(getattr(execution, "execution_id"))
+            safe_label_value(str(getattr(execution, "execution_id")))
             for execution in eligible
             if getattr(execution, "execution_id", None) is not None
         }
@@ -117,79 +95,69 @@ class KubernetesRecovery:
             if not job_name or (owner and owner in record_ids):
                 continue
             try:
-                verify_owned_labels(job, service_id=service_id, execution_id=owner)
-                orphan_uid = self._jobs.job_uid(job)
-                if not orphan_uid:
-                    raise OwnershipConflictError(
-                        f"Job {job_name} has no UID to verify before deletion"
-                    )
-                self._jobs.delete_job(job_name, uid=orphan_uid)
-                self.wait_pods_gone(job_name)
+                if not owner or job_name != job_name_for(service_id, owner):
+                    raise OwnershipConflictError("unverified orphan Job name")
+                binding = ExecutionBinding(service_id, owner, self._jobs.job_uid(job))
+                self._cleanup_binding(binding, jobs_by_name)
             except Exception as exc:
                 errors[owner or job_name] = str(exc)
         return RuntimeReconciliation(frozenset(cleaned), errors)
+
+    def _live_view(
+        self,
+        binding: ExecutionBinding,
+        pods: list[dict],
+        jobs_by_name: dict[str, dict] | None = None,
+    ) -> Observation:
+        if jobs_by_name is None:
+            jobs_by_name = {
+                job["metadata"]["name"]: job
+                for job in self._jobs.list_owned_jobs(binding.service_id)
+            }
+        jobs = list(jobs_by_name.values())
+        # A foreign or relabelled Job is invisible to the managed selector.
+        if binding.name not in jobs_by_name:
+            job = self._jobs.get_job(binding.name)
+            if job:
+                jobs.append(job)
+        view = observe(binding, jobs, pods)
+        view.require_consistent()
+        return view
 
     def reconcile_record(
         self,
         execution: object,
         service_id: str,
-        jobs_by_name: dict[str, dict[str, Any]],
+        jobs_by_name: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         execution_id = str(getattr(execution, "execution_id"))
-        job_name = self._record_job_name(execution, service_id)
-        container_uid = str(getattr(execution, "container_id", "") or "")
-        job = jobs_by_name.get(job_name) or self._jobs.get_job(job_name)
-        if job is None:
-            self._delete_owned_pods(job_name, service_id, execution_id)
-            return
-        verify_owned_labels(job, service_id=service_id, execution_id=execution_id)
-        job_uid = self._jobs.job_uid(job)
-        if container_uid and job_uid != container_uid:
-            raise OwnershipConflictError(
-                f"Job {job_name} UID {job_uid} does not match durable "
-                f"record UID {container_uid}"
-            )
-        effective_uid = job_uid or container_uid
-        if not effective_uid:
-            raise OwnershipConflictError(
-                f"Job {job_name} has no UID to verify before deletion"
-            )
-        self._jobs.delete_job(job_name, uid=effective_uid)
-        self.wait_pods_gone(job_name)
+        uid = str(getattr(execution, "container_id", "") or "")
+        binding = ExecutionBinding(service_id, execution_id, uid)
+        stored = getattr(execution, "container_name", None)
+        if stored and stored not in {binding.name, f"{self._client.namespace}/{binding.name}"}:
+            raise OwnershipConflictError("durable Job namespace or name does not match execution")
+        self._cleanup_binding(binding, jobs_by_name)
 
-    def _delete_owned_pods(
-        self, job_name: str, service_id: str, execution_id: str
+    def _cleanup_binding(
+        self, binding: ExecutionBinding, jobs_by_name: dict[str, dict] | None = None
     ) -> None:
-        """Delete verified Pods of a missing Job and confirm they are gone."""
-        for pod in self._jobs.list_job_pods(job_name):
-            verify_owned_labels(pod, service_id=service_id, execution_id=execution_id)
-            metadata = pod.get("metadata") or {}
-            name = str(metadata.get("name") or "")
-            uid = str(metadata.get("uid") or "")
-            if not name or not uid:
-                raise OwnershipConflictError(
-                    f"Pod of missing Job {job_name} cannot be UID-verified"
-                )
-            self._client.delete("pod", name, uid=uid)
+        job_name, uid = binding.name, binding.job_uid
+        pods = self._jobs.list_job_pods(job_name)
+        view = self._live_view(binding, pods, jobs_by_name)
+        if view.job_phase != "Missing":
+            self._jobs.delete_job(job_name, uid=uid)
+        else:
+            # Use exactly the orphan Pod we verified. Never adopt by label alone.
+            for pod in pods:
+                meta = pod["metadata"]
+                self._client.delete("pod", meta["name"], uid=meta["uid"])
         self.wait_pods_gone(job_name)
-
-    @staticmethod
-    def _record_job_name(execution: object, service_id: str) -> str:
-        container_name = str(getattr(execution, "container_name", "") or "")
-        if "/" in container_name:
-            return container_name.rsplit("/", 1)[-1]
-        if container_name:
-            return container_name
-        return job_name_for(service_id, str(getattr(execution, "execution_id")))
 
     def pin_worker_pod(self, session: KubernetesSession) -> str:
         """Return the prepared Pod only if its UID still matches the pin."""
         if not session.pod_name:
-            name = self._recovery.fresh_worker_pod(session.job_name)
+            name = self.fresh_worker_pod(session.job_name)
             session.pod_name = name
-            obj = self._client.get("pod", name)
-            session.pod_uid = str((obj or {}).get("metadata", {}).get("uid") or "")
-            return name
         pod = self._client.get("pod", session.pod_name)
         if pod is None:
             raise KubernetesError(
@@ -202,6 +170,16 @@ class KubernetesRecovery:
                 f"(UID {uid} != pinned {session.pod_uid}); refusing to "
                 "execute or collect from a replacement Pod"
             )
+        if session.service_id:
+            binding = ExecutionBinding(session.service_id, session.execution_id, session.job_uid)
+            pods = self._jobs.list_job_pods(session.job_name)
+            view = self._live_view(binding, pods)
+            if (
+                view.job_phase not in {"Pending", "Active"}
+                or view.pod_phase != "Running"
+                or pods[0]["metadata"]["uid"] != uid
+            ):
+                raise KubernetesError("worker identity changed or is no longer running")
         if not session.pod_uid:
             session.pod_uid = uid
         phase = str((pod.get("status") or {}).get("phase") or "")
@@ -212,12 +190,18 @@ class KubernetesRecovery:
         return session.pod_name
 
     def terminate_session(self, session: KubernetesSession) -> None:
+        if session.service_id:
+            binding = ExecutionBinding(session.service_id, session.execution_id, session.job_uid)
+            self._cleanup_binding(binding)
+            return
         job = self._jobs.get_job(session.job_name)
         if job is not None:
             verify_owned_labels(
                 job, service_id=session.service_id, execution_id=session.execution_id
             )
-            uid = self._jobs.job_uid(job) or session.job_uid
+            uid = self._jobs.job_uid(job)
+            if uid != session.job_uid:
+                raise OwnershipConflictError("live Job UID does not match the session")
             if not uid:
                 raise OwnershipConflictError(
                     f"Job {session.job_name} has no UID to verify before deletion"
@@ -240,42 +224,35 @@ class KubernetesRecovery:
         self,
         session: KubernetesSession | None,
         job_name: str,
-        service_id: str | None,
-        execution_component: str,
         on_cleanup_failed: Callable[[], None] | None,
     ) -> None:
         try:
             if session is not None:
                 self.cleanup_session(session)
                 return
-            job = self._jobs.get_job(job_name)
-            if job is not None:
-                if service_id is None:
-                    raise OwnershipConflictError(
-                        "cannot verify ownership of partially prepared Job "
-                        "without service_id"
-                    )
-                verify_owned_labels(
-                    job, service_id=service_id, execution_id=execution_component
-                )
-                failed_uid = self._jobs.job_uid(job)
-                if not failed_uid:
-                    raise OwnershipConflictError(
-                        f"Job {job_name} has no UID to verify before deletion"
-                    )
-                self._jobs.delete_job(job_name, uid=failed_uid)
-                self.wait_pods_gone(job_name)
+            if self._jobs.get_job(job_name) is not None:
+                # ensure_job failed before we captured a UID. The name alone
+                # cannot prove that this is our Job, even with matching labels.
+                raise OwnershipConflictError("no verified UID for partially prepared Job")
         except Exception:
             logger.exception("failed to clean up partially prepared Kubernetes Job")
             if on_cleanup_failed is not None:
                 on_cleanup_failed()
 
-    def wait_for_worker_pod(self, job_name: str, *, timeout_s: float = 120.0) -> str:
+    def wait_for_worker_pod(
+        self, job_name: str, *, timeout_s: float = 120.0,
+        binding: ExecutionBinding | None = None,
+    ) -> str:
         """Poll until the Job's worker Pod is Running; fail fast on Failed."""
         deadline = time.monotonic() + timeout_s
         interval = self._poll_interval_s
         while time.monotonic() < deadline:
-            for pod in self._jobs.list_job_pods(job_name):
+            pods = self._jobs.list_job_pods(job_name)
+            if binding and (len(pods) > 1 or binding.stop_hint(self._client)):
+                view = self._live_view(binding, pods)
+                if view.job_phase in {"Failed", "Complete", "Terminating"}:
+                    raise KubernetesError(f"Job {job_name} stopped before staging: {view.job_phase}")
+            for pod in pods:
                 phase = str((pod.get("status") or {}).get("phase") or "")
                 name = str((pod.get("metadata") or {}).get("name") or "")
                 if phase == "Running" and name:
@@ -310,8 +287,8 @@ class KubernetesRecovery:
         deadline = time.monotonic() + 60.0
         interval = self._poll_interval_s
         while time.monotonic() < deadline:
-            if not self._jobs.list_job_pods(job_name):
+            if self._jobs.get_job(job_name) is None and not self._jobs.list_job_pods(job_name):
                 return
             time.sleep(interval)
             interval = min(interval * 2, 5.0)
-        raise KubernetesTimeoutError(f"Pods for Job {job_name} did not terminate")
+        raise KubernetesTimeoutError(f"Job {job_name} or its Pods did not terminate")

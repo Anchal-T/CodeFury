@@ -133,14 +133,16 @@ def _git(args: list[str], cwd: Path) -> None:
 
 
 @contextmanager
-def _service(client: httpx.Client, python_bin: str, repo: Path, config: Path) -> Iterator[subprocess.Popen]:
+def _service(
+    client: httpx.Client, python_bin: str, repo: Path, config: Path, *, repo_id: str | None = None
+) -> Iterator[subprocess.Popen]:
     log_path = config.with_suffix(".log")
     with log_path.open("w+", encoding="utf-8") as log:
         with subprocess.Popen(
             [
                 python_bin, "-m", "orchestrator.execution.worker_service",
                 "--repo-root", str(repo),
-                "--repo-id", str(repo.resolve()),
+                "--repo-id", repo_id or str(repo.resolve()),
                 "--config", str(config),
                 "--port", str(client.base_url.port),
             ],
