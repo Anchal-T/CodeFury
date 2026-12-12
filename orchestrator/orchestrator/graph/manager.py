@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from orchestrator.contracts import CONFLICT_BLOCKER_PREFIX, Report, Task
+from orchestrator.execution.attempt_heartbeat import AttemptLeaseLostError
 from orchestrator.execution.merge_errors import MergeConflictError
+from orchestrator.execution.repository_service import RepositoryService
 from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.budget import BUDGET_EXHAUSTED_PREFIX
 from orchestrator.governance.retry_policy import RetryPolicy
@@ -57,17 +59,20 @@ def _review_passing_report(
     *,
     task: Task,
     report: Report,
+    attempt: int,
     worktrees: WorktreeManager,
     store: StateStore,
     runlog: "RunLogger | None",
     resolve: Callable[..., None],
 ) -> SingleReviewOutcome:
     try:
-        worktrees.merge(task.id, expected_sha=report.commit_sha)
+        RepositoryService(worktrees, store).publish(task.id, report, attempt or 1)
+    except AttemptLeaseLostError:
+        raise  # Do not resolve another owner's review.
     except MergeConflictError as exc:
         files = ", ".join(exc.conflicted_files) or "unknown files"
         blocker = f"{CONFLICT_BLOCKER_PREFIX} for {task.id}: files: {files}"
-        store.set_task_status(task.id, "failed")
+        resolve()
         return SingleReviewOutcome(
             status="failed", task_id=task.id, blockers=(blocker,)
         )
@@ -75,17 +80,15 @@ def _review_passing_report(
         # A moved branch tip or a git failure: no merge happened, so the
         # Manager still owes a decision. Fail the task without retrying.
         blocker = f"merge failed for {task.id}: {exc}"
-        store.set_task_status(task.id, "failed")
+        resolve()
         return SingleReviewOutcome(
             status="failed", task_id=task.id, blockers=(blocker,)
         )
     else:
-        store.set_task_status(task.id, "done")
+        resolve()
         if runlog is not None:
             runlog.event("merge", task_id=task.id)
         return SingleReviewOutcome(status="merged", task_id=task.id)
-    finally:
-        resolve()
 
 
 def _review_failing_report(
@@ -159,6 +162,7 @@ def review_single_report(
         return _review_passing_report(
             task=task,
             report=report,
+            attempt=attempt,
             worktrees=worktrees,
             store=store,
             runlog=runlog,

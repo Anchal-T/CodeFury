@@ -84,6 +84,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/base_git_bundle.py` — creates and verifies self-contained Git bundles to synchronize exact base commits to the Worker Service.
 - `orchestrator/orchestrator/execution/git_bundle.py` — creates and verifies container-result and reviewed-worker bundles, including trusted service commits.
 - `orchestrator/orchestrator/execution/git_bundle_utils.py` — shared Git bundle errors, revision validation, ancestry checks, and subprocess helpers.
+- `orchestrator/orchestrator/execution/repository_service.py` — fences reviewed Git publication, pins immutable attempts, and updates integration refs by compare-and-set.
 - `orchestrator/orchestrator/execution/remote_executor.py` — HTTP Executor client with base synchronization, expected service-identity POST preconditions, bounded reconnect polling, explicit unknown outcomes, in-memory handle reattachment, and verified result import.
 - `orchestrator/orchestrator/execution/distributed_executor.py` — durable coordinator routing with injectable SQLite or PostgreSQL assignment storage, pinned Worker Service execution, bounded reconnects, capacity retention, review delivery through an outbox, and optional PostgreSQL dispatch-outbox delivery/reconciliation.
 - `orchestrator/orchestrator/execution/dispatch_outbox.py` — durable dispatch-intent records, idempotency identity, claim/delivery outcome types, and stale-claim fencing error for the transactional outbox.
@@ -179,6 +180,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_kubernetes_e2e.py` — real-kind E2E (CODEFURY_K8S_E2E=1): Manager-flow merge and cleanup, dependent post-merge base, failed-tests-no-merge, three concurrent Jobs, duplicate submission, service-restart fencing, egress probe.
 - `orchestrator/tests/graph/test_dag_driver_outbox.py` — DependencyScheduleDriver over PostgreSQL dispatching through the outbox (dependent only after prerequisite merge, Manager review gates intact) and expired attempt-lease publication refusal.
 - `orchestrator/tests/execution/test_git_bundle.py` — incoming base synchronization and trusted container-result bundle verification tests.
+- `orchestrator/tests/execution/test_repository_service.py` — bare Git and PostgreSQL proofs for branch authority, exact replay, stale reviews and atomic ref races.
 - `orchestrator/tests/execution/test_docker_runtime.py` — Docker limits/lifecycle, object formats, blocked-marker propagation, and in-container supervisor tests.
 - `orchestrator/tests/execution/test_docker_cli.py` — Docker CLI invocation, error handling, and artifact-transfer tests.
 - `orchestrator/tests/execution/test_docker_e2e.py` — slow Manager-to-Worker-Service Docker test covering three isolated workers, SHA-1/SHA-256 result transfer, merge, and cleanup.

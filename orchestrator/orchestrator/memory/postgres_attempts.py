@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 from orchestrator.contracts import Report, Task
+from orchestrator.execution.attempt_heartbeat import AttemptLeaseLostError
 
 
 @dataclass(frozen=True)
@@ -162,6 +164,42 @@ class PostgresAttemptStore:
             if updated_task is not None:
                 _write_task_status(connection, task_row, updated_task.status, updated_task)
             return True
+
+    @contextmanager
+    def publication_guard(self, report: Report, attempt: int) -> Iterator[Task]:
+        """Serialize against claim_attempt, including claims of a different attempt.
+
+        Look at the newest fence *before* checking state. A completed report
+        is no longer publishable once a newer owner exists, even mid-flight.
+        """
+        connection = self._connection()
+        with self._lock, connection.transaction():
+            task = connection.execute(
+                "SELECT payload,status FROM tasks WHERE id=%s FOR UPDATE",
+                (report.task_id,),
+            ).fetchone()
+            latest = connection.execute(
+                "SELECT a.attempt,a.state,a.fencing_token,r.payload "
+                "FROM task_attempts a LEFT JOIN reports r ON r.id=a.report_id "
+                "WHERE a.task_id=%s ORDER BY a.fencing_token DESC LIMIT 1",
+                (report.task_id,),
+            ).fetchone()
+            if (
+                not task
+                or task["status"] not in ("review", "done", "failed")
+                or not latest
+                or latest["state"] != "completed"
+                or latest["attempt"] != attempt
+                or latest["fencing_token"] != report.fencing_token
+                or not latest["payload"]
+                or Report.model_validate_json(latest["payload"]) != report
+            ):
+                raise AttemptLeaseLostError("stale or unverified publication refused")
+            if task["status"] == "failed":
+                # Reconcile a terminal decision only after verifying this exact
+                # report and fence. Never re-enter Git publication on replay.
+                raise RuntimeError("previous publication failed")
+            yield Task.model_validate_json(task["payload"])
 
     def authoritative_report(self, task_id: str) -> Report | None:
         """Return the report attached to the task's highest completed fence."""
