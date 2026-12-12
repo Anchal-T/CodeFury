@@ -1,0 +1,4 @@
+# Install only in the coordinator and Worker Service, not execution containers.
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
+prometheus-client==0.26.0

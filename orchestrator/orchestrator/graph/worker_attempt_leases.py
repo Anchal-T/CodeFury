@@ -11,6 +11,7 @@ from orchestrator.execution.attempt_heartbeat import (
     AttemptAlreadyClaimedError,
     AttemptLeaseLostError,
 )
+from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.memory.store import StateStore
 
 _LOGGER = logging.getLogger(__name__)
@@ -72,3 +73,16 @@ def best_effort_side_effect(task_id: str, name: str, action: Callable[[], None])
         action()
     except Exception:
         _LOGGER.exception("post-completion %s failed for task %s", name, task_id)
+
+
+def record_publication(
+    store: StateStore, worktrees: WorktreeManager, report: Report
+) -> None:
+    """Indexing side effects never change a successful review."""
+    shared = getattr(store, "role_context", None)
+    if shared is not None:
+        best_effort_side_effect(
+            report.task_id,
+            "context receipt",
+            lambda: shared.published(worktrees.repo_root, report),
+        )

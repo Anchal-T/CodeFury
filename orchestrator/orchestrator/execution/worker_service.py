@@ -12,6 +12,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from orchestrator import telemetry
 from orchestrator.config import load_config
 from orchestrator.execution.base_git_bundle import (
     has_git_commit,
@@ -29,6 +30,7 @@ from orchestrator.execution.git_bundle import GitBundleError, create_git_bundle
 from orchestrator.execution.local_executor import LocalExecutor
 from orchestrator.execution.runner import build_runner
 from orchestrator.execution.runtime_factory import build_runtime
+from orchestrator.execution.s3_artifacts import S3Artifacts
 from orchestrator.execution.serialization import (
     execution_request_from_json,
     execution_result_to_json,
@@ -154,20 +156,26 @@ class _WorkerService:
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    def result_for(self, execution_id: str):
+    def result_for(self, execution_id: str, *, verify_shared: bool = True):
         handle = ExecutionHandle(execution_id)
         try:
             state = self.executor.status(handle)
             if state in ("queued", "running"):
                 raise HTTPException(status_code=409, detail="execution is not complete")
-            return self.executor.wait(handle)
+            result = self.executor.wait(handle)
+            if verify_shared and self.executor.shared_artifacts is not None:
+                try:
+                    return self.executor.durable_artifacts(handle)[0]
+                except (RuntimeError, OSError, ValueError) as exc:
+                    raise HTTPException(status_code=503, detail="unavailable shared result") from exc
+            return result
         except ExecutionNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ExecutionOutcomeUnknownError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     def bundle_for(self, execution_id: str) -> bytes | None:
-        result = self.result_for(execution_id)
+        result = self.result_for(execution_id, verify_shared=False)
         request = self.request_for(execution_id)
         if result.commit_sha is None or result.diff_ref is None:
             raise HTTPException(
@@ -273,11 +281,13 @@ def create_app(
     @app.post("/executions", status_code=202)
     def submit_execution(
         payload: dict[str, Any],
+        traceparent: str | None = Header(default=None),
         expected_service_id: str | None = Header(
             default=None, alias="X-CodeFury-Service-ID"
         ),
     ) -> dict[str, str]:
-        handle = service.submit(payload, expected_service_id=expected_service_id)
+        with telemetry.span("worker.accept", traceparent=traceparent):
+            handle = service.submit(payload, expected_service_id=expected_service_id)
         try:
             state = executor.status(handle)
         except ExecutionOutcomeUnknownError:
@@ -353,6 +363,7 @@ def main() -> None:
     worktrees = WorktreeManager(repo_root, config_base / config.paths.workspaces)
     runner = build_runner(config.execution)
     execution_store = ExecutionStore(config_base / config.paths.execution_db)
+    telemetry.start("worker")
     try:
         executor = LocalExecutor(
             worktrees=worktrees,
@@ -362,6 +373,7 @@ def main() -> None:
             worker_timeout_s=config.execution.worker_timeout_s,
             max_workers=config.concurrency.max_workers,
             execution_store=execution_store,
+            shared_artifacts=S3Artifacts.configured(execution_store.service_id),
         )
         try:
             uvicorn.run(
@@ -380,6 +392,7 @@ def main() -> None:
             executor.shutdown()
     finally:
         execution_store.close()
+        telemetry.stop()
 
 
 if __name__ == "__main__":

@@ -70,6 +70,7 @@ class CountingRemote:
         self.node_id = node_id
         self.service_id = f"service-{node_id}"
         self.lock = threading.Lock()
+        self.commit_sha = "e" * 40
         self.physical_starts = 0
         self.submit_calls = 0
         self.submitted: list[ExecutionRequest] = []
@@ -119,7 +120,7 @@ class CountingRemote:
                 worker_exit_code=0, test_exit_code=0, worker_timed_out=False,
                 test_timed_out=False, worker_duration_s=0.1, tests_passed=True,
                 blocked_marker=False, stdout="ok", stderr="", test_output="",
-                diff_ref="branch", commit_sha="e" * 40,
+                diff_ref="branch", commit_sha=self.commit_sha,
             )
             self.results[handle.execution_id] = result
         return result

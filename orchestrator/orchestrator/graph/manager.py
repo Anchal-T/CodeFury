@@ -10,18 +10,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from orchestrator.contracts import CONFLICT_BLOCKER_PREFIX, Report, Task
+from orchestrator import telemetry
+from orchestrator.contracts import Report, Task
+from orchestrator.execution.attempt_heartbeat import AttemptLeaseLostError
 from orchestrator.execution.merge_errors import MergeConflictError
+from orchestrator.execution.repository_service import RepositoryService
 from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.budget import BUDGET_EXHAUSTED_PREFIX
 from orchestrator.governance.retry_policy import RetryPolicy
 from orchestrator.graph.feedback import build_feedback
-from orchestrator.graph.merge_gate import require_reviewed_tip
+from orchestrator.graph.merge_gate import conflict_blocker, require_reviewed_tip
 from orchestrator.graph.outcome_recorder import (
     IntegrationGate,
     OutcomeRecorder,
     RecordRequest,
 )
+from orchestrator.graph.worker_attempt_leases import record_publication
 from orchestrator.memory.store import StateStore
 
 if TYPE_CHECKING:
@@ -57,35 +61,43 @@ def _review_passing_report(
     *,
     task: Task,
     report: Report,
+    attempt: int,
     worktrees: WorktreeManager,
     store: StateStore,
     runlog: "RunLogger | None",
     resolve: Callable[..., None],
+    integration: IntegrationGate | None,
 ) -> SingleReviewOutcome:
     try:
-        worktrees.merge(task.id, expected_sha=report.commit_sha)
+        with telemetry.span("manager.merge", task_id=task.id):
+            RepositoryService(worktrees, store).publish(
+                task.id, report, attempt or 1, integration=integration
+            )
+    except AttemptLeaseLostError:
+        raise  # Do not resolve another owner's review.
     except MergeConflictError as exc:
-        files = ", ".join(exc.conflicted_files) or "unknown files"
-        blocker = f"{CONFLICT_BLOCKER_PREFIX} for {task.id}: files: {files}"
-        store.set_task_status(task.id, "failed")
+        telemetry.merged("conflict")
+        blocker = conflict_blocker(task.id, exc.conflicted_files)
+        resolve()
         return SingleReviewOutcome(
             status="failed", task_id=task.id, blockers=(blocker,)
         )
     except RuntimeError as exc:
+        telemetry.merged("error")
         # A moved branch tip or a git failure: no merge happened, so the
         # Manager still owes a decision. Fail the task without retrying.
         blocker = f"merge failed for {task.id}: {exc}"
-        store.set_task_status(task.id, "failed")
+        resolve()
         return SingleReviewOutcome(
             status="failed", task_id=task.id, blockers=(blocker,)
         )
     else:
-        store.set_task_status(task.id, "done")
+        telemetry.merged("merged")
+        record_publication(store, worktrees, report)
+        resolve()
         if runlog is not None:
             runlog.event("merge", task_id=task.id)
         return SingleReviewOutcome(status="merged", task_id=task.id)
-    finally:
-        resolve()
 
 
 def _review_failing_report(
@@ -142,6 +154,7 @@ def review_single_report(
     runlog: "RunLogger | None" = None,
     critic: "CriticConfig | None" = None,
     review_resolver: Callable[[str, int, bool], None] | None = None,
+    integration: IntegrationGate | None = None,
 ) -> SingleReviewOutcome:
     """Review one worker report and apply the merge/retry/fail decision."""
 
@@ -159,10 +172,12 @@ def review_single_report(
         return _review_passing_report(
             task=task,
             report=report,
+            attempt=attempt,
             worktrees=worktrees,
             store=store,
             runlog=runlog,
             resolve=resolve,
+            integration=integration,
         )
     return _review_failing_report(
         task=task,
@@ -186,6 +201,7 @@ def review_reports(
     runlog: "RunLogger | None" = None,
     critic: "CriticConfig | None" = None,
     review_resolver: Callable[[str, int, bool], None] | None = None,
+    integration: IntegrationGate | None = None,
 ) -> ReviewDecision:
     """Review the latest report per worker task and act on it.
 
@@ -215,6 +231,7 @@ def review_reports(
             runlog=runlog,
             critic=critic,
             review_resolver=review_resolver,
+            integration=integration,
         )
         if outcome.status == "merged":
             decision.merged.append(outcome.task_id)

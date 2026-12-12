@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Any
 
 from orchestrator.config_models import parse_cpu_millicores, parse_memory_bytes
 
@@ -19,6 +19,10 @@ KIND_JOB = "Job"
 KIND_POD = "Pod"
 
 DEFAULT_WORKER_UID = 10001
+
+WORKSPACE_DIR = "/workspace"
+SCRATCH_DIR = "/tmp"
+BUNDLE_REMOTE_PATH = "/tmp/base.bundle"
 
 _DNS1123_MAX_LENGTH = 63
 _LABEL_VALUE_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9\-._]*[A-Za-z0-9])?")
@@ -54,6 +58,40 @@ run("-C", ws, "config", "user.email", "worker@codefury.invalid")
 if run("-C", ws, "rev-parse", "HEAD").lower() != sha.lower():
     raise SystemExit("checked out HEAD does not match base sha")
 """
+
+_FETCH_PROLOGUE = """\
+import hashlib, sys, urllib.request
+from pathlib import Path
+cache_url, token_path, key, sha, bundle_path, workspace = sys.argv[1:7]
+try:
+    token = Path(token_path).read_text(encoding="utf-8").strip()
+    Path(token_path).unlink(missing_ok=True)
+    req = urllib.request.Request(
+        f"{cache_url.rstrip('/')}/bundles/{key}/{sha}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    hasher = hashlib.sha256()
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        expected = resp.headers.get("X-Content-Sha256")
+        if expected is None:
+            sys.exit(2)
+        with open(bundle_path, "wb") as fh:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                fh.write(chunk)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(2)
+if hasher.hexdigest() != expected.strip().lower():
+    sys.exit(2)
+sys.argv = ["-", bundle_path, sha, workspace]
+"""
+
+FETCH_UNPACK_SCRIPT = _FETCH_PROLOGUE + f"exec({UNPACK_SCRIPT!r})\n"
 
 
 def _sanitize_dns1123(value: str) -> str:
@@ -176,8 +214,8 @@ def build_job_manifest(
         ),
         "securityContext": container_security_context(worker_uid),
         "volumeMounts": [
-            {"name": "workspace", "mountPath": "/workspace"},
-            {"name": "scratch", "mountPath": "/tmp"},
+            {"name": "workspace", "mountPath": WORKSPACE_DIR},
+            {"name": "scratch", "mountPath": SCRATCH_DIR},
         ],
     }
     pod_spec: dict[str, Any] = {

@@ -13,9 +13,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from orchestrator import telemetry
 from orchestrator.config_models import CriticConfig
 from orchestrator.contracts import Report, Task
-from orchestrator.execution.executor import ExecutionOutcomeUnknownError
+from orchestrator.execution.executor import AdmissionPendingError, ExecutionOutcomeUnknownError
+from orchestrator.execution.integration_gate import IntegrationGate
 from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.retry_policy import RetryPolicy
 from orchestrator.graph.dependency_scheduler import (
@@ -25,6 +27,7 @@ from orchestrator.graph.dependency_scheduler import (
     TaskScheduleStatus,
 )
 from orchestrator.graph.manager import review_single_report
+from orchestrator.graph.merge_gate import run_review
 from orchestrator.graph.worker_node import WorkerAttemptRunner
 from orchestrator.memory.store import StateStore
 
@@ -71,6 +74,7 @@ class DependencyScheduleDriver:
         runlog: RunLogger | None = None,
         critic: CriticConfig | None = None,
         review_resolver: Callable[[str, int, bool], None] | None = None,
+        integration: IntegrationGate | None = None,
         dynamic_tasks: asyncio.Queue[Task | None] | None = None,
         prior_attempts: dict[str, int] | None = None,
         outstanding_attempts: dict[str, tuple[int, str]] | None = None,
@@ -85,6 +89,7 @@ class DependencyScheduleDriver:
         self._runlog = runlog
         self._critic = critic
         self._review_resolver = review_resolver
+        self._integration = integration
         self._dynamic_tasks = dynamic_tasks
         self._queue_closed = dynamic_tasks is None
         self._prior_attempts: dict[str, int] = dict(prior_attempts or {})
@@ -109,7 +114,7 @@ class DependencyScheduleDriver:
     async def run(self) -> ScheduleRunResult:
         """Drive the scheduler to a terminal state and return its outcome."""
         self._mark_initially_blocked()
-        self._recover_reports()
+        await self._recover_reports()
         in_flight: _InFlight = {}
         queue_task: asyncio.Task[Task | None] | None = None
         try:
@@ -132,7 +137,7 @@ class DependencyScheduleDriver:
                 if queue_task is not None and queue_task in done:
                     self._consume_queue_task(queue_task)
                     queue_task = None
-                self._handle_worker_completions(done, in_flight)
+                await self._handle_worker_completions(done, in_flight)
         finally:
             await self._cancel_pending(queue_task, in_flight)
         return ScheduleRunResult(
@@ -156,6 +161,7 @@ class DependencyScheduleDriver:
         result = self._scheduler.record_unknown(task.id, attempt)
         if not result.accepted:
             return result
+        telemetry.unknown()
         self._blockers.append(f"worker {task.id} attempt {attempt} outcome unknown")
         self._store.set_task_status(task.id, "failed")
         self._fail_newly_blocked(result)
@@ -168,17 +174,19 @@ class DependencyScheduleDriver:
         if self._has_durable_completion(task.id, attempt):
             return CompletionResult(accepted=False)
         self._reports.append(report)
-        outcome = review_single_report(
-            task=task,
-            report=report,
-            attempt=attempt,
-            worktrees=self._worktrees,
-            retry_policy=self._retry_policy,
-            store=self._store,
-            runlog=self._runlog,
-            critic=self._critic,
-            review_resolver=self._review_resolver,
-        )
+        with telemetry.span("manager.review", task_id=task.id, attempt=attempt):
+            outcome = review_single_report(
+                task=task,
+                report=report,
+                attempt=attempt,
+                worktrees=self._worktrees,
+                retry_policy=self._retry_policy,
+                store=self._store,
+                runlog=self._runlog,
+                critic=self._critic,
+                review_resolver=self._review_resolver,
+                integration=self._integration,
+            )
         if outcome.status == "merged":
             result = self._scheduler.record_merged(task.id, attempt)
             self._store.record_completion_event(task.id, attempt, "merged")
@@ -229,7 +237,7 @@ class DependencyScheduleDriver:
         if self._scheduler.status(task.id) is TaskScheduleStatus.BLOCKED:
             self._store.set_task_status(task.id, "failed")
 
-    def _recover_reports(self) -> None:
+    async def _recover_reports(self) -> None:
         """Review reports persisted before a crash, without re-running workers.
 
         Each recovered attempt is pinned via ``mark_dispatched`` first, so
@@ -247,7 +255,7 @@ class DependencyScheduleDriver:
             self._attempts[task_id] = max(self._attempts.get(task_id, 0), attempt)
             if task_id not in self._dispatched:
                 self._dispatched.append(task_id)
-            self.handle_report_completion(task, attempt, report)
+            await run_review(self._store, self.handle_report_completion, task, attempt, report)
 
     def _dispatch_outstanding(self, in_flight: _InFlight) -> None:
         """Re-execute undecided dispatched attempts at their pinned base."""
@@ -331,7 +339,7 @@ class DependencyScheduleDriver:
             return None
         return queue_task
 
-    def _handle_worker_completions(
+    async def _handle_worker_completions(
         self, done: set[asyncio.Task[Report]], in_flight: _InFlight
     ) -> None:
         finished = [fut for fut in done if fut in in_flight]
@@ -340,10 +348,14 @@ class DependencyScheduleDriver:
             task, attempt = in_flight.pop(fut)
             try:
                 report = fut.result()
+            except AdmissionPendingError:
+                # This is not an ambiguous worker result. Leave the original
+                # dispatch outstanding for resume, without failing its children.
+                raise
             except ExecutionOutcomeUnknownError:
                 self.handle_unknown_completion(task, attempt)
             else:
-                self.handle_report_completion(task, attempt, report)
+                await run_review(self._store, self.handle_report_completion, task, attempt, report)
 
     def _fail_newly_blocked(self, result: CompletionResult) -> None:
         for blocked_id in result.newly_blocked:

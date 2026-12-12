@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import click
 
+from orchestrator import telemetry
 from orchestrator.config import load_config
 from orchestrator.contracts import Task
 from orchestrator.execution.build_executor import build_executor
@@ -105,7 +106,7 @@ def start(
                 attempt_registry=attempt_registry,
             )
 
-        with runlog, executor:
+        with runlog, executor, telemetry.span("epic.run", task_id=epic.id):
             click.echo(f"[start] resuming epic {epic.id} ('{epic.goal}')")
             outcomes = run_approved_leads(
                 store=store,
@@ -230,15 +231,23 @@ def _start_plan_mode(
             )
             raise click.ClickException(f"task id already exists: {task_id}")
         domains_dir = base / config.paths.domains
-        knowledge = KnowledgeDocs()
-        memory = auto_memory(store)
-        planning_context = knowledge.read_latest(domains_dir / "PROJECT_STATE.md")
-        # Tier-3 seam (Phase 7): supplement markdown with recalled history.
-        history = recall_context(memory, epic_goal)
-        if history:
-            planning_context = (
-                f"{planning_context}\n\n{history}" if planning_context else history
+        shared = getattr(store, "role_context", None)
+        if shared is not None:
+            root = find_repo_root(Path.cwd())
+            worktrees = WorktreeManager(root, base / config.paths.workspaces)
+            planning_context = shared.plan(
+                "architect", epic, str(root.resolve()), worktrees.head_sha
             )
+        else:
+            knowledge = KnowledgeDocs()
+            memory = auto_memory(store)
+            planning_context = knowledge.read_latest(domains_dir / "PROJECT_STATE.md")
+            # Tier-3 seam (Phase 7): supplement markdown with recalled history.
+            history = recall_context(memory, epic_goal)
+            if history:
+                planning_context = (
+                    f"{planning_context}\n\n{history}" if planning_context else history
+                )
         leads = plan_epic(
             epic=epic,
             decomposer=StaticEpicDecomposer(pairs),

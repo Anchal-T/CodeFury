@@ -27,6 +27,7 @@ from orchestrator.governance.retry_policy import RetryPolicy
 from orchestrator.graph.build_graph import TEST_TIMEOUT_S, build_graph
 from orchestrator.graph.decompose import DomainDecomposer, SingleWorkerDecomposer
 from orchestrator.graph.domain_lead import lead_review
+from orchestrator.graph.merge_gate import run_review
 from orchestrator.graph.outcome_recorder import (
     INTEGRATION_FAILED_BLOCKER,
     IntegrationGate,
@@ -202,17 +203,23 @@ def build_lead_graph(
             lead_task.status = "in_progress"
             store.save_task(lead_task)
             planning_context = ""
-            if domains_dir is not None and lead_task.domain:
-                planning_context = knowledge.read_latest(
-                    domains_dir / lead_task.domain / "repo_map.md"
+            shared = getattr(store, "role_context", None)
+            if shared is not None:
+                planning_context = await asyncio.to_thread(
+                    shared.plan, "lead", lead_task, repo_id, base_sha_provider
                 )
-            # Tier-3 seam (Phase 7): top-k relevant history supplements the
-            # markdown context — markdown stays primary, vectors add recall.
-            history = recall_context(memory, lead_task.goal)
-            if history:
-                planning_context = (
-                    f"{planning_context}\n\n{history}" if planning_context else history
-                )
+            else:
+                if domains_dir is not None and lead_task.domain:
+                    planning_context = knowledge.read_latest(
+                        domains_dir / lead_task.domain / "repo_map.md"
+                    )
+                # Tier-3 seam (Phase 7): top-k relevant history supplements the
+                # markdown context — markdown stays primary, vectors add recall.
+                history = recall_context(memory, lead_task.goal)
+                if history:
+                    planning_context = (
+                        f"{planning_context}\n\n{history}" if planning_context else history
+                    )
             children = decomposer.decompose(lead_task, context=planning_context)
             if not children:
                 blockers = ["lead produced no manager tasks"]
@@ -244,7 +251,8 @@ def build_lead_graph(
             and r.get("task_id") not in in_reconciliation
         ]
         reports = [Report.model_validate(r) for r in state.get("reports", [])]
-        decision = lead_review(
+        decision = await run_review(
+            store, lead_review,
             lead=lead_task,
             manager_results=pending_results,
             reports=reports,
@@ -254,6 +262,7 @@ def build_lead_graph(
             worktrees=worktrees,
             store=store,
             execution_attempts=dict(state.get("attempts") or {}),
+            integration=IntegrationGate(worktrees.repo_root, test_command, tests_timeout),
             review_resolver=review_resolver,
         )
         # A manager whose reconciliation merged cleanly counts as resolved.

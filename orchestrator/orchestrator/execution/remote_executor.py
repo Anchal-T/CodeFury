@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from orchestrator import telemetry
 from orchestrator.execution.base_git_bundle import create_base_git_bundle
 from orchestrator.execution.executor import (
     ExecutionConflictError,
@@ -119,7 +120,7 @@ class RemoteExecutor:
         ):
             raise ExecutionRequestError("expected_service_id must be a nonempty string")
         self._ensure_base(normalized.base_sha, expected_service_id)
-        headers = {"X-CodeFury-Service-ID": expected_service_id}
+        headers = {"X-CodeFury-Service-ID": expected_service_id, **telemetry.trace_headers()}
         try:
             response = self._request(
                 "POST",

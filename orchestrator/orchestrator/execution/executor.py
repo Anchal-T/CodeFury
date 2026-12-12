@@ -50,6 +50,10 @@ class ExecutionOutcomeUnknownError(RuntimeError):
         self.request = request
 
 
+class AdmissionPendingError(ExecutionOutcomeUnknownError):
+    """The admission wait ended before assignment; preserve the durable intent."""
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionResult:
     execution_id: str
@@ -80,6 +84,20 @@ class ExecutionRequestError(ValueError):
 
 class ExecutionConflictError(RuntimeError):
     """Raised when an execution would collide with an owned or existing workspace."""
+
+
+@runtime_checkable
+class ContextRevisionProvider(Protocol):
+    """Identify the base that will actually be checked out for this attempt."""
+
+    def context_revision(self, request: ExecutionRequest) -> str: ...
+
+
+@runtime_checkable
+class RecoveryPlanner(Protocol):
+    """Optional hints for ordering outstanding attempts under shared admission."""
+
+    def recovery_hints(self, attempts: dict[str, int]) -> tuple[set[str], float]: ...
 
 
 @runtime_checkable

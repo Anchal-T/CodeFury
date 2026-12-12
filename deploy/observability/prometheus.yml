@@ -1,0 +1,8 @@
+global:
+  scrape_interval: 2s
+  scrape_timeout: 1s
+
+scrape_configs:
+  - job_name: codefury
+    static_configs:
+      - targets: ["127.0.0.1:9464", "127.0.0.1:9465"]

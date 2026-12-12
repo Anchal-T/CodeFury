@@ -60,19 +60,23 @@ class ExecutionLifecycleOperations:
         if result.state not in TERMINAL_STATES:
             raise ValueError(f"cannot persist nonterminal result {result.state!r}")
         now = self._utc_now()
+        serialized = json.dumps(execution_result_to_json(result), sort_keys=True)
         self._update(
             "UPDATE executions SET state=?, result_json=?, artifact_path=?, "
             "completed_at=?, updated_at=?, "
             "container_id=CASE WHEN cleanup_pending=1 THEN container_id ELSE NULL END, "
             "container_name=CASE WHEN cleanup_pending=1 THEN container_name ELSE NULL END "
-            "WHERE execution_id=? AND state='finalizing'",
+            "WHERE execution_id=? AND state='finalizing' AND artifact_path IS NULL "
+            "AND (result_json=? OR NOT EXISTS "
+            "(SELECT 1 FROM service_meta WHERE key='shared_artifacts'))",
             (
                 result.state,
-                json.dumps(execution_result_to_json(result), sort_keys=True),
+                serialized,
                 str(artifact_path) if artifact_path else None,
                 now,
                 now,
                 execution_id,
+                serialized,
             ),
             require_row=True,
         )

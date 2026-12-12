@@ -7,10 +7,14 @@ import os
 import socket
 import subprocess
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 
 import httpx
 import pytest
+
+from orchestrator import telemetry
 from orchestrator.config import Config, ExecutionConfig
 from orchestrator.contracts import Task
 from orchestrator.execution.build_executor import build_executor
@@ -62,6 +66,7 @@ def _start_service(
     worker_script: Path,
     config_path: Path,
     port: int,
+    retry: bool = False,
 ) -> subprocess.Popen[str]:
     config_path.write_text(
         "execution:\n"
@@ -82,6 +87,8 @@ def _start_service(
         "FAKE_WORKER_CONTENT",
     ):
         service_env.pop(key, None)
+    if retry:
+        service_env["FAKE_WORKER_FAIL_UNTIL_FEEDBACK"] = "1"
     service_env["FAKE_WORKER_TARGET"] = "generated.txt"
     service_env["FAKE_WORKER_CONTENT"] = "remote"
     process = subprocess.Popen(
@@ -127,6 +134,10 @@ def test_manager_runs_remote_worker_and_only_merges_passing_commit(
     python_bin: str,
     tests_pass: bool,
 ) -> None:
+    _exercise_remote(tmp_path, git_init, python_bin, tests_pass)
+
+
+def _exercise_remote(tmp_path, git_init, python_bin, tests_pass, *, metrics_port=None):
     integration_repo = tmp_path / "integration-repo"
     integration_repo.mkdir()
     git_init(integration_repo)
@@ -172,6 +183,7 @@ def test_manager_runs_remote_worker_and_only_merges_passing_commit(
         worker_script=worker_repo / "orchestrator" / "scripts" / "fake_worker.py",
         config_path=config_path,
         port=port,
+        retry=metrics_port is not None,
     )
 
     worktrees = WorktreeManager(integration_repo, tmp_path / "orchestrator-workspaces")
@@ -207,8 +219,10 @@ def test_manager_runs_remote_worker_and_only_merges_passing_commit(
             repo_id=executor.repo_id,
             base_sha_provider=worktrees.head_sha,
             worker_timeout_s=30.0,
-            decomposer=StaticDecomposer(["create generated.txt"]),
-            retry_policy=RetryPolicy(max_worker_retries=0, max_manager_escalations=0),
+            decomposer=StaticDecomposer(["create generated.txt with private-input-marker"]),
+            retry_policy=RetryPolicy(
+                max_worker_retries=int(metrics_port is not None), max_manager_escalations=0
+            ),
             test_command=[python_bin, "-m", "pytest", "-q"],
             max_workers=1,
             review_resolver=executor.resolve_review,
@@ -242,7 +256,69 @@ def test_manager_runs_remote_worker_and_only_merges_passing_commit(
             assert result["merged"] == []
             assert not (integration_repo / "generated.txt").exists()
             assert worker_report.tests_passed is False
+        if metrics_port is not None:
+            assert result["attempts"][task_id] == 2
+            return httpx.get(f"http://127.0.0.1:{metrics_port}/metrics").text
     finally:
         executor.shutdown()
         store.close()
         _stop_service(process)
+
+
+def test_trace_crosses_service_retry_and_merge(tmp_path, git_init, python_bin, monkeypatch):
+    pytest.importorskip("prometheus_client")
+    pytest.importorskip("opentelemetry.exporter.otlp.proto.http.trace_exporter")
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+        ExportTraceServiceRequest,
+    )
+
+    spans = []
+
+    class Collector(BaseHTTPRequestHandler):
+        def do_POST(self):
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            request = ExportTraceServiceRequest.FromString(data)
+            for service in request.resource_spans:
+                for scope in service.scope_spans:
+                    spans.extend(scope.spans)
+            self.send_response(200)
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Collector) as server:
+        serving = Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        monkeypatch.setenv("CODEFURY_TELEMETRY", "1")
+        monkeypatch.setenv("CODEFURY_METRICS_PORT", "0")
+        monkeypatch.setenv("OTEL_BSP_SCHEDULE_DELAY", "50")
+        monkeypatch.setenv("OTEL_TRACES_SAMPLER", "parentbased_always_on")
+        monkeypatch.setenv(
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            f"http://127.0.0.1:{server.server_port}/v1/traces",
+        )
+        try:
+            telemetry.start("coordinator")
+            port = _free_port()
+            monkeypatch.setenv("CODEFURY_METRICS_PORT", str(port))
+            metrics = _exercise_remote(tmp_path, git_init, python_bin, True, metrics_port=port)
+        finally:
+            telemetry.stop()
+            server.shutdown()
+            serving.join(timeout=3)
+
+    assert 'codefury_executions_total{outcome="failed"} 1.0' in metrics
+    assert 'codefury_executions_total{outcome="succeeded"} 1.0' in metrics
+    assert "codefury_active_workers 0.0" in metrics
+    assert "codefury_queue_wait_seconds_count 2.0" in metrics
+    assert len({span.trace_id for span in spans}) == 1
+    parents = {span.span_id: span.name for span in spans}
+    for child, parent in [
+        ("dispatch", "manager.run"), ("worker.accept", "dispatch"),
+        ("worker.execute", "worker.accept"), ("worker.prepare", "worker.execute"),
+        ("artifacts.publish", "worker.execute"),
+        ("manager.review", "manager.run"), ("manager.merge", "manager.review"),
+    ]:
+        edges = [parents[s.parent_span_id] for s in spans if s.name == child]
+        assert edges == [parent] * (1 if child == "manager.merge" else 2)
+    assert {s.status.code for s in spans if s.name == "worker.execute"} == {0, 2}
+    assert "private-input-marker" not in str(spans) + metrics
+    assert "manager-remote" not in str(spans) + metrics

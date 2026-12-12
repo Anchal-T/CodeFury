@@ -113,11 +113,12 @@ class DependencyScheduler:
         )
 
     def ready(self) -> list[Task]:
-        return [
+        ready = [
             self._snapshot(self._tasks[task_id]) for task_id in self._tasks
             if self._status[task_id] is TaskScheduleStatus.PENDING
             and self._all_deps_merged(task_id)
         ]
+        return sorted(ready, key=lambda task: -task.priority)
 
     def mark_dispatched(self, task_id: str, attempt: int, base_sha: str) -> bool:
         self._require_task(task_id)

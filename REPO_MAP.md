@@ -8,6 +8,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `README.md` — git branching & commit guide (main/dev/feature workflow).
 - `REPO_MAP.md` — this file: one line per file in the repo.
 - `docs/adr/0002-executor-boundary.md` — proposed Executor contract, current call sites, and baseline for ANC-5.
+- `docs/repository-index.md` — pinned repository index CLI, scope, limits, retrieval benchmark and alternative parser/storage checks.
 - `orchestrator-build-plan.md` — architecture & phased build plan (untracked, local-only).
 - `orchestrator/.env.example` — template for env-supplied secrets (Z_AI_API_KEY); no .env loader exists in the package.
 - `orchestrator/.gitignore` — ignores Python caches, .venv, .env, and ephemeral workspaces/data/logs.
@@ -22,6 +23,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/EXECUTION_TIMELINE.md` — local KRaft setup, timeline inspection, replay, lag and recovery checks.
 - `orchestrator/scripts/fake_worker.py` — fake worker command for demos/manual testing: failure, fail-until-feedback (Phase 10 loop proof), sleep, target/content, role modes, TOKENS_USED reporting, reconciler self-labeling from '-reconcile-' prompt ids, {prompt}-placeholder flag parsing (dev utility, not imported by the package).
 - `orchestrator/scripts/token_report.py` — per-level token burn report from a run database (Phase 8 budget tuning; dev utility).
+- `orchestrator/scripts/benchmark_repo_index.py` — disposable Git/PostgreSQL refresh, stale-context and ranked-retrieval benchmark on CodeFury sources.
 - `orchestrator/orchestrator/__init__.py` — package marker + version.
 - `orchestrator/orchestrator/asyncio_runtime.py` — portable coroutine runner that selects Windows' selector loop for async Psycopg while preserving threaded worker subprocesses.
 - `orchestrator/orchestrator/cli_eval.py` — Phase 12 eval CLI: replays level-0 tasks through one invocation-scoped LocalExecutor in namespaced eval worktrees, prints the old-vs-new comparison, optional JSON --out.
@@ -29,8 +31,10 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/eval/source.py` — read-only (SQLite mode=ro) snapshot of a past run: level-0 tasks + latest reports; task selection with id/limit filters.
 - `orchestrator/orchestrator/eval/replay.py` — EvalRunner: re-dispatches tasks through the Executor-backed pipeline into namespaced worktrees; no merging; releases review reservations and removes only the worktrees it created (an unowned leftover is kept and surfaced as a blocker); per-task ReplayResult.
 - `orchestrator/orchestrator/eval/compare.py` — old-vs-new comparison: per-task pass/token table, aggregate pass rates and token burn, console render + JSON export.
-- `orchestrator/orchestrator/main.py` — CLI entrypoint (run/manage/lead/status/logs/recall/reindex/eval); builds the configured SQLite or PostgreSQL state store and local, remote, or distributed Executor.
+- `orchestrator/orchestrator/main.py` — CLI entrypoint (run/manage/lead/status/logs/recall/reindex/repo-index/eval); builds the configured SQLite or PostgreSQL state store and local, remote, or distributed Executor.
 - `orchestrator/orchestrator/cli_status.py` — read-only CLI helpers: task-tree renderer (orphan-safe, token display) and JSONL tailing (newest-run pick, last-N print, partial-line-safe follow loop).
+- `orchestrator/orchestrator/cli_index.py` — PostgreSQL repo-index CLI for exact-commit builds, queries and reference lookups.
+- `orchestrator/tests/test_cli_index.py` — repo-index CLI argument checks and end-to-end Git/PostgreSQL subprocess exercise.
 - `orchestrator/tests/test_cli_status.py` — tree rendering, newest-file selection, tail printing, follow-loop partial-line holdback tests.
 - `orchestrator/orchestrator/cli_epic.py` — Phase 4 epic CLI commands (start/approve): epic planning, duplicate-id rejection, configured state store, approved-leads resume, pending_approval gate.
 - `orchestrator/orchestrator/__main__.py` — enables `python -m orchestrator`.
@@ -39,6 +43,13 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/prompts.py` — builds the worker prompt from a Task contract, prepending the latest Tier-1 knowledge section and (on retries, Phase 10) the previous-attempt feedback block.
 - `orchestrator/orchestrator/contracts.py` — Task/Report pydantic models (incl. pending_approval status), the only objects crossing levels; Report includes reviewed commit SHA and critic warnings.
 - `orchestrator/orchestrator/logging_setup.py` — thread-safe JSONL RunLogger; setup_logging opens logs/run_<UTC ts>.jsonl per invocation.
+- `orchestrator/orchestrator/telemetry.py` — opt-in OpenTelemetry traces, redacted JSON events and loopback Prometheus execution metrics.
+- `orchestrator/requirements-observability.txt` — optional coordinator and Worker Service telemetry dependencies.
+- `deploy/observability/README.md` — local metrics, trace export, Grafana provisioning and verification instructions.
+- `deploy/observability/prometheus.yml` — loopback coordinator and Worker Service scrape targets.
+- `deploy/observability/provisioning/datasources/prometheus.yaml` — Grafana Prometheus datasource for CodeFury.
+- `deploy/observability/provisioning/dashboards/codefury.yaml` — Grafana local execution dashboard provider.
+- `deploy/observability/dashboards/execution.json` — execution health, latency, outcomes and reported tokens dashboard.
 - `orchestrator/orchestrator/graph/__init__.py` — package marker for graph nodes.
 - `orchestrator/orchestrator/graph/architect.py` — Level 3 epic planning with the pending_approval gate, epic finalization + PROJECT_STATE.md, and the checkpoint-aware approved-leads resume driver (stable thread ids).
 - `orchestrator/orchestrator/graph/domain_lead.py` — Level 2 lead review: merges reviewed reconciliation tips, releases executor reservations, dispatches conflict-only reconciliation once, escalates other failures.
@@ -70,6 +81,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/build_executor.py` — selects local, remote, or distributed execution and injects the configured shared PostgreSQL assignment store plus dispatch outbox when enabled.
 - `orchestrator/orchestrator/execution/worktree_manager.py` — manages pinned worktrees with collision-resistant sanitized task names, resolves Git object stores for read-only container access, commits changes, verifies merge tips, and reports conflicts.
 - `orchestrator/orchestrator/execution/tests_runner.py` — runs test commands inside worktrees (list-form, shell=False) and returns pass, timeout, output, and exit-code data.
+- `orchestrator/orchestrator/execution/integration_gate.py` — runs coordinator integration checks on the exact proposed SHA in a private temporary checkout.
 - `orchestrator/orchestrator/execution/serialization.py` — converts the existing ExecutionRequest and ExecutionResult contracts to/from JSON.
 - `orchestrator/orchestrator/execution/runtime.py` — WorkerRuntime protocol, reconciliation result, and shared worker/test/bundle metadata.
 - `orchestrator/orchestrator/execution/process_runtime.py` — preserves existing host-process worker and test execution behavior.
@@ -80,9 +92,13 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/runtime_factory.py` — constructs the process or Docker runtime from execution configuration.
 - `docker/worker.Dockerfile` — worker image with Git, pytest, non-root user, fake worker, and container supervisor.
 - `docker/worker_runtime.py` — runs the agent and tests in-container and exports a transfer bundle.
+- `docker/cache_server.py` — stdlib-only node-local Git bundle cache server: atomic verified publish, LRU eviction, token-gated streaming reads, and a publish CLI used by the runtime.
+- `docker/cache_capacity.py` — lock cache publications, reserve staging capacity before streaming and evict least-recently used bundles.
+- `docker/cache_store.py` — cache storage engine behind `cache_server.py`: verified atomic publish (digest + bundle verify + claimed-SHA binding), per-repo token derivation, hit/miss/bytes-served counters.
 - `orchestrator/orchestrator/execution/base_git_bundle.py` — creates and verifies self-contained Git bundles to synchronize exact base commits to the Worker Service.
 - `orchestrator/orchestrator/execution/git_bundle.py` — creates and verifies container-result and reviewed-worker bundles, including trusted service commits.
 - `orchestrator/orchestrator/execution/git_bundle_utils.py` — shared Git bundle errors, revision validation, ancestry checks, and subprocess helpers.
+- `orchestrator/orchestrator/execution/repository_service.py` — fences reviewed Git publication, pins immutable attempts, and updates integration refs by compare-and-set.
 - `orchestrator/orchestrator/execution/remote_executor.py` — HTTP Executor client with base synchronization, expected service-identity POST preconditions, bounded reconnect polling, explicit unknown outcomes, in-memory handle reattachment, and verified result import.
 - `orchestrator/orchestrator/execution/distributed_executor.py` — durable coordinator routing with injectable SQLite or PostgreSQL assignment storage, pinned Worker Service execution, bounded reconnects, capacity retention, review delivery through an outbox, and optional PostgreSQL dispatch-outbox delivery/reconciliation.
 - `orchestrator/orchestrator/execution/dispatch_outbox.py` — durable dispatch-intent records, idempotency identity, claim/delivery outcome types, and stale-claim fencing error for the transactional outbox.
@@ -95,17 +111,24 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/kubernetes_client.py` — bounded kubectl subprocess adapter (apply/get/list/delete with UID-verified deletion/exec/cp) for one context and namespace.
 - `orchestrator/orchestrator/execution/kubernetes_manifests.py` — deterministic Job naming, identity labels, spec hashing, hardened Job manifest builder (emptyDir volumes, in-pod unpack script), quantity canonicalization, and effective resource-limit clamping.
 - `orchestrator/orchestrator/execution/kubernetes_job.py` — Job ensure (create-or-verify-identity incl. live spec-hash) and ownership-checked lifecycle over the kubectl client.
-- `orchestrator/orchestrator/execution/kubernetes_runtime.py` — KubernetesRuntime WorkerRuntime implementation: one sleep-sentinel Job Pod per execution, bundle copy-in and single-exec unpack at the exact base SHA, supervisor exec, result/bundle copy-out, verified cleanup.
-- `orchestrator/orchestrator/execution/kubernetes_recovery.py` — startup reconciliation of owned Jobs against durable execution records, plus the shared pod-wait helpers the runtime delegates to.
+- `orchestrator/orchestrator/execution/kubernetes_runtime.py` — KubernetesRuntime WorkerRuntime implementation: one sleep-sentinel Job Pod per execution, node-local cache stage/populate with direct-transfer fallback, supervisor exec, result/bundle copy-out, verified cleanup.
+- `orchestrator/orchestrator/execution/kubernetes_cache.py` — node-cache staging collaborator for the runtime: same-node cache discovery, per-repo token derivation, digest-verified fetch stage, and best-effort populate.
+- `orchestrator/orchestrator/execution/kubernetes_recovery.py` — startup reconciliation of owned Jobs against durable execution records, plus shared pod-wait helpers and verified session pinning/teardown delegated by the runtime.
+- `orchestrator/orchestrator/execution/kubernetes_observation.py` — immutable execution/Job binding, optional registration, and shared live Job/Pod ownership checks.
+- `orchestrator/orchestrator/execution/kubernetes_observer.py` — bounded Pod watch and fresh relist loop writing only CodeFuryExecution status.
+- `orchestrator/orchestrator/execution/kubernetes_session.py` — mutable per-execution session state (job/pod identity pins, artifact dir) shared between the runtime and recovery lifecycle code.
 - `deploy/kubernetes/namespace.yaml` — codefury-workers namespace for execution resources.
-- `deploy/kubernetes/rbac.yaml` — controller ServiceAccount with namespace-scoped Job/Pod/PVC management plus read-only StorageClass access; worker ServiceAccount with no API permissions and token automount off.
+- `deploy/kubernetes/rbac.yaml` — controller ServiceAccount with namespace-scoped Job/Pod management plus named-secret read for the cache token; permissionless worker and git-cache ServiceAccounts.
+- `deploy/kubernetes/observer.yaml` — optional CodeFuryExecution CRD, status-only observer identity and namespaced registration permissions.
 - `deploy/kubernetes/networkpolicy.yaml` — deny-by-default ingress/egress NetworkPolicies for the worker namespace (DNS egress only).
+- `deploy/kubernetes/git-cache-daemonset.yaml` — per-node Git cache DaemonSet serving immutable bundles from a bounded emptyDir volume.
 - `deploy/kubernetes/README.md` — local kind cluster setup, image loading, RBAC/NetworkPolicy caveats, configuration, and teardown.
 - `orchestrator/orchestrator/execution/worker_service.py` — FastAPI base-sync/execution endpoints, submit-time expected service-identity checks, and health metadata for durable identity, runtime, capacity, and active work.
 - `orchestrator/orchestrator/execution/node_registry.py` — static loopback Worker Node registry with duplicate canonical endpoint rejection, validated health, stable service identity, runtime capabilities, and capacity snapshots.
 - `orchestrator/orchestrator/execution/scheduler.py` — deterministic lowest-relative-utilization selection with runtime, capacity, live-load, and durable-reservation filters.
 - `orchestrator/orchestrator/execution/assignment_store.py` — SQLite-backed coordinator assignments, atomic capacity reservations, immutable remote handles/results/review decisions, pending review-delivery outbox, and Manager retry context.
-- `orchestrator/orchestrator/execution/postgres_assignment_store.py` — PostgreSQL coordinator assignments with versioned schema (v2 adds the dispatch outbox table), serialized capacity reservations, immutable reviews, transactional review-delivery outbox, and shared-connection transactions for the dispatch outbox.
+- `orchestrator/orchestrator/execution/postgres_assignment_store.py` — PostgreSQL coordinator assignments with versioned schema (v3 adds shared admission limits), serialized capacity reservations, immutable reviews, transactional review-delivery outbox, and shared-connection transactions for the dispatch outbox.
+- `orchestrator/orchestrator/execution/postgres_admission.py` — shared priority/FIFO outbox window and atomic global/per-project assignment gate.
 - `orchestrator/orchestrator/execution/execution_store.py` — exclusive single-service SQLite store facade with WAL, stable service identity, transaction handling, and lifecycle operations.
 - `orchestrator/orchestrator/execution/execution_store_models.py` — stored execution/reservation models and canonical immutable request hashing.
 - `orchestrator/orchestrator/execution/execution_store_schema.py` — SQLite schema creation and lightweight execution timestamp migration.
@@ -115,10 +138,14 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/execution/execution_store_queries.py` — read-only execution-store queries.
 - `orchestrator/orchestrator/execution/execution_store_protocol.py` — internal host protocol that types the SQLite store operation mixins.
 - `orchestrator/orchestrator/execution/artifacts.py` — atomic, checksummed per-execution result/log/Git-bundle artifact storage.
+- `orchestrator/orchestrator/execution/s3_artifacts.py` — opt-in conditional S3 staging URL and checksummed, immutable manifest publication.
+- `orchestrator/orchestrator/execution/code_checkpoints.py` — immutable blocked-work metadata, review and revision checks, and Git bundle restoration for fresh Kubernetes attempts.
+- `orchestrator/orchestrator/execution/staged_result.py` — strictly parses a bounded worker upload and binds it to its execution and request.
 - `orchestrator/orchestrator/execution/durable_lifecycle.py` — FINALIZING publication, startup reconciliation, interrupted execution handling, and artifact promotion.
 - `orchestrator/orchestrator/execution/docker_recovery.py` — ownership-checked stop/remove reconciliation for service-labeled Docker containers.
 - `orchestrator/WORKER_SERVICE.md` — Worker Service SQLite journal setup/recovery plus coordinator PostgreSQL shared-state configuration.
 - `orchestrator/tests/execution/test_tests_runner.py` — test-gate tests: pass/fail outputs, exit-code-5 pass, timeout-is-failure contract.
+- `orchestrator/tests/execution/test_integration_gate.py` — checks candidate isolation, cleanup, command failures, empty tests and timeouts.
 - `orchestrator/tests/execution/test_runner.py` — harness contract tests: token convention, RunnerResult defaults, protocol conformance, factory wiring + registry extension.
 - `orchestrator/tests/execution/test_cli_runner.py` — CLI adapter tests: prompt passing (append + {prompt} forms), exit codes, timeout tree-kill.
 - `orchestrator/tests/execution/test_worktree_manager.py` — pinned worktree/reuse/merge-tip lifecycle tests against a temp git repo, including typed merge-conflict errors.
@@ -128,6 +155,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_merge_errors.py` — conflicted-file parsing and MergeConflictError shape.
 - `orchestrator/tests/execution/test_build_executor.py` — local/remote/distributed executor factory wiring, config-relative SQLite path resolution, and PostgreSQL assignment-store ownership.
 - `orchestrator/tests/execution/test_postgres_assignment_store.py` — real-PostgreSQL assignment migrations, concurrent idempotency/capacity, restart, review outbox, and rollback integration checks.
+- `orchestrator/tests/execution/test_postgres_admission.py` — 10/50-task pressure, cross-coordinator admission races, lease expiry, blocked DAG tasks and replay.
 - `orchestrator/tests/execution/test_serialization.py` — JSON round-trips for ExecutionRequest and ExecutionResult.
 - `orchestrator/tests/execution/test_worker_service.py` — API/base-commit synchronization, submit-time service-identity preconditions, terminal-result idempotency, duplicate submissions, lost-response retry, and health/capacity reporting tests.
 - `orchestrator/tests/execution/test_worker_service_recovery.py` — service-restart retrieval of persisted execution results, Git bundles, and stable health identity.
@@ -152,14 +180,26 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_dispatch_dispatcher.py` — core dispatch delivery tests against real PostgreSQL: submit through the outbox, pre-HTTP crash, capacity, definitive rejection, changed-payload rejection, prior-review binding, and repository-scoped claims.
 - `orchestrator/tests/execution/test_dispatch_recovery.py` — dispatch recovery fault injection against real PostgreSQL: lost response/restart recovery, identity change, late conflict pinning, replay prompt recovery, expired claims, ambiguous-then-422 retention, and terminal replay without re-execution.
 - `orchestrator/tests/execution/test_dispatch_restart_e2e.py` — real process-level restart: a coordinator subprocess dies after Worker Service acceptance; a fresh coordinator recovers the same remote execution with exactly one physical worker start.
+- `orchestrator/tests/execution/coordinator_drill.py` — subprocess entry points for a bounded PostgreSQL manager and deterministic process-runtime work in an isolated Git clone.
+- `orchestrator/tests/execution/test_coordinator_drill.py` — recovery lease checks and a 50-task hard-kill/restart/replay drill with a real Worker Service, worker concurrency trace and publication checks.
 - `orchestrator/tests/execution/kubernetes_test_support.py` — in-memory kubectl fake shared by the Kubernetes unit suites (Job→Pod cascade, scripted exec/cp, result/bundle materialization).
 - `orchestrator/tests/execution/test_kubernetes_client.py` — kubectl client unit tests over an in-memory fake: argv shapes, 404 handling, UID-verified deletes, exec stdin, timeouts.
 - `orchestrator/tests/execution/test_kubernetes_job.py` — deterministic naming, Job manifest correctness, quantity canonicalization, and ensure/reuse/ownership-conflict/drift tests over an in-memory store.
 - `orchestrator/tests/execution/test_kubernetes_runtime.py` — KubernetesRuntime unit tests over fakes: prepare callback and in-pod unpack, supervisor run/timeout, result collection/validation, verified cleanup, reconcile/fencing, factory compatibility.
+- `orchestrator/tests/execution/test_kubernetes_observer.py` — fault injection for stale identities, duplicate resources, watch interruption, restart and polling fallback.
+- `orchestrator/tests/execution/test_kubernetes_observer_e2e.py` — opt-in live API test for status-only permissions, immutable bindings, relisting and UID-preconditioned cleanup.
+- `orchestrator/tests/execution/test_code_checkpoints.py` — loopback checkpoint restart on fresh checkouts, retry policy, ownership, corruption and acknowledgement loss.
+- `orchestrator/tests/execution/test_staged_result.py` — validate staged output, runtime adapters and immutable publication without a server.
+- `orchestrator/tests/execution/test_s3_artifacts.py` — loopback S3/Worker Service integration with Git clones, Pod loss, crash recovery, duplicate publication and cleanup fencing.
 - `orchestrator/tests/execution/test_kubernetes_config.py` — kubernetes configuration loading/validation tests (explicit context/namespace, quantity and request-vs-limit checks; storage_class accepted but unused).
+- `orchestrator/tests/execution/kubernetes_test_support.py` — in-memory kubectl fake shared by the Kubernetes unit suites (Job→Pod cascade, scripted exec/cp, result/bundle materialization).
+- `orchestrator/tests/execution/test_kubernetes_cache_server.py` — cache server unit tests: publish/lookup/health, digest and corrupt-bundle rejection, capacity eviction, concurrent atomic publish, HTTP auth/hit/miss semantics.
+- `orchestrator/tests/execution/test_kubernetes_cache_e2e.py` — real-kind cache E2E (CODEFURY_K8S_E2E=1): miss→hit with transfer counters, concurrent cold publishes, corrupt-entry fallback/repair, cache-Pod deletion fallback.
 - `orchestrator/tests/execution/test_kubernetes_e2e.py` — real-kind E2E (CODEFURY_K8S_E2E=1): Manager-flow merge and cleanup, dependent post-merge base, failed-tests-no-merge, three concurrent Jobs, duplicate submission, service-restart fencing, egress probe.
 - `orchestrator/tests/graph/test_dag_driver_outbox.py` — DependencyScheduleDriver over PostgreSQL dispatching through the outbox (dependent only after prerequisite merge, Manager review gates intact) and expired attempt-lease publication refusal.
+- `orchestrator/tests/graph/test_merge_queue_graph.py` — exercises the Manager graph on a broken combination and interrupted review cleanup or reconciliation.
 - `orchestrator/tests/execution/test_git_bundle.py` — incoming base synchronization and trusted container-result bundle verification tests.
+- `orchestrator/tests/execution/test_repository_service.py` — bare Git and PostgreSQL proofs for branch authority, exact replay, stale reviews and atomic ref races.
 - `orchestrator/tests/execution/test_docker_runtime.py` — Docker limits/lifecycle, object formats, blocked-marker propagation, and in-container supervisor tests.
 - `orchestrator/tests/execution/test_docker_cli.py` — Docker CLI invocation, error handling, and artifact-transfer tests.
 - `orchestrator/tests/execution/test_docker_e2e.py` — slow Manager-to-Worker-Service Docker test covering three isolated workers, SHA-1/SHA-256 result transfer, merge, and cleanup.
@@ -173,6 +213,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/memory/postgres_store.py` — shared PostgreSQL task/report/token/vector store with transactional writes, row-locked status updates, persisted task dependencies and schedule dispatch/completion events, durable attempt leases/fencing, and LangGraph checkpoint lifecycle.
 - `orchestrator/orchestrator/memory/schedule_persistence.py` — shared dependency/schedule-event SQL helpers (task_dependencies sync/fetch, ready payloads, dispatch/completion events) parameterized for SQLite/PostgreSQL placeholders.
 - `orchestrator/orchestrator/memory/postgres_attempts.py` — injected PostgreSQL attempt store for task leases, fencing tokens, heartbeats, atomic completion, and authoritative reports.
+- `orchestrator/orchestrator/memory/postgres_merge_queue.py` — persists review tickets and serializes fenced integration per target with replayable decisions.
 - `orchestrator/orchestrator/memory/postgres_state_schema.py` — versioned, advisory-locked PostgreSQL migrations for shared task/report state.
 - `orchestrator/orchestrator/memory/postgres_checkpointer.py` — async lifecycle for the official LangGraph PostgreSQL saver and its connection pool, with a PostgreSQL advisory lock around checkpoint migrations.
 - `orchestrator/orchestrator/memory/checkpointer.py` — async LangGraph checkpointer facade over sync SqliteSaver on StateStore's single connection.
@@ -180,13 +221,31 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/memory/test_store_factory.py` — configured backend factory and local SQLite default tests.
 - `orchestrator/tests/memory/test_postgres_store.py` — real-PostgreSQL state migration, restart, concurrent updates, and schema-version integration tests.
 - `orchestrator/tests/memory/test_postgres_attempts.py` — real-PostgreSQL attempt lease, fencing, heartbeat, completion, and authoritative report tests.
+- `orchestrator/tests/memory/merge_queue_support.py` — builds real Git proposals and fenced PostgreSQL reports for queue tests.
+- `orchestrator/tests/memory/test_postgres_merge_queue.py` — concurrent integration, stale tickets, rejected tests, reconciliation and real process exit between Git and SQL commits.
 - `orchestrator/tests/memory/test_postgres_checkpointer.py` — opt-in real-PostgreSQL checkpoint persistence and concurrent migration serialization tests.
 - `orchestrator/orchestrator/memory/vector.py` — Tier-3 semantic memory (Phase 7): VectorMemory upsert/search over SQLite BLOB embeddings, numpy cosine ranking, lazy fastembed embedder, auto_memory detection with ORCHESTRATOR_SEMANTIC kill-switch, recall_context planning seam.
 - `orchestrator/tests/memory/test_vector.py` — vector tests: blob codec, zero-norm-safe cosine, ranking/top-k/dim filter, lazy model load, seam helpers; real-model search behind the slow marker.
+- `orchestrator/orchestrator/memory/index_source.py` — bounded Git object reads and Python AST / Markdown extraction for cacheable documents.
+- `orchestrator/orchestrator/memory/index_search.py` — lexical and optional local vector ranking with a separate exact reference filter.
+- `orchestrator/orchestrator/memory/repository_index.py` — tenant- and repository-scoped immutable PostgreSQL Git snapshots and blob reuse.
+- `orchestrator/tests/memory/test_index_source.py` — committed-source isolation, replacement refs, bounded extraction and parser fallback tests.
+- `orchestrator/tests/memory/test_index_search.py` — deterministic lexical, reference and vector retrieval tests.
+- `orchestrator/tests/memory/test_repository_index.py` — PostgreSQL index concurrency, scope isolation, stale rejection, reuse and rollback tests.
+- `orchestrator/orchestrator/memory/context_policy.py` — strict coordinator role grants and byte-bounded, provenance-preserving JSON evidence.
+- `orchestrator/orchestrator/memory/context_ledger.py` — PostgreSQL worker attempt evidence pins and fenced, accepted report receipts.
+- `orchestrator/orchestrator/memory/role_context.py` — role-specific retrieval of pinned source, references, maps and authorized report facts.
+- `orchestrator/tests/memory/test_context_policy.py` — role path boundaries, strict grants and UTF-8 budget tests.
+- `orchestrator/tests/memory/test_role_context.py` — PostgreSQL role ranking, scope, ledger, late snapshot, semantic and failure tests.
+- `orchestrator/tests/test_cli_role_context.py` — local child environment and four-role CLI hierarchy proof with a recording worker.
 - `orchestrator/orchestrator/memory/knowledge_docs.py` — Tier-1 markdown knowledge docs: read_latest + append-only UTC-timestamped sections + parse_sections for Tier-3 indexing.
 - `orchestrator/tests/memory/test_knowledge_docs.py` — knowledge docs tests: missing-file reads, timestamped appends, history preservation.
 - `orchestrator/orchestrator/governance/__init__.py` — package marker for governance.
 - `orchestrator/orchestrator/governance/budget.py` — BudgetTracker: per-level token counters in token_usage, caps from config, BUDGET_EXHAUSTED_PREFIX blocker convention (exhausted budget = blocker, not hang).
+- `orchestrator/MODEL_GATEWAY.md` — local no-key gateway example, quota assumptions and recovery instructions.
+- `orchestrator/orchestrator/governance/chat_gateway.py` — opt-in, role-bound HTTPX chat adapter and provider token pricing.
+- `orchestrator/orchestrator/governance/postgres_budget.py` — scoped PostgreSQL holds and immutable model usage receipts.
+- `orchestrator/orchestrator/governance/provider_limit.py` — optional account-wide Redis Lua admission window with TTL.
 - `orchestrator/orchestrator/governance/retry_policy.py` — enforced retry caps (max_worker_retries + 1 total attempts) and escalation limits.
 - `CONTEXT.md` — domain glossary: roles, Task/Report/Reconciliation/Blocker, gates, retry cap.
 - `orchestrator/domains/PROJECT_STATE.md` — epic-level project state (Architect-maintained).
@@ -199,10 +258,15 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/test_main.py` — manage/lead/start/approve CLI tests, checkpoint resume, and safe refusal to overwrite an unowned worktree after a hard process stop.
 - `orchestrator/tests/graph/test_architect.py` — architect tests: epic planning gate, finalization, PROJECT_STATE appends, approved-leads resume.
 - `orchestrator/tests/test_fake_worker.py` — fake worker script behavior incl. failure mode and TOKENS_USED reporting.
+- `orchestrator/tests/governance/conftest.py` — opt-in local PostgreSQL and Redis test fixtures.
+- `orchestrator/tests/governance/test_chat_gateway.py` — mock provider, role checks, concurrent replay and ambiguous-response tests.
+- `orchestrator/tests/governance/test_postgres_budget.py` — concurrent caps, settlement, overrun and idempotency checks.
+- `orchestrator/tests/governance/test_provider_limit.py` — atomic Redis scope, TTL, configuration and fail-closed checks.
 - `orchestrator/tests/governance/test_retry_policy.py` — retry/escalation cap boundary tests.
 - `orchestrator/tests/governance/test_budget.py` — BudgetTracker tests: per-level accumulation, cap math, uncapped levels, blocker message contract.
 - `orchestrator/tests/test_token_report.py` — token report utility tests: per-level table, empty/missing databases.
 - `orchestrator/tests/test_logging_setup.py` — RunLogger tests: timestamped file, JSON line format, ordering, thread-safety, idempotent close.
+- `orchestrator/tests/test_telemetry.py` — opt-in trace redaction, disabled path, queue and metric invariants.
 - `orchestrator/tests/test_cross_platform_audit.py` — suite-enforced portability audit (plan §7): no shell spawns/string commands/os.path, psutil-only kills, lightweight deps.
 - `orchestrator/tests/test_asyncio_runtime.py` — verifies the Windows async PostgreSQL entry point selects a selector event loop.
 - `orchestrator/tests/graph/test_merge_gate.py` — reviewed-tip gate: passing reports without a commit SHA gain a blocker; others unchanged.

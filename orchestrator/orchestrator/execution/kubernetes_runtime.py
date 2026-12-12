@@ -10,14 +10,15 @@ validate before anything is reported.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import tempfile
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from orchestrator.config_models import KubernetesRuntimeConfig
@@ -25,35 +26,36 @@ from orchestrator.execution.base_git_bundle import create_base_git_bundle
 from orchestrator.execution.docker_runtime import DockerRuntime
 from orchestrator.execution.execution_store_models import canonical_request
 from orchestrator.execution.executor import ExecutionRequest
+from orchestrator.execution.kubernetes_cache import CacheEndpoint, NodeCacheStager
 from orchestrator.execution.kubernetes_client import (
     KubectlClient,
     KubernetesError,
     KubernetesTimeoutError,
-    OwnershipConflictError,
-    decode_output,
+    stderr_detail,
 )
 from orchestrator.execution.kubernetes_job import KubernetesJobManager
 from orchestrator.execution.kubernetes_manifests import (
+    BUNDLE_REMOTE_PATH,
     UNPACK_SCRIPT,
+    WORKSPACE_DIR,
     build_job_manifest,
     effective_resource_limits,
     job_name_for,
     safe_label_value,
 )
-from orchestrator.execution.kubernetes_recovery import (
-    KubernetesRecovery,
-    verify_owned_labels,
-)
+from orchestrator.execution.kubernetes_observation import ExecutionBinding
+from orchestrator.execution.kubernetes_recovery import KubernetesRecovery
+from orchestrator.execution.kubernetes_session import KubernetesSession
 from orchestrator.execution.runner import Runner, RunnerResult
 from orchestrator.execution.runtime import RuntimeReconciliation, RuntimeResult
+from orchestrator.execution.s3_artifacts import S3Artifacts
+from orchestrator.execution.staged_result import decode_staged
 from orchestrator.execution.tests_runner import TestResult
 
 logger = logging.getLogger(__name__)
 
 _RUNTIME_CONFIG = "/tmp/codefury-request.json"
 _RUNTIME_SCRIPT = "/opt/codefury/worker_runtime.py"
-_BUNDLE_REMOTE = "/tmp/base.bundle"
-_WORKSPACE = "/workspace"
 _WRITE_CONFIG_SCRIPT = (
     "import sys; from pathlib import Path; "
     f"Path({_RUNTIME_CONFIG!r}).write_text(sys.stdin.read(), encoding='utf-8')"
@@ -61,19 +63,10 @@ _WRITE_CONFIG_SCRIPT = (
 _FULL_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 
 
-@dataclass
-class _KubernetesSession:
-    job_name: str
-    namespace: str
-    execution_id: str
-    service_id: str | None
-    labels: dict[str, str]
-    artifact_dir: Path
-    temp_dir: tempfile.TemporaryDirectory[str]
-    job_uid: str = ""
-    pod_name: str = ""
-    pod_uid: str = ""
-    cleaned: bool = False
+
+
+
+
 
 
 class KubernetesRuntime:
@@ -94,6 +87,7 @@ class KubernetesRuntime:
         if not config.namespace:
             raise ValueError("execution.kubernetes.namespace is required")
         self.config = config
+        self.shared: S3Artifacts | None = None
         self._client = client or KubectlClient(
             context=config.context,
             namespace=config.namespace,
@@ -104,6 +98,7 @@ class KubernetesRuntime:
         self._recovery = KubernetesRecovery(
             self._jobs, self._client, poll_interval_s=config.poll_interval_s
         )
+        self._cache = NodeCacheStager(self._client, config)
 
     def prepare(
         self,
@@ -121,57 +116,16 @@ class KubernetesRuntime:
         artifact_dir = Path(temp_dir.name)
         execution_component = execution_id or uuid4().hex
         job_name = job_name_for(service_id, execution_component)
-        labels = {"io.codefury.managed": "true", "io.codefury.runtime": "kubernetes"}
-        if service_id is not None:
-            labels.update(
-                {
-                    "io.codefury.service_id": safe_label_value(service_id),
-                    "io.codefury.execution_id": safe_label_value(execution_component),
-                    "io.codefury.task_id": safe_label_value(request.task_id),
-                    "io.codefury.attempt": str(request.attempt),
-                }
-            )
-        _, request_hash = canonical_request(request)
-        annotations = {
-            "io.codefury.task-id": request.task_id,
-            "io.codefury.attempt": str(request.attempt),
-            "io.codefury.request-hash": request_hash,
-            "io.codefury.repo-id": request.repo_id,
-            "io.codefury.base-sha": request.base_sha,
-        }
-        session: _KubernetesSession | None = None
+        labels, annotations = self._identity_labels(
+            request, service_id, execution_component
+        )
+        session: KubernetesSession | None = None
         try:
-            resources = request.resources
-            cpu_request, cpu_limit, memory_request, memory_limit = (
-                effective_resource_limits(
-                    cpu_request=self.config.cpu_request,
-                    cpu_limit=self.config.cpu_limit,
-                    memory_request=self.config.memory_request,
-                    memory_limit=self.config.memory_limit,
-                    cpu_millicores=resources.cpu_millicores if resources else None,
-                    memory_bytes=resources.memory_bytes if resources else None,
-                )
-            )
-            manifest = build_job_manifest(
-                name=job_name,
-                namespace=self.config.namespace or "",
-                image=self.config.image,
-                pull_policy=self.config.pull_policy,
-                labels=labels,
-                annotations=annotations,
-                active_deadline_s=int(
-                    request.worker_timeout_s + request.test_timeout_s + 300
-                ),
-                termination_grace_s=self.config.termination_grace_s,
-                cpu_request=cpu_request,
-                cpu_limit=cpu_limit,
-                memory_request=memory_request,
-                memory_limit=memory_limit,
-                ephemeral_storage=self.config.ephemeral_storage,
-                workspace_size=self.config.workspace_size,
+            manifest = self._build_job_manifest(
+                request, job_name, labels, annotations
             )
             job, _created = self._jobs.ensure_job(manifest)
-            session = _KubernetesSession(
+            session = KubernetesSession(
                 job_name=job_name,
                 namespace=self.config.namespace or "",
                 execution_id=execution_component,
@@ -183,28 +137,35 @@ class KubernetesRuntime:
             )
             if on_container_created is not None:
                 on_container_created(session.job_uid, f"{session.namespace}/{job_name}")
-            session.pod_name = self._recovery.wait_for_worker_pod(job_name)
-            pod_obj = self._client.get("pod", session.pod_name)
-            if pod_obj is None:
-                raise KubernetesTimeoutError(
-                    f"worker Pod {session.pod_name} disappeared before staging"
-                )
-            session.pod_uid = str((pod_obj.get("metadata") or {}).get("uid") or "")
-            bundle_path = artifact_dir / "base.bundle"
-            bundle_path.write_bytes(create_base_git_bundle(repo_root, request.base_sha))
-            self._client.cp_to_pod(
-                session.pod_name, bundle_path, _BUNDLE_REMOTE, timeout_s=300
+            binding = None
+            if service_id:
+                binding = ExecutionBinding(service_id, execution_component, session.job_uid)
+                if on_container_created is not None:
+                    binding.register(self._client)
+            session.pod_name = self._recovery.wait_for_worker_pod(job_name, binding=binding)
+            self._recovery.pin_worker_pod(session)
+            discovered = (
+                self._cache.discover(session.pod_name)
+                if self.config.cache_enabled
+                else None
             )
-            self._exec_checked(
-                session.pod_name,
-                ["python", "-", _BUNDLE_REMOTE, request.base_sha, _WORKSPACE],
-                input_bytes=UNPACK_SCRIPT.encode("utf-8"),
-                timeout_s=300,
+            handled, discovered = self._cache.try_stage(
+                session.pod_name, session.artifact_dir, request, discovered
             )
+            if handled:
+                return session
+            self._stage_direct(session, request, repo_root, discovered)
             return session
         except Exception:
-            self._cleanup_failed_prepare(
-                session, job_name, service_id, execution_component, on_cleanup_failed
+            if self.shared is not None:
+                # Durable ownership drives teardown after publication, including
+                # partially prepared Jobs. Never delete on an ambiguous prepare.
+                if on_cleanup_failed:
+                    on_cleanup_failed()
+                temp_dir.cleanup()
+                raise
+            self._recovery.cleanup_failed_prepare(
+                session, job_name, on_cleanup_failed
             )
             temp_dir.cleanup()
             raise
@@ -212,19 +173,31 @@ class KubernetesRuntime:
     def run(
         self, session: object, request: ExecutionRequest, *, runner: Runner
     ) -> RuntimeResult:
-        if not isinstance(session, _KubernetesSession):
+        if not isinstance(session, KubernetesSession):
             raise TypeError("KubernetesRuntime requires a Kubernetes session")
         build_args = getattr(runner, "build_args", None)
         if not callable(build_args):
             raise KubernetesError(
                 "Kubernetes runtime requires a command-based runner with build_args()"
             )
-        pod = self._pinned_pod(session)
+        pod = self._recovery.pin_worker_pod(session)
         session.pod_name = pod
+        deadline = request.worker_timeout_s + request.test_timeout_s + 120.0
+        extra = {}
+        if self.shared is not None:
+            extra["upload"] = {
+                "execution_id": session.execution_id,
+                "request_hash": canonical_request(request)[1],
+                "url": self.shared.upload_url(session.execution_id, int(deadline + 60)),
+            }
+        prompt = request.prompt
+        if session.checkpoint_summary:
+            prompt = f"{prompt}\n\n{session.checkpoint_summary}"
         payload = json.dumps(
             {
+                **extra,
                 "base_sha": request.base_sha,
-                "worker_args": build_args(request.prompt),
+                "worker_args": build_args(prompt),
                 "test_command": DockerRuntime._container_test_command(
                     request.test_command
                 ),
@@ -237,7 +210,19 @@ class KubernetesRuntime:
             ["python", "-c", _WRITE_CONFIG_SCRIPT],
             input_bytes=payload.encode("utf-8"),
         )
-        deadline = request.worker_timeout_s + request.test_timeout_s + 120.0
+        if self.shared is not None:
+            try:
+                self._client.exec(
+                    pod, ["python", _RUNTIME_SCRIPT, _RUNTIME_CONFIG], timeout_s=deadline
+                )
+            except KubernetesError:
+                # A lost exec response (including Pod loss) is not an
+                # authoritative outcome. The staged PUT may already be durable.
+                pass
+            return decode_staged(
+                self.shared.staged(session.execution_id), session.execution_id,
+                request, session.artifact_dir,
+            )
         started = time.monotonic()
         try:
             self._client.exec(
@@ -258,37 +243,8 @@ class KubernetesRuntime:
             )
         return self._collect(session, pod)
 
-    def _pinned_pod(self, session: _KubernetesSession) -> str:
-        """Return the prepared Pod only if its UID still matches the pin."""
-        if not session.pod_name:
-            name = self._recovery.fresh_worker_pod(session.job_name)
-            session.pod_name = name
-            obj = self._client.get("pod", name)
-            session.pod_uid = str((obj or {}).get("metadata", {}).get("uid") or "")
-            return name
-        pod = self._client.get("pod", session.pod_name)
-        if pod is None:
-            raise KubernetesError(
-                f"pinned worker Pod {session.pod_name} disappeared before completion"
-            )
-        uid = str((pod.get("metadata") or {}).get("uid") or "")
-        if session.pod_uid and uid != session.pod_uid:
-            raise KubernetesError(
-                f"worker Pod {session.pod_name} identity changed "
-                f"(UID {uid} != pinned {session.pod_uid}); refusing to "
-                "execute or collect from a replacement Pod"
-            )
-        if not session.pod_uid:
-            session.pod_uid = uid
-        phase = str((pod.get("status") or {}).get("phase") or "")
-        if phase != "Running":
-            raise KubernetesError(
-                f"pinned worker Pod {session.pod_name} is not Running (phase={phase or 'unknown'})"
-            )
-        return session.pod_name
-
-    def _collect(self, session: _KubernetesSession, pod: str) -> RuntimeResult:
-        self._pinned_pod(session)
+    def _collect(self, session: KubernetesSession, pod: str) -> RuntimeResult:
+        self._recovery.pin_worker_pod(session)
         result_path = session.artifact_dir / "result.json"
         self._client.cp_from_pod(
             pod, "/tmp/codefury-result.json", result_path, timeout_s=120
@@ -323,39 +279,120 @@ class KubernetesRuntime:
             blocked_marker=blocked_marker,
         )
 
-    def terminate(self, session: object) -> None:
-        if not isinstance(session, _KubernetesSession):
-            return
-        job = self._jobs.get_job(session.job_name)
-        if job is not None:
-            verify_owned_labels(
-                job, service_id=session.service_id, execution_id=session.execution_id
-            )
-            uid = self._jobs.job_uid(job) or session.job_uid
-            if not uid:
-                raise OwnershipConflictError(
-                    f"Job {session.job_name} has no UID to verify before deletion"
-                )
-            self._jobs.delete_job(session.job_name, uid=uid)
-            session.job_uid = uid
-        self._recovery.wait_pods_gone(session.job_name)
+    def configure_artifacts(self, artifacts: S3Artifacts) -> None:
+        self.shared = artifacts
 
-    def cleanup(self, session: object) -> None:
-        if not isinstance(session, _KubernetesSession) or session.cleaned:
-            return
-        try:
-            self.terminate(session)
-        except Exception as exc:
-            raise KubernetesError(
-                f"Kubernetes cleanup incomplete for {session.job_name}: {exc}"
-            ) from exc
+    def release_staging(self, session: object) -> None:
+        if not isinstance(session, KubernetesSession):
+            raise TypeError("expected a Kubernetes session")
         session.temp_dir.cleanup()
-        session.cleaned = True
+
+    def cleanup_published(self, record: object, service_id: str) -> None:
+        self._recovery.reconcile_record(record, service_id)
 
     def reconcile(
         self, executions: Sequence[object], *, service_id: str
     ) -> RuntimeReconciliation:
         return self._recovery.reconcile(executions, service_id=service_id)
+
+    def terminate(self, session: object) -> None:
+        if isinstance(session, KubernetesSession):
+            self._recovery.terminate_session(session)
+
+    def cleanup(self, session: object) -> None:
+        if isinstance(session, KubernetesSession) and not session.cleaned:
+            self._recovery.cleanup_session(session)
+
+    def _build_job_manifest(
+        self,
+        request: ExecutionRequest,
+        job_name: str,
+        labels: dict[str, str],
+        annotations: dict[str, str],
+    ) -> dict[str, Any]:
+        resources = request.resources
+        cpu_request, cpu_limit, memory_request, memory_limit = (
+            effective_resource_limits(
+                cpu_request=self.config.cpu_request,
+                cpu_limit=self.config.cpu_limit,
+                memory_request=self.config.memory_request,
+                memory_limit=self.config.memory_limit,
+                cpu_millicores=resources.cpu_millicores if resources else None,
+                memory_bytes=resources.memory_bytes if resources else None,
+            )
+        )
+        return build_job_manifest(
+            name=job_name,
+            namespace=self.config.namespace or "",
+            image=self.config.image,
+            pull_policy=self.config.pull_policy,
+            labels=labels,
+            annotations=annotations,
+            active_deadline_s=int(
+                request.worker_timeout_s + request.test_timeout_s + 300
+            ),
+            termination_grace_s=self.config.termination_grace_s,
+            cpu_request=cpu_request,
+            cpu_limit=cpu_limit,
+            memory_request=memory_request,
+            memory_limit=memory_limit,
+            ephemeral_storage=self.config.ephemeral_storage,
+            workspace_size=self.config.workspace_size,
+        )
+
+    @staticmethod
+    def _identity_labels(
+        request: ExecutionRequest,
+        service_id: str | None,
+        execution_component: str,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        labels = {"io.codefury.managed": "true", "io.codefury.runtime": "kubernetes"}
+        if service_id is not None:
+            labels.update(
+                {
+                    "io.codefury.service_id": safe_label_value(service_id),
+                    "io.codefury.execution_id": safe_label_value(execution_component),
+                    "io.codefury.task_id": safe_label_value(request.task_id),
+                    "io.codefury.attempt": str(request.attempt),
+                }
+            )
+        _, request_hash = canonical_request(request)
+        annotations = {
+            "io.codefury.task-id": request.task_id,
+            "io.codefury.attempt": str(request.attempt),
+            "io.codefury.request-hash": request_hash,
+            "io.codefury.repo-id": request.repo_id,
+            "io.codefury.base-sha": request.base_sha,
+        }
+        return labels, annotations
+
+    def _stage_direct(
+        self,
+        session: KubernetesSession,
+        request: ExecutionRequest,
+        repo_root: Path,
+        discovered: CacheEndpoint | None,
+    ) -> None:
+        bundle_bytes = create_base_git_bundle(repo_root, request.base_sha)
+        bundle_path = session.artifact_dir / "base.bundle"
+        bundle_path.write_bytes(bundle_bytes)
+        bundle_digest = hashlib.sha256(bundle_bytes).hexdigest()
+        self._client.cp_to_pod(
+            session.pod_name, bundle_path, BUNDLE_REMOTE_PATH, timeout_s=300
+        )
+        self._exec_checked(
+            session.pod_name,
+            ["python", "-", BUNDLE_REMOTE_PATH, request.base_sha, WORKSPACE_DIR],
+            input_bytes=UNPACK_SCRIPT.encode("utf-8"),
+            timeout_s=300,
+        )
+        self._cache.populate(
+            session.pod_name,
+            request,
+            bundle_path,
+            digest=bundle_digest,
+            discovered=discovered,
+        )
 
     def _exec_checked(
         self,
@@ -369,42 +406,8 @@ class KubernetesRuntime:
             pod, argv, input_bytes=input_bytes, timeout_s=timeout_s
         )
         if result.returncode != 0:
-            detail = decode_output(result.stderr).strip()[-500:]
+            detail = stderr_detail(result.stderr)
             raise KubernetesError(
                 f"exec {' '.join(argv[:2])} failed in pod {pod} "
                 f"(exit {result.returncode}): {detail}"
             )
-
-    def _cleanup_failed_prepare(
-        self,
-        session: _KubernetesSession | None,
-        job_name: str,
-        service_id: str | None,
-        execution_component: str,
-        on_cleanup_failed: Callable[[], None] | None,
-    ) -> None:
-        try:
-            if session is not None:
-                self.cleanup(session)
-                return
-            job = self._jobs.get_job(job_name)
-            if job is not None:
-                if service_id is None:
-                    raise OwnershipConflictError(
-                        "cannot verify ownership of partially prepared Job "
-                        "without service_id"
-                    )
-                verify_owned_labels(
-                    job, service_id=service_id, execution_id=execution_component
-                )
-                failed_uid = self._jobs.job_uid(job)
-                if not failed_uid:
-                    raise OwnershipConflictError(
-                        f"Job {job_name} has no UID to verify before deletion"
-                    )
-                self._jobs.delete_job(job_name, uid=failed_uid)
-                self._recovery.wait_pods_gone(job_name)
-        except Exception:
-            logger.exception("failed to clean up partially prepared Kubernetes Job")
-            if on_cleanup_failed is not None:
-                on_cleanup_failed()
