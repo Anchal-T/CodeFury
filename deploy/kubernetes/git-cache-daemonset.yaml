@@ -1,0 +1,89 @@
+# Node-local Git bundle cache (ANC-12): one cache
+# Pod per node, serving bundles from node-local emptyDir storage.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: codefury-git-cache
+  namespace: codefury-workers
+  labels:
+    app: codefury-git-cache
+    app.kubernetes.io/name: codefury-git-cache
+    io.codefury.cache: "true"
+spec:
+  selector:
+    matchLabels:
+      app: codefury-git-cache
+      app.kubernetes.io/name: codefury-git-cache
+      io.codefury.cache: "true"
+  template:
+    metadata:
+      labels:
+        app: codefury-git-cache
+        app.kubernetes.io/name: codefury-git-cache
+        io.codefury.cache: "true"
+    spec:
+      serviceAccountName: codefury-git-cache
+      automountServiceAccountToken: false
+      restartPolicy: Always
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoSchedule
+        - key: node.kubernetes.io/unreachable
+          operator: Exists
+          effect: NoExecute
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cache
+          image: codefury-worker:anc12
+          imagePullPolicy: IfNotPresent
+          command: ["python", "/opt/codefury/cache_server.py", "serve"]
+          env:
+            - name: CODEFURY_CACHE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: codefury-cache-token
+                  key: token
+            - name: CODEFURY_CACHE_DIR
+              value: /cache
+            - name: CODEFURY_CACHE_MAX_BYTES
+              value: "2147483648"
+          ports:
+            - name: cache-http
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+            runAsUser: 10001
+            runAsNonRoot: true
+          volumeMounts:
+            - name: cache
+              mountPath: /cache
+      volumes:
+        - name: cache
+          emptyDir:
+            sizeLimit: 2Gi

@@ -65,6 +65,7 @@ execution:
         memory_limit: 1Gi
         poll_interval_s: 1
         api_timeout_s: 10
+        cache_enabled: true
     # Harness agnostic (Phase 9): `harness` picks the runner backend (cli is
     # the built-in adapter) and `worker_command` is its injectable argv.
     # Config here, or the WORKER_CMD env var (legacy ZCODE_CMD still works).

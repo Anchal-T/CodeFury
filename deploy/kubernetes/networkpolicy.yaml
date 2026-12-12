@@ -45,3 +45,49 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+---
+# Node-local Git cache (ANC-12): worker Pods may egress only to cache Pods
+# on the cache port, and cache Pods accept ingress only from worker Pods
+# (label io.codefury.runtime=kubernetes) on the cache port. On an enclosing
+# CNI this is the sole pod-to-pod path besides DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: codefury-workers-egress-cache
+  namespace: codefury-workers
+  labels:
+    app.kubernetes.io/part-of: codefury
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: codefury-git-cache
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: codefury-git-cache-ingress
+  namespace: codefury-workers
+  labels:
+    app.kubernetes.io/part-of: codefury
+spec:
+  podSelector:
+    matchLabels:
+      app: codefury-git-cache
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              io.codefury.runtime: kubernetes
+      ports:
+        - protocol: TCP
+          port: 8080

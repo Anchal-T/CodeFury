@@ -179,6 +179,24 @@ def _optional_str(section: dict, key: str, *, prefix: str) -> str | None:
 
 def _kubernetes_config(section: dict, *, runtime: RuntimeKind) -> KubernetesRuntimeConfig:
     prefix = "execution.kubernetes"
+    cache_enabled_raw = section.get("cache_enabled", True)
+    if not isinstance(cache_enabled_raw, bool):
+        raise ValueError(
+            f"{prefix}.cache_enabled must be a boolean, got {cache_enabled_raw!r}"
+        )
+    cache_secret_name_raw = section.get(
+        "cache_secret_name", KubernetesRuntimeConfig.cache_secret_name
+    )
+    if not isinstance(cache_secret_name_raw, str) or not cache_secret_name_raw.strip():
+        raise ValueError(
+            f"{prefix}.cache_secret_name must be a nonempty string, "
+            f"got {cache_secret_name_raw!r}"
+        )
+    cache_port = _positive_int(section, "cache_port", 8080, prefix=prefix)
+    if cache_port > 65535:
+        raise ValueError(
+            f"{prefix}.cache_port must be <= 65535, got {cache_port}"
+        )
     config = KubernetesRuntimeConfig(
         context=_optional_str(section, "context", prefix=prefix),
         namespace=_optional_str(section, "namespace", prefix=prefix),
@@ -205,6 +223,9 @@ def _kubernetes_config(section: dict, *, runtime: RuntimeKind) -> KubernetesRunt
         pull_policy=str(section.get("pull_policy", "IfNotPresent")).strip()
         or "IfNotPresent",
         kubectl_bin=str(section.get("kubectl_bin", "kubectl")).strip() or "kubectl",
+        cache_enabled=cache_enabled_raw,
+        cache_secret_name=cache_secret_name_raw.strip(),
+        cache_port=cache_port,
     )
     if parse_cpu_millicores(config.cpu_request) > parse_cpu_millicores(
         config.cpu_limit

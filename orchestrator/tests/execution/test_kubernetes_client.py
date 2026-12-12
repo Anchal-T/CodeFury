@@ -255,3 +255,16 @@ def test_missing_kubectl_binary_surfaces_as_kubernetes_error(
     client = KubectlClient(context="ctx", namespace="ns")
     with pytest.raises(KubernetesError, match="failed to run kubectl binary"):
         client.run(["get", "Job", "x"])
+
+
+def test_exec_streams_bundle_from_file(tmp_path, monkeypatch) -> None:
+    bundle = tmp_path / "upload.bundle"
+    bundle.write_bytes(b"binary\x00data")
+
+    def run(command, *, stdin, input, **kwargs):
+        assert command[-5:] == ["exec", "pod-0", "-i", "--", "publish"]
+        assert input is None and stdin.read() == bundle.read_bytes()
+        return _completed(command)
+
+    monkeypatch.setattr(kubernetes_client.subprocess, "run", run)
+    KubectlClient(context="ctx", namespace="ns").exec("pod-0", ["publish"], input_file=bundle)

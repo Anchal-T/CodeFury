@@ -73,6 +73,34 @@ execution:
 ```
 
 
+### Node-local Git cache (optional but recommended)
+
+A DaemonSet runs one cache Pod per node serving immutable base bundles
+by repository/SHA key over the Pod network:
+
+```bash
+kubectl --context kind-codefury -n codefury-workers create secret \
+  generic codefury-cache-token --from-literal=token="$(openssl rand -hex 32)" \
+  --dry-run=client -o yaml | kubectl --context kind-codefury apply -f -
+kubectl --context kind-codefury apply -f deploy/kubernetes/git-cache-daemonset.yaml
+```
+
+The DaemonSet uses the `codefury-worker:anc12` image (build and load it
+as above with that tag); `cache_port` in the runtime config must match
+the DaemonSet's fixed port 8080.
+
+The controller discovers the cache Pod on the worker Pod's node. On a
+hit the worker downloads the bundle node-locally (digest-verified);
+on a miss it falls back to the direct bundle transfer and best-effort
+publishes the bundle into the cache (verified + atomic rename).
+Eviction is LRU by access time against `CODEFURY_CACHE_MAX_BYTES`
+in the DaemonSet env (default 2 GiB), bounded also by the Pod's
+`emptyDir` `sizeLimit`. Cache failure never fails a task: any cache
+error falls back to direct transfer. Enable/disable with
+`execution.kubernetes.cache_enabled` in `orchestrator/config.yaml`.
+Cache access is scoped to this namespace's trusted development use —
+the bearer token is a shared secret, not multi-tenant isolation.
+
 ## Security model
 
 - **Namespace boundary.** Every Job and Pod the runtime creates lives
@@ -101,7 +129,9 @@ execution:
   task workspace and its results.
 - **Ingress: none needed.** The controller reaches worker Pods through the
   API server (`pods/exec`, log reads), never over the Pod network, so the
-  namespace allows no ingress at all.
+  namespace allows no ingress at all — except worker→cache Pod traffic on
+  port 8080 (`codefury-workers-egress-cache` / `codefury-git-cache-ingress`
+  policies), the sole pod-to-pod path besides DNS.
 
 ### NetworkPolicy enforcement (read before claiming isolation)
 

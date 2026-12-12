@@ -83,6 +83,9 @@ class KubernetesRuntimeConfig:
     termination_grace_s: int = 30
     pull_policy: str = "IfNotPresent"
     kubectl_bin: str = "kubectl"
+    cache_enabled: bool = True
+    cache_secret_name: str = "codefury-cache-token"
+    cache_port: int = 8080
 
 
 @dataclass

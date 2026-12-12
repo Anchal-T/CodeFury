@@ -6,7 +6,7 @@ import json
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 __all__ = [
     "KubectlClient",
@@ -36,6 +36,11 @@ def decode_output(data: bytes | str | None) -> str:
     if isinstance(data, bytes):
         return data.decode("utf-8", errors="replace")
     return data
+
+
+def stderr_detail(data: bytes | str | None) -> str:
+    """Bounded single-line-ish failure detail extracted from captured stderr."""
+    return decode_output(data).strip()[-500:]
 
 
 
@@ -150,6 +155,7 @@ class KubectlClient:
         argv: Sequence[str],
         *,
         input_bytes: bytes | None = None,
+        input_file: Path | None = None,
         timeout_s: float | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         """Run a command in a pod without raising on a nonzero exit code."""
@@ -158,6 +164,12 @@ class KubectlClient:
         if not argv:
             raise ValueError("argv is required")
         args = ["exec", pod]
+        if input_file is not None:
+            if input_bytes is not None:
+                raise ValueError("choose one stdin source")
+            with input_file.open("rb") as stream:
+                return self._execute([*args, "-i", "--", *argv], input_bytes=None,
+                                     input_stream=stream, timeout_s=timeout_s)
         if input_bytes is not None:
             args.append("-i")
         args += ["--", *argv]
@@ -190,6 +202,7 @@ class KubectlClient:
         args: Sequence[str],
         *,
         input_bytes: bytes | None,
+        input_stream: BinaryIO | None = None,
         timeout_s: float | None,
     ) -> subprocess.CompletedProcess[bytes]:
         effective_timeout = self._effective_timeout(timeout_s)
@@ -207,6 +220,7 @@ class KubectlClient:
                 capture_output=True,
                 timeout=effective_timeout,
                 input=input_bytes,
+                stdin=input_stream,
             )
         except subprocess.TimeoutExpired as exc:
             raise KubernetesTimeoutError(
