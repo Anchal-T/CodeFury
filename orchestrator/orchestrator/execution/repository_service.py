@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path
+from collections.abc import Callable
 
 from orchestrator.contracts import Report, Task
 from orchestrator.execution.attempt_heartbeat import AttemptLeaseLostError
@@ -13,6 +13,7 @@ from orchestrator.execution.git_bundle_utils import (
     _run_git,
     _validate_sha,
 )
+from orchestrator.execution.integration_gate import IntegrationGate
 from orchestrator.execution.merge_errors import (
     MergeConflictError,
     parse_conflicted_files,
@@ -44,7 +45,14 @@ class RepositoryService:
         self.worktrees = worktrees
         self.store = store
 
-    def publish(self, task_id: str, report: Report, attempt: int) -> None:
+    def publish(
+        self,
+        task_id: str,
+        report: Report,
+        attempt: int,
+        *,
+        integration: IntegrationGate | None = None,
+    ) -> None:
         if (
             task_id != report.task_id
             or not report.tests_passed
@@ -54,9 +62,13 @@ class RepositoryService:
             raise AttemptLeaseLostError(
                 "publication requires a matching passing review"
             )
-        guard = getattr(self.store, "publication_guard", None)
-        if not callable(guard):
-            if report.fencing_token is not None or hasattr(self.store, "claim_attempt"):
+        make_queue = getattr(self.store, "merge_queue", None)
+        if not callable(make_queue):
+            if (
+                report.fencing_token is not None
+                or hasattr(self.store, "claim_attempt")
+                or hasattr(self.store, "publication_guard")
+            ):
                 raise AttemptLeaseLostError("missing durable publication guard")
             # SQLite runs have no distributed claims or shared refs.
             try:
@@ -69,30 +81,26 @@ class RepositoryService:
                 self.store.set_task_status(task_id, "done")
             return
 
-        error = None
-        with guard(report, attempt) as task:
-            if report.fencing_token is None:
-                raise AttemptLeaseLostError("missing attempt fence")
-            frozen = attempt_ref(task.id, attempt, report.fencing_token)
-            git = _Publication(self.worktrees.repo_root)
-            if task.status == "done":
-                git.verify_published(
-                    frozen, _validate_sha(report.commit_sha, "reviewed SHA")
-                )
+        repo = self.worktrees.repo_root.resolve()
+        if integration is None or integration.repo_root.resolve() != repo:
+            raise AttemptLeaseLostError("missing coordinator integration gate")
+        queue = make_queue()
+        git = _Publication(integration, queue.check_connection)
+        target = f"codefury.merge:{repo.as_uri()}#{git.target}"
+
+        def apply(task: Task, approved: Report, number: int) -> None:
+            if approved.fencing_token is None or approved.commit_sha is None:
+                raise AttemptLeaseLostError("missing reviewed commit or fence")
+            frozen = attempt_ref(task.id, number, approved.fencing_token)
+            receipt = frozen.replace("/attempts/", "/published/")
+            sha = _validate_sha(approved.commit_sha, "reviewed SHA")
+            if git.recover(receipt, frozen, sha, completed=task.status == "done"):
                 return
-            try:
-                sha = _validate_sha(report.commit_sha, "reviewed SHA")
-                worker = f"refs/heads/{self.worktrees.branch_name(task.id)}"
-                git.pin(worker, frozen, sha)
-                git.integrate(worker, frozen, sha, self._targets(task))
-            except AttemptLeaseLostError:
-                raise
-            except RuntimeError as exc:
-                error = exc
-            # Update the status under the same lock as publication.
-            self.store.set_task_status(task.id, "failed" if error else "done")
-        if error is not None:
-            raise error
+            worker = f"refs/heads/{self.worktrees.branch_name(task.id)}"
+            git.pin(worker, frozen, sha)
+            git.integrate(worker, frozen, sha, self._targets(task), receipt)
+
+        queue.publish(target, integration.fingerprint(), report, attempt, apply)
 
     def _targets(self, task: Task) -> list[str]:
         targets = [_PROJECT]
@@ -108,10 +116,18 @@ class RepositoryService:
 
 
 class _Publication:
-    """Only called while the coordinator holds the completed task's fence."""
+    """Only writes while the coordinator holds the completed task's fence."""
 
-    def __init__(self, repo: Path) -> None:
-        self.repo = repo
+    def __init__(
+        self, gate: IntegrationGate, check_connection: Callable[[], None]
+    ) -> None:
+        self.repo = gate.repo_root.resolve()
+        self.gate = gate
+        self.check_connection = check_connection
+        try:
+            self.target = self.branch()
+        except RuntimeError as exc:
+            raise AttemptLeaseLostError("cannot identify integration branch") from exc
 
     def _git(self, *args: str, stdin: str | None = None) -> str:
         return _require_git(
@@ -142,23 +158,67 @@ class _Publication:
         elif existing != sha:
             raise RuntimeError("immutable attempt ref already points to another commit")
 
-    def verify_published(self, frozen: str, sha: str) -> None:
-        current = self._tip(_PROJECT)
-        if (
-            self._tip(frozen) != sha
-            or not current
-            or not _is_ancestor(self.repo, sha, current)
-        ):
-            raise AttemptLeaseLostError("completed publication does not match Git")
-
-    def integrate(self, worker: str, frozen: str, sha: str, targets: list[str]) -> None:
-        # Snapshot all expected tips BEFORE constructing the integration commit.
+    def branch(self) -> str:
         branch = self._git("symbolic-ref", "HEAD")
         if not branch.startswith("refs/heads/") or branch.startswith(
             ("refs/heads/codefury/", "refs/heads/orchestrator/")
         ):
             raise RuntimeError("expected a dedicated integration checkout")
-        base = self._tip(branch)
+        return branch
+
+    def recover(self, receipt: str, frozen: str, sha: str, *, completed: bool) -> bool:
+        """Verify replay against both authorities, even after the SQL commit."""
+        try:
+            published = self._tip(receipt)
+            if published is None:
+                if not completed:
+                    return False
+                # Pre-queue decisions have a completed task and immutable
+                # attempt, but not a publication receipt.
+                published = sha
+            tip = self._tip(self.target)
+            project = self._tip(_PROJECT)
+            if (
+                not tip
+                or not project
+                or self.branch() != self.target
+                or self._tip(frozen) != sha
+                or not _is_ancestor(self.repo, sha, published)
+                or not _is_ancestor(self.repo, published, tip)
+                or not _is_ancestor(self.repo, published, project)
+            ):
+                raise RuntimeError("publication receipt does not match target")
+            if completed:
+                return True
+            if self._git("rev-parse", "--is-bare-repository") == "false" and self._git(
+                "diff", "--cached", "--name-only", tip
+            ):
+                # The process died between update-ref and read-tree. Only
+                # complete this exact merge from its untouched parent index.
+                parents = self._git("show", "-s", "--format=%P", published).split()
+                if (
+                    published != tip
+                    or len(parents) != 2
+                    or parents[1] != sha
+                    or self._git("diff", "--cached", "--name-only", parents[0])
+                ):
+                    raise RuntimeError("index differs from publication base")
+                self._git("read-tree", "--dry-run", "-u", "-m", parents[0], published)
+                self._git("read-tree", "-u", "-m", parents[0], published)
+        except RuntimeError as exc:
+            raise AttemptLeaseLostError("inspect interrupted Git publication") from exc
+        return True
+
+    def integrate(
+        self,
+        worker: str,
+        frozen: str,
+        sha: str,
+        targets: list[str],
+        receipt: str,
+    ) -> None:
+        # Snapshot all expected tips only after acquiring this target's turn.
+        base = self._tip(self.target)
         if base is None:
             raise RuntimeError("missing integration base")
         before = {ref: self._tip(ref) for ref in targets}
@@ -166,6 +226,9 @@ class _Publication:
             if old and not _is_ancestor(self.repo, old, base):
                 raise RuntimeError(f"integration ref diverged: {ref}")
         candidate = self._candidate(base, sha)
+        self.gate.check_candidate(candidate)
+        if self.branch() != self.target:
+            raise AttemptLeaseLostError("integration checkout switched branches")
         checkout = self._git("rev-parse", "--is-bare-repository") == "false"
         if checkout:
             if self._git("diff", "--cached", "--name-only", base):
@@ -176,7 +239,8 @@ class _Publication:
         commands = [
             f"verify {worker} {sha}",
             f"verify {frozen} {sha}",
-            f"update {branch} {candidate} {base}",
+            f"create {receipt} {candidate}",
+            f"update {self.target} {candidate} {base}",
         ]
         for ref, old in before.items():
             commands.append(
@@ -184,7 +248,14 @@ class _Publication:
                 if old
                 else f"create {ref} {candidate}"
             )
-        self._transaction(commands)
+        self.check_connection()
+        try:
+            self._transaction(commands)
+        except RuntimeError as exc:
+            # A lost Git acknowledgement is not proof the CAS failed.
+            if self._tip(receipt) is not None:
+                raise AttemptLeaseLostError("replay interrupted publication") from exc
+            raise
         if checkout and base != candidate:
             # Only materialize the winner. Never reset or force a dirty path.
             try:

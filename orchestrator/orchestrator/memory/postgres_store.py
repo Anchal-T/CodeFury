@@ -11,6 +11,7 @@ from typing import Any, AsyncIterator
 from orchestrator.contracts import Report, Task
 from orchestrator.memory import schedule_persistence
 from orchestrator.memory.postgres_attempts import AttemptLease, PostgresAttemptStore
+from orchestrator.memory.postgres_merge_queue import PostgresMergeQueue
 from orchestrator.memory.postgres_state_schema import apply_migrations
 
 
@@ -214,8 +215,24 @@ class PostgresStateStore:
     ) -> bool:
         return self._attempts.complete_attempt(lease, report, task_status)
 
-    def publication_guard(self, report: Report, attempt: int):
-        return self._attempts.publication_guard(report, attempt)
+    def publication_guard(self, report: Report, attempt: int, *, replay: bool = False):
+        return self._attempts.publication_guard(report, attempt, replay=replay)
+
+    def merge_decision(self, task_id: str, attempt: int) -> dict | None:
+        """Look up a terminal review without re-running Git or the tests."""
+        with self._lock:
+            return self.connection().execute(
+                "SELECT q.outcome,q.error,q.conflicts FROM merge_queue q "
+                "JOIN task_attempts a USING (fencing_token) "
+                "WHERE a.task_id=%s AND a.attempt=%s "
+                "AND q.outcome IN ('merged','rejected','conflict')",
+                (task_id, attempt),
+            ).fetchone()
+
+    def merge_queue(self) -> PostgresMergeQueue:
+        # Give long-running tests a dedicated connection. Worker heartbeats
+        # must never wait for this store's RLock during the integration run.
+        return PostgresMergeQueue(PostgresStateStore(self.dsn))
 
     def authoritative_report(self, task_id: str) -> Report | None:
         return self._attempts.authoritative_report(task_id)

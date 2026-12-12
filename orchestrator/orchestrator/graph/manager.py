@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from orchestrator.contracts import CONFLICT_BLOCKER_PREFIX, Report, Task
+from orchestrator.contracts import Report, Task
 from orchestrator.execution.attempt_heartbeat import AttemptLeaseLostError
 from orchestrator.execution.merge_errors import MergeConflictError
 from orchestrator.execution.repository_service import RepositoryService
@@ -18,7 +18,7 @@ from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.governance.budget import BUDGET_EXHAUSTED_PREFIX
 from orchestrator.governance.retry_policy import RetryPolicy
 from orchestrator.graph.feedback import build_feedback
-from orchestrator.graph.merge_gate import require_reviewed_tip
+from orchestrator.graph.merge_gate import conflict_blocker, require_reviewed_tip
 from orchestrator.graph.outcome_recorder import (
     IntegrationGate,
     OutcomeRecorder,
@@ -64,14 +64,16 @@ def _review_passing_report(
     store: StateStore,
     runlog: "RunLogger | None",
     resolve: Callable[..., None],
+    integration: IntegrationGate | None,
 ) -> SingleReviewOutcome:
     try:
-        RepositoryService(worktrees, store).publish(task.id, report, attempt or 1)
+        RepositoryService(worktrees, store).publish(
+            task.id, report, attempt or 1, integration=integration
+        )
     except AttemptLeaseLostError:
         raise  # Do not resolve another owner's review.
     except MergeConflictError as exc:
-        files = ", ".join(exc.conflicted_files) or "unknown files"
-        blocker = f"{CONFLICT_BLOCKER_PREFIX} for {task.id}: files: {files}"
+        blocker = conflict_blocker(task.id, exc.conflicted_files)
         resolve()
         return SingleReviewOutcome(
             status="failed", task_id=task.id, blockers=(blocker,)
@@ -145,6 +147,7 @@ def review_single_report(
     runlog: "RunLogger | None" = None,
     critic: "CriticConfig | None" = None,
     review_resolver: Callable[[str, int, bool], None] | None = None,
+    integration: IntegrationGate | None = None,
 ) -> SingleReviewOutcome:
     """Review one worker report and apply the merge/retry/fail decision."""
 
@@ -167,6 +170,7 @@ def review_single_report(
             store=store,
             runlog=runlog,
             resolve=resolve,
+            integration=integration,
         )
     return _review_failing_report(
         task=task,
@@ -190,6 +194,7 @@ def review_reports(
     runlog: "RunLogger | None" = None,
     critic: "CriticConfig | None" = None,
     review_resolver: Callable[[str, int, bool], None] | None = None,
+    integration: IntegrationGate | None = None,
 ) -> ReviewDecision:
     """Review the latest report per worker task and act on it.
 
@@ -219,6 +224,7 @@ def review_reports(
             runlog=runlog,
             critic=critic,
             review_resolver=review_resolver,
+            integration=integration,
         )
         if outcome.status == "merged":
             decision.merged.append(outcome.task_id)

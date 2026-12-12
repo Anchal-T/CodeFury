@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -19,6 +20,7 @@ from local_executor_support import _git
 from orchestrator.config import load_config
 from orchestrator.contracts import Task
 from orchestrator.execution.executor import AdmissionPendingError
+from orchestrator.execution.integration_gate import IntegrationGate
 from orchestrator.execution.postgres_assignment_store import PostgresAssignmentStore
 from orchestrator.execution.postgres_dispatch_outbox import PostgresDispatchOutbox
 from orchestrator.execution.scheduler import NoCapacityError
@@ -243,6 +245,7 @@ def driver(h, executor, tasks, git_init):
         runner,
         store=h.state,
         worktrees=trees,
+        integration=IntegrationGate(repo, [sys.executable, "-c", "pass"]),
         retry_policy=RetryPolicy(),
         base_sha_provider=trees.head_sha,
     )

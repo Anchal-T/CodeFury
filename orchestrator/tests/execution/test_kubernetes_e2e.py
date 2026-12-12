@@ -34,6 +34,7 @@ from orchestrator.execution.executor import (
     ExecutionOutcomeUnknownError,
     ExecutionRequest,
 )
+from orchestrator.execution.integration_gate import IntegrationGate
 from orchestrator.execution.kubernetes_client import KubectlClient
 from orchestrator.execution.postgres_assignment_store import PostgresAssignmentStore
 from orchestrator.execution.postgres_dispatch_outbox import PostgresDispatchOutbox
@@ -320,6 +321,7 @@ def test_manager_flow_merges_and_cleans_up(
         retry_policy=RetryPolicy(max_worker_retries=2),
         base_sha_provider=worktrees.head_sha,
         review_resolver=executor.resolve_review,
+        integration=IntegrationGate(repo, [python_bin, "-c", "pass"]),
     )
     try:
         with httpx.Client(base_url=service_url, timeout=5, trust_env=False) as http:
@@ -368,6 +370,7 @@ def test_dependent_gets_post_merge_base_and_failed_task_not_merged(
         retry_policy=RetryPolicy(max_worker_retries=2),
         base_sha_provider=worktrees.head_sha,
         review_resolver=executor.resolve_review,
+        integration=IntegrationGate(repo, [python_bin, "-c", "pass"]),
     )
     try:
         with httpx.Client(base_url=service_url, timeout=5, trust_env=False) as http:
@@ -413,6 +416,7 @@ def test_failed_tests_prevent_merge(
         retry_policy=RetryPolicy(max_worker_retries=0),
         base_sha_provider=worktrees.head_sha,
         review_resolver=executor.resolve_review,
+        integration=IntegrationGate(repo, [python_bin, "-c", "import sys; sys.exit(3)"]),
     )
     try:
         with httpx.Client(base_url=service_url, timeout=5, trust_env=False) as http:

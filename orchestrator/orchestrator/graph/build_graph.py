@@ -29,6 +29,8 @@ from orchestrator.graph.dependency_scheduler import (
     DependencyScheduler,
 )
 from orchestrator.graph.manager import ReviewDecision, finalize_parent
+from orchestrator.graph.merge_gate import conflict_blocker
+from orchestrator.graph.outcome_recorder import IntegrationGate
 from orchestrator.graph.state import OrchestratorState
 from orchestrator.graph.worker_attempts import WorkerAttemptRegistry
 from orchestrator.graph.worker_node import make_worker_runner
@@ -175,7 +177,20 @@ def build_graph(
         terminal_failed_ids = {
             tid for tid, outcomes in completions.items() if "failed" in outcomes.values()
         }
-        already_merged = [c.id for c in children if c.status == "done"]
+        decision_for = getattr(store, "merge_decision", None)
+
+        def awaiting_release(tid: str) -> bool:
+            # Git and the review can commit before the caller releases the
+            # worker. Replay its stored report through normal Manager cleanup.
+            attempt = prior_attempts.get(tid)
+            return bool(
+                attempt and attempt not in completions.get(tid, {})
+                and callable(decision_for) and decision_for(tid, attempt)
+            )
+
+        already_merged = [
+            c.id for c in children if c.status == "done" and not awaiting_release(c.id)
+        ]
         merged_set = set(already_merged)
         already_unknown = [
             c.id for c in children if c.id in unknown_ids and c.id not in merged_set
@@ -228,7 +243,15 @@ def build_graph(
         ]
         for tid in already_failed:
             latest = store.latest_report(tid)
-            if latest is not None and latest.blockers:
+            decision = (
+                decision_for(tid, prior_attempts.get(tid, 0))
+                if callable(decision_for) else None
+            )
+            if decision and decision["outcome"] == "conflict":
+                persisted_blockers.append(conflict_blocker(tid, decision["conflicts"]))
+            elif decision and decision["outcome"] == "rejected":
+                persisted_blockers.append(f"merge failed for {tid}: {decision['error']}")
+            elif latest is not None and latest.blockers:
                 persisted_blockers.extend(latest.blockers)
             else:
                 persisted_blockers.append(f"worker {tid} failed")
@@ -272,6 +295,7 @@ def build_graph(
             runlog=runlog,
             critic=critic,
             review_resolver=review_resolver,
+            integration=IntegrationGate(worktrees.repo_root, test_command, tests_timeout),
             dynamic_tasks=dynamic_tasks,
             prior_attempts=prior_attempts,
             outstanding_attempts=outstanding_attempts,

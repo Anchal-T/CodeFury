@@ -136,30 +136,53 @@ The Worker Service returns a bundle, never a publication command. Import
 accepts only the expected worker scratch branch. The Manager and Domain
 Lead call the same in-process Repository Service for passing reviews:
 
-1. Lock the PostgreSQL task against new claims. Require the newest fence,
-   attempt number and exact stored completed report. Pre-fence reports
-   remain readable, but cannot authorize new distributed publication.
-2. Freeze the reviewed commit at
-   `refs/codefury/attempts/<sha256(task-id)>/<attempt>-<fence>`.
-   Repeating a pin cannot replace it, even on a retry.
-3. Prepare a merge from exact commit IDs without touching the checkout.
-   One Git ref transaction verifies the scratch and attempt tips and
-   conditionally updates the current branch and `refs/heads/codefury/project`.
-   Ancestor branches `refs/heads/codefury/{manager,domain,epic}/<sha256(id)>`
-   track the last project snapshot integrated for each persisted ancestor.
-   A changed tip rejects the transaction. Conflicts retain the attempt
-   ref for inspection and use the existing reconciliation path.
+1. Lock the task against claims. Require the newest fence, attempt number
+   and exact stored completed report. Insert one durable `merge_queue` ticket
+   per fence (state schema v4), then commit before waiting. Pre-fence
+   reports remain readable but cannot authorize new distributed publication.
+2. A reviewer drains older committed tickets on the same target through
+   its own. A PostgreSQL transaction advisory lock serializes the target
+   (canonical checkout path + branch); a separate connection keeps worker
+   heartbeats free. Use the **same absolute path, database/schema and test
+   configuration** on each coordinator. Set database idle-transaction and
+   lock timeouts high enough for a full gate. No separate daemon or broker.
+3. Recheck the fence, pin the immutable reviewed commit at
+   `refs/codefury/attempts/<sha256(task-id)>/<attempt>-<fence>`, then build
+   a candidate on the current tip. Conflicts follow the existing Domain
+   Lead reconciliation path. A newer fence invalidates an old ticket.
+4. Run the configured test command in a fresh shallow, detached Git checkout
+   of the exact candidate. It has no remote, linked worktree or inherited
+   coordinator credentials. Only exit **0** advances a queued merge, even
+   when the worker accepted pytest's no-tests exit 5. A timeout or failing
+   combination leaves the target unchanged. The existing final aggregate
+   tests are separate. This is host execution for **trusted code**, not a
+   security sandbox: the command can still access the host filesystem.
+5. One Git ref transaction verifies scratch and attempt tips and conditionally
+   updates the current branch, `refs/heads/codefury/project` and ancestor
+   `refs/heads/codefury/{manager,domain,epic}/<sha256(id)>` snapshots.
+   A changed tip rejects the transaction. A create-only receipt under
+   `refs/codefury/published/<sha256(task-id)>/<attempt>-<fence>` records the
+   winning candidate in the same transaction.
 
-This is local publication, not a network push, distributed merge queue or
-pre-merge integration test gate. Do not edit the integration checkout during
-publication. Git refs, index/files and PostgreSQL are separate commits: if
-materialization is interrupted, inspect the checkout and reconcile its index
-with the committed HEAD before replay. SQLite retains single-coordinator
-merge behavior and does not claim distributed fencing.
+Resume the interrupted run or submit another review on the same target to
+drain queued work. Restore the original command and timeout if the gate
+fingerprint changed. A crash before publication can repeat tests, so use
+side-effect-free commands. After Git commits, a replay verifies the receipt
+instead of republishing, even if the worker branch is gone. An interrupted
+checkout can be completed from its exact parent index; conflicting local
+edits require operator inspection. Do not edit the checkout during a run.
+Task status and queue outcome commit together, but PostgreSQL, Git refs and
+working files are **not** a single atomic transaction. A hard kill inside a
+test can leave an unregistered temporary directory for OS cleanup.
 
-Run `python -m pytest -q tests/execution/test_repository_service.py
-tests/graph/test_dag_driver_outbox.py` with `TEST_POSTGRES_DSN` set to a
-disposable test database.
+Publication is local, not a network push. SQLite retains single-coordinator
+behavior. With `TEST_POSTGRES_DSN` set to a disposable test database, run:
+
+```bash
+python -m pytest -q tests/execution/test_repository_service.py \
+  tests/execution/test_integration_gate.py tests/memory/test_postgres_merge_queue.py \
+  tests/graph/test_merge_queue_graph.py tests/graph/test_dag_driver_outbox.py
+```
 
 ## Shared admission (ANC-15)
 

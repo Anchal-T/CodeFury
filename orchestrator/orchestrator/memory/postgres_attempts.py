@@ -166,7 +166,9 @@ class PostgresAttemptStore:
             return True
 
     @contextmanager
-    def publication_guard(self, report: Report, attempt: int) -> Iterator[Task]:
+    def publication_guard(
+        self, report: Report, attempt: int, *, replay: bool = False
+    ) -> Iterator[Task]:
         """Serialize against claim_attempt, including claims of a different attempt.
 
         Look at the newest fence *before* checking state. A completed report
@@ -186,7 +188,10 @@ class PostgresAttemptStore:
             ).fetchone()
             if (
                 not task
-                or task["status"] not in ("review", "done", "failed")
+                or (
+                    task["status"] not in ("review", "done")
+                    and not (replay and task["status"] == "failed")
+                )
                 or not latest
                 or latest["state"] != "completed"
                 or latest["attempt"] != attempt
@@ -195,10 +200,6 @@ class PostgresAttemptStore:
                 or Report.model_validate_json(latest["payload"]) != report
             ):
                 raise AttemptLeaseLostError("stale or unverified publication refused")
-            if task["status"] == "failed":
-                # Reconcile a terminal decision only after verifying this exact
-                # report and fence. Never re-enter Git publication on replay.
-                raise RuntimeError("previous publication failed")
             yield Task.model_validate_json(task["payload"])
 
     def authoritative_report(self, task_id: str) -> Report | None:
