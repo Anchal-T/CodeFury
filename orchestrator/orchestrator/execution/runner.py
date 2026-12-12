@@ -10,6 +10,7 @@ not editing call sites.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,17 @@ if TYPE_CHECKING:
 #: Worker output convention for token attribution: a standalone
 #: 'TOKENS_USED: <n>' line; the last marker wins when retries append output.
 TOKENS_USED_PATTERN = re.compile(r"^TOKENS_USED:\s*(\d+)\s*$", re.MULTILINE)
+
+
+def worker_environment(env: dict[str, str] | None = None) -> dict[str, str] | None:
+    """Do not implicitly pass scoped coordinator grants or DB URLs to children."""
+    if "CODEFURY_CONTEXT_POLICY" not in os.environ:
+        return env
+    excluded = {
+        "CODEFURY_CONTEXT_POLICY", "CODEFURY_DATABASE_URL", "DATABASE_URL", "TEST_POSTGRES_DSN",
+    }
+    source = os.environ if env is None else env
+    return {key: value for key, value in source.items() if key.upper() not in excluded}
 
 
 def tokens_from_output(*outputs: str) -> int:

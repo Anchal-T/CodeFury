@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from threading import Event, Lock
 from uuid import uuid4
 
+from orchestrator import telemetry
 from orchestrator.execution.execution_store import ExecutionStore
 from orchestrator.execution.executor import (
     ExecutionConflictError,
@@ -66,6 +67,7 @@ class ExecutionRegistry:
         self._pool = ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="local-executor"
         )
+        telemetry.capacity(max_workers)
         self._closed = False
         self._records: dict[tuple[str, str, int], _ExecutionRecord] = {}
         self._by_id: dict[str, _ExecutionRecord] = {}
@@ -133,7 +135,7 @@ class ExecutionRegistry:
             self._by_id[handle.execution_id] = record
             self._active_workspaces[workspace_key] = key
             try:
-                record.future = self._pool.submit(self._run_record, record)
+                record.future = telemetry.submit(self._pool, self._run_record, record)
             except RuntimeError:
                 del self._records[key]
                 del self._by_id[handle.execution_id]
@@ -323,7 +325,7 @@ class ExecutionRegistry:
         if stored.state in {"queued", "running", "finalizing"}:
             self._active_workspaces[workspace_key] = existing_key
         if stored.state == "queued":
-            record.future = self._pool.submit(self._run_record, record)
+            record.future = telemetry.submit(self._pool, self._run_record, record)
         return handle
 
     def _restore_durable_state(self) -> None:
@@ -364,7 +366,7 @@ class ExecutionRegistry:
 
         for record in self._records.values():
             if record.state == "queued":
-                record.future = self._pool.submit(self._run_record, record)
+                record.future = telemetry.submit(self._pool, self._run_record, record)
 
     def _durable_workspace_key(self, task_id: str) -> str:
         _repo, branch, path = self._workspace_key(task_id)
@@ -483,7 +485,7 @@ class ExecutionRegistry:
         if stored is None or stored.state != "queued":
             return
         try:
-            record.future = self._pool.submit(self._run_record, record)
+            record.future = telemetry.submit(self._pool, self._run_record, record)
         except RuntimeError as exc:
             raise ExecutionOutcomeUnknownError(
                 record.handle,

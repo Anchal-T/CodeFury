@@ -78,6 +78,8 @@ def make_worker_runner(
     attempts = attempt_registry or WorkerAttemptRegistry()
 
     def _context_for(task: Task) -> str:
+        if getattr(store, "role_context", None) is not None:
+            return ""  # The worker resolves the exact base before reading context.
         if knowledge is None or domains_dir is None or not task.domain:
             return ""
         return knowledge.read_latest(domains_dir / task.domain / "repo_map.md")

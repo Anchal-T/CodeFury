@@ -19,7 +19,7 @@ from typing import Mapping
 
 import psutil
 
-from orchestrator.execution.runner import RunnerResult
+from orchestrator.execution.runner import RunnerResult, worker_environment
 
 PROMPT_PLACEHOLDER = "{prompt}"
 TREE_KILL_GRACE_S = 5.0
@@ -63,7 +63,7 @@ class AgentCliRunner:
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=self.env,
+            env=worker_environment(self.env),
         )
         timed_out = False
         try:

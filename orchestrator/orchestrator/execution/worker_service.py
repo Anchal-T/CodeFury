@@ -12,6 +12,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from orchestrator import telemetry
 from orchestrator.config import load_config
 from orchestrator.execution.base_git_bundle import (
     has_git_commit,
@@ -280,11 +281,13 @@ def create_app(
     @app.post("/executions", status_code=202)
     def submit_execution(
         payload: dict[str, Any],
+        traceparent: str | None = Header(default=None),
         expected_service_id: str | None = Header(
             default=None, alias="X-CodeFury-Service-ID"
         ),
     ) -> dict[str, str]:
-        handle = service.submit(payload, expected_service_id=expected_service_id)
+        with telemetry.span("worker.accept", traceparent=traceparent):
+            handle = service.submit(payload, expected_service_id=expected_service_id)
         try:
             state = executor.status(handle)
         except ExecutionOutcomeUnknownError:
@@ -360,6 +363,7 @@ def main() -> None:
     worktrees = WorktreeManager(repo_root, config_base / config.paths.workspaces)
     runner = build_runner(config.execution)
     execution_store = ExecutionStore(config_base / config.paths.execution_db)
+    telemetry.start("worker")
     try:
         executor = LocalExecutor(
             worktrees=worktrees,
@@ -388,6 +392,7 @@ def main() -> None:
             executor.shutdown()
     finally:
         execution_store.close()
+        telemetry.stop()
 
 
 if __name__ == "__main__":

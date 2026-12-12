@@ -273,7 +273,7 @@ class WorktreeManager:
         if branch != f"refs/heads/{self.branch_name(worker_id)}" or status:
             raise RuntimeError("recovery worktree changed; refusing to overwrite")
         current = self.branch_tip(worker_id)
-        if current == base_sha:
+        if current.lower() == base_sha.lower():
             return False
         # Reimport may change commit timestamps. Nothing else may differ.
         def identity(sha: str) -> str:
@@ -340,7 +340,7 @@ class WorktreeManager:
             [
                 "merge",
                 "--no-ff",
-                self.branch_name(worker_id),
+                expected_sha,
                 "-m",
                 f"merge(worker): {worker_id}",
             ],

@@ -9,7 +9,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Self
 
+from orchestrator import telemetry
 from orchestrator.execution.artifacts import ArtifactStore
+from orchestrator.execution.code_checkpoints import CheckpointSession
 from orchestrator.execution.durable_lifecycle import DurableExecutionLifecycle
 from orchestrator.execution.execution_store import ExecutionStore
 from orchestrator.execution.executor import (
@@ -20,11 +22,10 @@ from orchestrator.execution.executor import (
     ExecutionState,
 )
 from orchestrator.execution.git_bundle import import_execution_bundle
-from orchestrator.execution.kubernetes_runtime import KubernetesRuntime
 from orchestrator.execution.process_runtime import ProcessRuntime
 from orchestrator.execution.registry import ExecutionRegistry
 from orchestrator.execution.runner import Runner, RunnerResult
-from orchestrator.execution.runtime import RuntimeResult, WorkerRuntime
+from orchestrator.execution.runtime import RuntimeResult, SharedArtifactRuntime, WorkerRuntime
 from orchestrator.execution.s3_artifacts import S3Artifacts, StorageUnavailable
 from orchestrator.execution.staged_result import decode_staged
 from orchestrator.execution.tests_runner import TestResult
@@ -64,11 +65,15 @@ class LocalExecutor:
             raise ValueError("worker_timeout_s must be a positive finite number")
         self._durable_lifecycle: DurableExecutionLifecycle | None = None
         self.shared_artifacts = shared_artifacts
+        self._shared_runtime: SharedArtifactRuntime | None = None
         if shared_artifacts is not None:
-            if not isinstance(self.runtime, KubernetesRuntime) or execution_store is None:
-                raise ValueError("S3 artifacts require a durable Kubernetes Worker Service")
-            self.runtime.shared = shared_artifacts
+            if not isinstance(self.runtime, SharedArtifactRuntime) or execution_store is None:
+                raise ValueError("shared artifacts require a durable shared-artifact runtime")
+            self.runtime.configure_artifacts(shared_artifacts)
+            self._shared_runtime = self.runtime
         if execution_store is not None:
+            if shared_artifacts and shared_artifacts.service_id != execution_store.service_id:
+                raise ValueError("S3 namespace must match the durable Worker Service")
             execution_store.bind_repository(self.repo_id, self._repo_root)
             execution_store.bind_artifacts(shared_artifacts.identity if shared_artifacts else None)
             self._durable_lifecycle = DurableExecutionLifecycle(
@@ -98,7 +103,11 @@ class LocalExecutor:
         self.shutdown()
 
     def submit(self, request: ExecutionRequest) -> ExecutionHandle:
-        return self._registry.submit(self._normalize_request(request))
+        request = self._normalize_request(request)
+        lifecycle = self._durable_lifecycle
+        if lifecycle and lifecycle.checkpoints:
+            lifecycle.checkpoints.preflight(request)
+        return self._registry.submit(request)
 
     def status(self, handle: ExecutionHandle) -> ExecutionState:
         return self._registry.status(handle)
@@ -259,29 +268,37 @@ class LocalExecutor:
                 diff_ref = self.worktrees.branch_name(request.task_id)
                 runtime_result = staged
             else:
+                summary = None
+                if allow_reuse and lifecycle and lifecycle.checkpoints:
+                    summary = lifecycle.checkpoints.restore(request)
                 worktree = self.worktrees.create(
                     request.task_id,
                     request.base_sha,
                     allow_reuse=allow_reuse,
                 )
                 diff_ref = self.worktrees.branch_name(request.task_id)
-                if lifecycle is None:
-                    session = self.runtime.prepare(
-                        request, repo_root=self._repo_root, worktree=worktree
-                    )
-                else:
-                    execution_id = handle.execution_id
-                    session = self.runtime.prepare(
-                        request,
-                        repo_root=self._repo_root,
-                        worktree=worktree,
-                        execution_id=execution_id,
-                        service_id=lifecycle.store.service_id,
-                        on_container_created=lambda container_id, name: (
-                            lifecycle.container_created(execution_id, container_id, name)
-                        ),
-                        on_cleanup_failed=lambda: lifecycle.cleanup_failed(execution_id),
-                    )
+                with telemetry.span("worker.prepare", execution_id=handle.execution_id):
+                    if lifecycle is None:
+                        session = self.runtime.prepare(
+                            request, repo_root=self._repo_root, worktree=worktree
+                        )
+                    else:
+                        execution_id = handle.execution_id
+                        session = self.runtime.prepare(
+                            request,
+                            repo_root=self._repo_root,
+                            worktree=worktree,
+                            execution_id=execution_id,
+                            service_id=lifecycle.store.service_id,
+                            on_container_created=lambda container_id, name: (
+                                lifecycle.container_created(execution_id, container_id, name)
+                            ),
+                            on_cleanup_failed=lambda: lifecycle.cleanup_failed(execution_id),
+                        )
+                if summary:
+                    if not isinstance(session, CheckpointSession):
+                        raise RuntimeError("runtime cannot attach a code/task checkpoint")
+                    session.checkpoint_summary = summary
                 runtime_result = self.runtime.run(session, request, runner=self.runner)
             worker = runtime_result.worker
             tests = runtime_result.tests
@@ -310,7 +327,7 @@ class LocalExecutor:
             commit_sha = self.worktrees.branch_tip(request.task_id)
             if (
                 self.shared_artifacts and runtime_result.transfer_sha is None
-                and commit_sha != request.base_sha
+                and commit_sha.lower() != request.base_sha.lower()
             ):
                 raise RuntimeError("worker branch changed without a staged bundle")
             try:
@@ -325,8 +342,8 @@ class LocalExecutor:
         except Exception as exc:
             failure = exc
         finally:
-            if session is not None and self.shared_artifacts:
-                session.temp_dir.cleanup()
+            if session is not None and self._shared_runtime is not None:
+                self._shared_runtime.release_staging(session)
             elif session is not None:
                 cleanup_succeeded = True
                 for teardown in (self.runtime.terminate, self.runtime.cleanup):

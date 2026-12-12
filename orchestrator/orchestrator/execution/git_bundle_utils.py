@@ -21,19 +21,24 @@ def _validate_sha(sha: str, name: str) -> str:
     return sha.lower()
 
 
-def _require_git(args: list[str], *, cwd: Path, action: str) -> str:
-    proc = _run_git(args, cwd=cwd)
+def _require_git(
+    args: list[str], *, cwd: Path, action: str, stdin: str | None = None
+) -> str:
+    proc = _run_git(args, cwd=cwd, stdin=stdin)
     if proc.returncode != 0:
         raise GitBundleError(f"git {action} failed: {proc.stderr.strip()}")
     return proc.stdout
 
 
-def _run_git(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+def _run_git(
+    args: list[str], *, cwd: Path, stdin: str | None = None
+) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             ["git", *args],
             cwd=str(cwd),
             shell=False,
+            input=stdin,
             capture_output=True,
             text=True,
             check=False,

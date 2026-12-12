@@ -177,7 +177,17 @@ def import_git_bundle(
     imported tip after the Manager authorized a retry. Repeating an import of
     the same commit is idempotent.
     """
+    if (
+        not branch.startswith(("orchestrator/worker-", "orchestrator/eval-"))
+        or branch.count("/") != 1
+    ):
+        raise GitBundleError("bundle destination must be an isolated worker branch")
+    expected_sha = _validate_sha(expected_sha, "expected_sha")
+    base_sha = _validate_sha(base_sha, "base_sha")
     ref = f"refs/heads/{branch}"
+    _require_git(["check-ref-format", ref], cwd=repo_root, action="validate worker ref")
+    if _run_git(["symbolic-ref", "-q", ref], cwd=repo_root).returncode == 0:
+        raise GitBundleError("worker ref must not be symbolic")
     temp_ref = f"refs/orchestrator/incoming/{uuid4().hex}"
 
     if bundle is None:
@@ -243,7 +253,7 @@ def _set_reviewed_ref(
                 f"ref {ref} already exists at {current_sha}; refusing to replace it"
             )
         _require_git(
-            ["update-ref", ref, expected_sha, current_sha],
+            ["update-ref", "--no-deref", ref, expected_sha, current_sha],
             cwd=repo_root,
             action="update reviewed worker ref",
         )
@@ -253,5 +263,6 @@ def _set_reviewed_ref(
             f"previous worker ref {ref} is missing at expected SHA {previous_sha}"
         )
     _require_git(
-        ["update-ref", ref, expected_sha], cwd=repo_root, action="create worker ref"
+        ["update-ref", "--no-deref", ref, expected_sha, "0" * len(expected_sha)],
+        cwd=repo_root, action="create worker ref"
     )

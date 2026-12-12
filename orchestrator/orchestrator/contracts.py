@@ -34,6 +34,8 @@ class Report(BaseModel):
     summary: str
     diff_ref: str | None = None
     commit_sha: str | None = None
+    # Set only by the coordinator, never supplied by a worker response.
+    fencing_token: int | None = None
     tests_passed: bool
     tokens_used: int
     blockers: list[str] = Field(default_factory=list)

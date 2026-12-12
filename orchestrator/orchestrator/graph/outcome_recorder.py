@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from orchestrator.contracts import Report, Task
+from orchestrator.execution.integration_gate import IntegrationGate
 from orchestrator.execution.tests_runner import run_tests
 from orchestrator.memory.knowledge_docs import KnowledgeDocs
 from orchestrator.memory.store import StateStore
@@ -29,14 +30,6 @@ INTEGRATION_FAILED_BLOCKER = "integration tests failed after merge"
 
 #: Cap on integration output kept in the Report summary.
 _SUMMARY_TAIL_CHARS = 500
-
-
-@dataclass
-class IntegrationGate:
-    """Post-merge test run configuration (repo root + command)."""
-
-    repo_root: Path
-    test_command: list[str]
 
 
 @dataclass

@@ -137,6 +137,8 @@ def auto_memory(store) -> "VectorMemory | None":
     """
     import os
 
+    if getattr(store, "role_context", None) is not None:
+        return None  # Never mix global history with scoped evidence.
     if os.environ.get(_SEMANTIC_ENV_VAR) == "0":
         return None
     try:
