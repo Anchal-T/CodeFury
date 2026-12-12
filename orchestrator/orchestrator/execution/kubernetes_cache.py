@@ -8,7 +8,6 @@ import hmac
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import uuid4
 
 from orchestrator.config_models import KubernetesRuntimeConfig
 from orchestrator.execution.executor import ExecutionRequest
@@ -182,21 +181,13 @@ class NodeCacheStager:
             if discovered is None:
                 return
             key = repo_cache_key(request.repo_id)
-            tmp_remote = f"/cache/.tmp/{uuid4().hex}.bundle"
-            self._client.cp_to_pod(
-                discovered.pod_name, bundle_path, tmp_remote, timeout_s=300
-            )
             result = self._client.exec(
                 discovered.pod_name,
                 [
-                    "python",
-                    CACHE_SERVER_SCRIPT,
-                    "publish",
-                    tmp_remote,
-                    key,
-                    request.base_sha,
-                    digest,
+                    "python", CACHE_SERVER_SCRIPT, "publish",
+                    str(bundle_path.stat().st_size), key, request.base_sha, digest,
                 ],
+                input_file=bundle_path,
                 timeout_s=300,
             )
             if result.returncode != 0:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from orchestrator import telemetry
@@ -19,6 +20,7 @@ from orchestrator.execution.attempt_heartbeat import (
     AttemptLeaseLostError,
 )
 from orchestrator.execution.executor import (
+    ContextRevisionProvider,
     ExecutionOutcomeUnknownError,
     ExecutionRequest,
     ExecutionResult,
@@ -308,8 +310,9 @@ def _run_pipeline_body(
                 )
             return report
 
-        prompt = build_worker_prompt(task, knowledge_context, feedback)
         resolved_base_sha = base_sha if base_sha is not None else base_sha_provider()
+        shared = getattr(store, "role_context", None)
+        prompt = build_worker_prompt(task, knowledge_context if shared is None else "", feedback)
         request = ExecutionRequest(
             repo_id=repo_id,
             task_id=task.id,
@@ -321,6 +324,13 @@ def _run_pipeline_body(
             test_timeout_s=tests_timeout,
             commit_message=f"worker({task.id}): {task.goal}",
         )
+        if shared is not None:
+            revision = (
+                executor.context_revision(request)
+                if isinstance(executor, ContextRevisionProvider) else resolved_base_sha
+            )
+            context = shared.render("worker", task, repo_id, revision, attempt=attempt)
+            request = replace(request, prompt=context + prompt)
         with telemetry.span("dispatch", task_id=task.id, attempt=attempt):
             handle = executor.submit(request)
         with telemetry.span(
@@ -341,6 +351,7 @@ def _run_pipeline_body(
             summary=_summarize(result),
             diff_ref=result.diff_ref,
             commit_sha=result.commit_sha,
+            fencing_token=getattr(attempt_lease, "fencing_token", None),
             tests_passed=result.state == "succeeded",
             tokens_used=tokens_used,
             blockers=blockers,
@@ -364,7 +375,11 @@ def _run_pipeline_body(
                 "task-end logging",
                 lambda: runlog.event("task_end", task_id=task.id, status=task.status),
             )
-        if memory is not None and report.summary.strip():
+        if shared is not None:
+            best_effort_side_effect(
+                task.id, "report provenance", lambda: shared.observe(task, repo_id, report)
+            )
+        elif memory is not None and report.summary.strip():
             best_effort_side_effect(
                 task.id,
                 "report indexing",

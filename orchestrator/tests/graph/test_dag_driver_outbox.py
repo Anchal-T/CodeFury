@@ -24,6 +24,7 @@ from orchestrator.execution.executor import (
     ExecutionRequest,
     ExecutionResult,
 )
+from orchestrator.execution.integration_gate import IntegrationGate
 from orchestrator.execution.local_executor import LocalExecutor
 from orchestrator.execution.node_registry import WorkerNodeStatus
 from orchestrator.execution.postgres_assignment_store import PostgresAssignmentStore
@@ -202,6 +203,7 @@ def test_dependency_ready_tasks_dispatch_through_outbox_and_merge(
         retry_policy=RetryPolicy(max_worker_retries=2),
         base_sha_provider=worktrees.head_sha,
         review_resolver=distributed.resolve_review,
+        integration=IntegrationGate(repo, [python_bin, "-c", "pass"]),
     )
     try:
         result = asyncio.run(driver.run())

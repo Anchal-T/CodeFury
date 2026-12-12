@@ -85,6 +85,21 @@ _MIGRATIONS = (
     ) AS dep(value)
     ON CONFLICT (task_id, depends_on_id) DO NOTHING;
     """,
+    """
+    CREATE TABLE merge_queue (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        target TEXT NOT NULL,
+        fencing_token BIGINT UNIQUE NOT NULL
+            REFERENCES task_attempts(fencing_token) ON DELETE CASCADE,
+        gate_digest TEXT NOT NULL,
+        outcome TEXT NOT NULL DEFAULT 'queued'
+            CHECK (outcome IN ('queued','merged','rejected','conflict','stale')),
+        error TEXT,
+        conflicts TEXT[]
+    );
+    CREATE INDEX merge_queue_pending ON merge_queue(target, id)
+        WHERE outcome='queued';
+    """,
 )
 
 

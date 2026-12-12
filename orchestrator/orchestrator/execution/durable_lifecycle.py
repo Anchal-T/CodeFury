@@ -8,6 +8,7 @@ from dataclasses import replace
 
 from orchestrator import telemetry
 from orchestrator.execution.artifacts import ArtifactError, ArtifactStore
+from orchestrator.execution.code_checkpoints import CodeCheckpoints
 from orchestrator.execution.execution_store import ExecutionStore, StoredExecution
 from orchestrator.execution.executor import ExecutionRequest, ExecutionResult
 from orchestrator.execution.git_bundle import (
@@ -15,7 +16,7 @@ from orchestrator.execution.git_bundle import (
     create_git_bundle,
     verify_execution_bundle,
 )
-from orchestrator.execution.runtime import RuntimeReconciliation, WorkerRuntime
+from orchestrator.execution.runtime import RuntimeReconciliation, SharedArtifactRuntime, WorkerRuntime
 from orchestrator.execution.s3_artifacts import S3Artifacts
 from orchestrator.execution.worktree_manager import WorktreeManager
 
@@ -35,6 +36,10 @@ class DurableExecutionLifecycle:
         self.artifacts = artifacts
         self.runtime = runtime
         self.worktrees = worktrees
+        self.checkpoints = (
+            CodeCheckpoints(store, artifacts, worktrees)
+            if isinstance(artifacts, S3Artifacts) else None
+        )
 
     def recover(
         self, resume: Callable[[ExecutionRequest, str], ExecutionResult] | None = None
@@ -97,9 +102,12 @@ class DurableExecutionLifecycle:
             path = self.artifacts.publish(result, bundle)
         stored_result, stored_bundle = self.artifacts.read(result.execution_id)
         self._validate_pair(request, result, stored_result, stored_bundle)
+        if self.checkpoints:
+            self.checkpoints.publish(request, result, stored_bundle)
         self.store.complete(result.execution_id, result, path)
         if shared:
             try:
+                assert isinstance(self.runtime, SharedArtifactRuntime)
                 self.runtime.cleanup_published(self.store.get(result.execution_id), self.store.service_id)
             except (OSError, RuntimeError):
                 logger.exception("Job cleanup deferred until Worker Service restart")
@@ -116,6 +124,8 @@ class DurableExecutionLifecycle:
             self.artifacts.publish(record.result, self._bundle(record.request, record.result))
         result, bundle = self.artifacts.read(eid)
         self._validate_pair(record.request, record.result, result, bundle)
+        if self.checkpoints:
+            self.checkpoints.publish(record.request, result, bundle)
         self.store.complete(eid, result, self.artifacts.pointer(eid))
 
     def _bundle(self, request: ExecutionRequest, result: ExecutionResult) -> bytes | None:
