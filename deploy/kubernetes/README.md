@@ -221,8 +221,8 @@ to a Pod in another namespace). The attempt must fail/time out. Under
 kindnet it will succeed — that proves the policy is stored but unenforced.
 The gated probe tests in `tests/execution/test_kubernetes_security_e2e.py`
 run exactly these checks under `CODEFURY_K8S_CNI_ENFORCED=1` once Cilium or
-Calico is installed; worker Pods get no egress exception for artifact
-storage (controller-only, see `codefury-controller-egress-artifacts`).
+Calico is installed; worker Pods get no artifact-storage egress exception
+at all — object storage is the controller's path, never the worker Pods'.
 
 ### Optional gVisor sandbox (ANC-24)
 

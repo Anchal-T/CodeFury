@@ -165,16 +165,10 @@ def test_networkpolicies_deny_by_default_with_narrow_exceptions() -> None:
     }
     assert rules[0]["ports"] == [{"protocol": "TCP", "port": 8080}]
 
-    # Artifact storage egress exists only for controller-labelled Pods.
-    artifact = [
-        policy
-        for policy in policies
-        if policy["metadata"]["name"] == "codefury-controller-egress-artifacts"
-    ]
-    assert artifact
-    assert artifact[0]["spec"]["podSelector"]["matchLabels"] == {
-        "app": "codefury-controller"
-    }
+    # No artifact-storage egress exception exists for any Pod selector:
+    # object storage is the controller's path, never the worker Pods'.
+    policy_names = {policy["metadata"]["name"] for policy in policies}
+    assert "codefury-controller-egress-artifacts" not in policy_names
 
 
 def test_gvisor_runtimeclass_manifest() -> None:

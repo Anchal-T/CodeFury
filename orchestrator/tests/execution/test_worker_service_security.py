@@ -58,11 +58,13 @@ def secured_client(repo: Path):
         yield client, runner
 
 
-def test_health_is_public_but_everything_else_requires_auth(
+def test_health_requires_read_scope_when_auth_enabled(
     secured_client,
 ) -> None:
     client, _runner = secured_client
-    assert client.get("/health").status_code == 200
+    assert client.get("/health").status_code == 401
+    assert client.get("/health", headers=_bearer(READ_TOKEN)).status_code == 200
+    assert client.get("/health", headers=_bearer(FULL_TOKEN)).status_code == 200
     service_headers = {"X-CodeFury-Service-ID": "secured-service"}
 
     probes = [
@@ -99,7 +101,6 @@ def test_read_token_cannot_execute_or_review(secured_client) -> None:
         **_bearer(READ_TOKEN),
         "X-CodeFury-Service-ID": "secured-service",
     }
-    # Read scope passes authentication (404 = unknown execution, not 401/403).
     assert client.get("/executions/nope", headers=headers).status_code == 404
     assert client.get(f"/bases/{SHA}", headers=headers).status_code == 200
 
@@ -125,10 +126,8 @@ def test_full_token_passes_auth_and_keeps_identity_fencing(secured_client) -> No
         **_bearer(FULL_TOKEN),
         "X-CodeFury-Service-ID": "secured-service",
     }
-    # Authenticated but unidentified submissions still hit the identity fence.
     response = client.post("/executions", headers=_bearer(FULL_TOKEN), json={})
     assert response.status_code == 409
-    # Authenticated review of an unknown task reaches the executor (404).
     response = client.post(
         "/reviews",
         headers=headers,
@@ -166,13 +165,11 @@ def test_authenticated_remote_flow_executes_and_reviews(secured_client, repo: Pa
         if time.monotonic() > deadline:
             pytest.fail("execution did not finish")
         time.sleep(0.05)
-    # The read token may inspect the result once the execution finished.
     assert result.json()["state"] in {"succeeded", "failed"}
     bundle = client.get(
         f"/executions/{execution_id}/bundle", headers=read_headers
     )
     assert bundle.status_code in {200, 204}
-    # ...but may not cancel or review it.
     assert (
         client.post(
             f"/executions/{execution_id}/cancel", headers=read_headers

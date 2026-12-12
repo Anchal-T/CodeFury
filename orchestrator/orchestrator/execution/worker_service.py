@@ -14,6 +14,7 @@ from pydantic import BaseModel
 
 from orchestrator import telemetry
 from orchestrator.config import load_config
+from orchestrator.config_models import is_loopback_host
 from orchestrator.execution.base_git_bundle import (
     has_git_commit,
     import_base_git_bundle,
@@ -29,6 +30,12 @@ from orchestrator.execution.executor import (
 from orchestrator.execution.git_bundle import GitBundleError, create_git_bundle
 from orchestrator.execution.local_executor import LocalExecutor
 from orchestrator.execution.redaction import redact_secrets
+from orchestrator.execution.request_limits import (
+    DEFAULT_MAX_BUNDLE_BYTES,
+    DEFAULT_MAX_REQUEST_BYTES,
+    RequestSizeLimitMiddleware,
+    RequestTooLargeError,
+)
 from orchestrator.execution.runner import build_runner
 from orchestrator.execution.runtime_factory import build_runtime
 from orchestrator.execution.s3_artifacts import S3Artifacts
@@ -42,65 +49,8 @@ from orchestrator.execution.service_auth import (
     SCOPE_REVIEW,
     ServiceAuthenticator,
     ServiceAuthError,
-    is_loopback_host,
 )
 from orchestrator.execution.worktree_manager import WorktreeManager, find_repo_root
-
-DEFAULT_MAX_REQUEST_BYTES = 16 * 1024 * 1024
-DEFAULT_MAX_BUNDLE_BYTES = 256 * 1024 * 1024
-
-
-class RequestTooLargeError(Exception):
-    """Raised while streaming a body past the configured size limit."""
-
-
-class _RequestSizeLimitMiddleware:
-    """Reject oversized request bodies with 413 before endpoint handlers run."""
-
-    def __init__(self, app: Any, *, max_request_bytes: int, max_bundle_bytes: int) -> None:
-        self.app = app
-        self.max_request_bytes = max_request_bytes
-        self.max_bundle_bytes = max_bundle_bytes
-
-    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        path = scope.get("path", "")
-        limit = (
-            self.max_bundle_bytes
-            if scope.get("method") == "PUT" and path.startswith("/bases/")
-            else self.max_request_bytes
-        )
-        for name, value in scope.get("headers", []):
-            if name.lower() == b"content-length":
-                try:
-                    declared = int(value)
-                except ValueError:
-                    declared = 0
-                if declared > limit:
-                    response = JSONResponse(
-                        status_code=413,
-                        content={
-                            "detail": f"request body exceeds the limit of {limit} bytes"
-                        },
-                    )
-                    await response(scope, receive, send)
-                    return
-                break
-
-        seen = 0
-
-        async def counting_receive() -> dict[str, Any]:
-            nonlocal seen
-            message = await receive()
-            if message["type"] == "http.request":
-                seen += len(message.get("body", b""))
-                if seen > limit:
-                    raise RequestTooLargeError(limit)
-            return message
-
-        await self.app(scope, counting_receive, send)
 
 
 class ReviewRequest(BaseModel):
@@ -319,7 +269,7 @@ def create_app(
     app = FastAPI(title="CodeFury Worker Service", version="0.1.0")
     app.state.worker_service = service
     app.add_middleware(
-        _RequestSizeLimitMiddleware,
+        RequestSizeLimitMiddleware,
         max_request_bytes=max_request_bytes,
         max_bundle_bytes=max_bundle_bytes,
     )
@@ -355,7 +305,8 @@ def create_app(
             ) from exc
 
     @app.get("/health")
-    def health() -> dict[str, Any]:
+    def health(request: Request) -> dict[str, Any]:
+        authorize(request, SCOPE_READ)
         return {
             "status": "ok",
             "service_id": service.service_id,

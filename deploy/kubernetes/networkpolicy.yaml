@@ -91,26 +91,3 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
----
-# Artifact storage (ANC-24): only the controller talks to object storage;
-# worker Pods never get an egress exception for it. This policy applies only
-# when the controller runs in-cluster with the app=codefury-controller label
-# (out-of-cluster controllers are governed by their host firewall instead).
-# Adapt the destination port to the artifact endpoint actually in use.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: codefury-controller-egress-artifacts
-  namespace: codefury-workers
-  labels:
-    app.kubernetes.io/part-of: codefury
-spec:
-  podSelector:
-    matchLabels:
-      app: codefury-controller
-  policyTypes:
-    - Egress
-  egress:
-    - ports:
-        - protocol: TCP
-          port: 443

@@ -11,13 +11,15 @@ identity system, no per-tenant isolation, and no certificate automation.
 
 The Worker Service (`orchestrator/execution/worker_service.py`) keeps its
 existing `X-CodeFury-Service-ID` fencing checks and adds scoped bearer
-authentication on every endpoint except the unauthenticated `GET /health`
-(discovery metadata only; it carries no secrets):
+authentication on every endpoint, `GET /health` included (it discloses
+service identity and capacity, so it is not public when authentication is
+enabled; in loopback development mode with no tokens configured it stays
+open):
 
 | Scope | Endpoints |
 |---|---|
 | `execute` | `POST /executions`, `PUT /bases/{sha}`, `POST /executions/{id}/cancel` |
-| `read` | `GET /bases/{sha}`, `GET /executions/{id}`, `.../result`, `.../bundle` |
+| `read` | `GET /health`, `GET /bases/{sha}`, `GET /executions/{id}`, `.../result`, `.../bundle` |
 | `review` | `POST /reviews` |
 
 Tokens come from the environment, never from config files:
@@ -31,10 +33,14 @@ invalid credentials get `401`; a valid token without the needed scope gets
 `403`. The tokens are also scrubbed from worker/test subprocess
 environments (`worker_environment()` in `execution/runner.py`, alongside
 the context-policy grants and database URLs it already withheld), so task
-code executing on a worker host cannot simply inherit them. Injecting a
-pre-built `httpx.Client` into `RemoteExecutor`/`NodeRegistry` bypasses
-their TLS settings by design (test harnesses); production wiring never
-injects one. With no tokens configured the service runs in loopback development
+code executing on a worker host cannot simply inherit them — including
+per-endpoint `token_env` names configured in YAML, which
+`WorkerEndpointCredentials.env_names_to_scrub()` supplies to the runner.
+Graph-layer `run_tests` callers currently scrub only the default names;
+that residual is tracked as follow-up. Pre-built `httpx.Client` injection
+into `RemoteExecutor`/`NodeRegistry` is refused for non-loopback endpoints,
+so TLS/token handling stays with the credentials type; loopback test
+harnesses may still inject. With no tokens configured the service runs in loopback development
 mode (identity fencing only), and `main()` refuses to start such a service
 on a non-loopback host. Request bodies are capped (`--max-request-bytes`,
 default 16 MiB; `--max-bundle-bytes` for base uploads, default 256 MiB)
@@ -121,8 +127,10 @@ non-root, capability-free, and on `emptyDir` volumes only. ANC-24 adds:
 
 - **NetworkPolicy enforcement needs an enforcing CNI.** `networkpolicy.yaml`
   is deny-by-default with narrow exceptions (DNS to `kube-system`, worker→
-  Git-cache on 8080, and — for an in-cluster controller only — HTTPS egress
-  to artifact storage). Kind's default `kindnet` CNI *stores* these policies
+  Git-cache on 8080). There is deliberately no artifact-storage egress
+  exception: object storage is reached by the controller (out-of-cluster or
+  under its own separate policies), never by worker Pods. Kind's default
+  `kindnet` CNI *stores* these policies
   but does not enforce them. Install Cilium or Calico before claiming
   isolation, then verify with probes (the gated e2e test does exactly this
   under `CODEFURY_K8S_CNI_ENFORCED=1`): DNS resolves, while the Kubernetes
