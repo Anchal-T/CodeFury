@@ -8,6 +8,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `README.md` — git branching & commit guide (main/dev/feature workflow).
 - `REPO_MAP.md` — this file: one line per file in the repo.
 - `docs/adr/0002-executor-boundary.md` — proposed Executor contract, current call sites, and baseline for ANC-5.
+- `docs/repository-index.md` — pinned repository index CLI, scope, limits, retrieval benchmark and alternative parser/storage checks.
 - `orchestrator-build-plan.md` — architecture & phased build plan (untracked, local-only).
 - `orchestrator/.env.example` — template for env-supplied secrets (Z_AI_API_KEY); no .env loader exists in the package.
 - `orchestrator/.gitignore` — ignores Python caches, .venv, .env, and ephemeral workspaces/data/logs.
@@ -20,6 +21,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/requirements.txt` — core/dev dependencies plus FastAPI, HTTPX, Uvicorn, psycopg, and PostgreSQL LangGraph checkpoint support.
 - `orchestrator/scripts/fake_worker.py` — fake worker command for demos/manual testing: failure, fail-until-feedback (Phase 10 loop proof), sleep, target/content, role modes, TOKENS_USED reporting, reconciler self-labeling from '-reconcile-' prompt ids, {prompt}-placeholder flag parsing (dev utility, not imported by the package).
 - `orchestrator/scripts/token_report.py` — per-level token burn report from a run database (Phase 8 budget tuning; dev utility).
+- `orchestrator/scripts/benchmark_repo_index.py` — disposable Git/PostgreSQL refresh, stale-context and ranked-retrieval benchmark on CodeFury sources.
 - `orchestrator/orchestrator/__init__.py` — package marker + version.
 - `orchestrator/orchestrator/asyncio_runtime.py` — portable coroutine runner that selects Windows' selector loop for async Psycopg while preserving threaded worker subprocesses.
 - `orchestrator/orchestrator/cli_eval.py` — Phase 12 eval CLI: replays level-0 tasks through one invocation-scoped LocalExecutor in namespaced eval worktrees, prints the old-vs-new comparison, optional JSON --out.
@@ -27,8 +29,10 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/orchestrator/eval/source.py` — read-only (SQLite mode=ro) snapshot of a past run: level-0 tasks + latest reports; task selection with id/limit filters.
 - `orchestrator/orchestrator/eval/replay.py` — EvalRunner: re-dispatches tasks through the Executor-backed pipeline into namespaced worktrees; no merging; releases review reservations and removes only the worktrees it created (an unowned leftover is kept and surfaced as a blocker); per-task ReplayResult.
 - `orchestrator/orchestrator/eval/compare.py` — old-vs-new comparison: per-task pass/token table, aggregate pass rates and token burn, console render + JSON export.
-- `orchestrator/orchestrator/main.py` — CLI entrypoint (run/manage/lead/status/logs/recall/reindex/eval); builds the configured SQLite or PostgreSQL state store and local, remote, or distributed Executor.
+- `orchestrator/orchestrator/main.py` — CLI entrypoint (run/manage/lead/status/logs/recall/reindex/repo-index/eval); builds the configured SQLite or PostgreSQL state store and local, remote, or distributed Executor.
 - `orchestrator/orchestrator/cli_status.py` — read-only CLI helpers: task-tree renderer (orphan-safe, token display) and JSONL tailing (newest-run pick, last-N print, partial-line-safe follow loop).
+- `orchestrator/orchestrator/cli_index.py` — PostgreSQL repo-index CLI for exact-commit builds, queries and reference lookups.
+- `orchestrator/tests/test_cli_index.py` — repo-index CLI argument checks and end-to-end Git/PostgreSQL subprocess exercise.
 - `orchestrator/tests/test_cli_status.py` — tree rendering, newest-file selection, tail printing, follow-loop partial-line holdback tests.
 - `orchestrator/orchestrator/cli_epic.py` — Phase 4 epic CLI commands (start/approve): epic planning, duplicate-id rejection, configured state store, approved-leads resume, pending_approval gate.
 - `orchestrator/orchestrator/__main__.py` — enables `python -m orchestrator`.
@@ -210,6 +214,12 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/memory/test_postgres_checkpointer.py` — opt-in real-PostgreSQL checkpoint persistence and concurrent migration serialization tests.
 - `orchestrator/orchestrator/memory/vector.py` — Tier-3 semantic memory (Phase 7): VectorMemory upsert/search over SQLite BLOB embeddings, numpy cosine ranking, lazy fastembed embedder, auto_memory detection with ORCHESTRATOR_SEMANTIC kill-switch, recall_context planning seam.
 - `orchestrator/tests/memory/test_vector.py` — vector tests: blob codec, zero-norm-safe cosine, ranking/top-k/dim filter, lazy model load, seam helpers; real-model search behind the slow marker.
+- `orchestrator/orchestrator/memory/index_source.py` — bounded Git object reads and Python AST / Markdown extraction for cacheable documents.
+- `orchestrator/orchestrator/memory/index_search.py` — lexical and optional local vector ranking with a separate exact reference filter.
+- `orchestrator/orchestrator/memory/repository_index.py` — tenant- and repository-scoped immutable PostgreSQL Git snapshots and blob reuse.
+- `orchestrator/tests/memory/test_index_source.py` — committed-source isolation, replacement refs, bounded extraction and parser fallback tests.
+- `orchestrator/tests/memory/test_index_search.py` — deterministic lexical, reference and vector retrieval tests.
+- `orchestrator/tests/memory/test_repository_index.py` — PostgreSQL index concurrency, scope isolation, stale rejection, reuse and rollback tests.
 - `orchestrator/orchestrator/memory/knowledge_docs.py` — Tier-1 markdown knowledge docs: read_latest + append-only UTC-timestamped sections + parse_sections for Tier-3 indexing.
 - `orchestrator/tests/memory/test_knowledge_docs.py` — knowledge docs tests: missing-file reads, timestamped appends, history preservation.
 - `orchestrator/orchestrator/governance/__init__.py` — package marker for governance.
