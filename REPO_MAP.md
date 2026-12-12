@@ -159,6 +159,7 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/execution/test_kubernetes_client.py` — kubectl client unit tests over an in-memory fake: argv shapes, 404 handling, UID-verified deletes, exec stdin, timeouts.
 - `orchestrator/tests/execution/test_kubernetes_job.py` — deterministic naming, Job manifest correctness, quantity canonicalization, and ensure/reuse/ownership-conflict/drift tests over an in-memory store.
 - `orchestrator/tests/execution/test_kubernetes_runtime.py` — KubernetesRuntime unit tests over fakes: prepare callback and in-pod unpack, supervisor run/timeout, result collection/validation, verified cleanup, reconcile/fencing, factory compatibility.
+- `orchestrator/tests/execution/test_staged_result.py` — validate staged output, runtime adapters and immutable publication without a server.
 - `orchestrator/tests/execution/test_s3_artifacts.py` — loopback S3/Worker Service integration with Git clones, Pod loss, crash recovery, duplicate publication and cleanup fencing.
 - `orchestrator/tests/execution/test_kubernetes_config.py` — kubernetes configuration loading/validation tests (explicit context/namespace, quantity and request-vs-limit checks; storage_class accepted but unused).
 - `orchestrator/tests/execution/kubernetes_test_support.py` — in-memory kubectl fake shared by the Kubernetes unit suites (Job→Pod cascade, scripted exec/cp, result/bundle materialization).
