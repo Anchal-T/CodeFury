@@ -74,6 +74,45 @@ Worker Service HTTP and Moto S3. The Kubernetes API and Pod loss are
 simulated. It does not prove cloud IAM, CNI enforcement, a physical
 two-host deployment or a particular S3 vendor's conditional semantics.
 
+### Blocked work: code/task restart (ANC-19)
+
+With Kubernetes and shared S3 artifacts enabled, a worker that returns
+`BLOCKED.md` and a verified code revision also gets
+`codefury/v1/<service_id>/<execution_id>/checkpoint.json`. This immutable
+record binds the service, repository and request hashes, task, attempt, base
+and saved commit to the existing checksummed `result.bundle`. The bundle
+is incremental: retain the original trusted base and its history. An
+unchanged revision needs no bundle. The summary records progress, test
+status and the blocker marker, not raw logs, credentials or an agent prompt.
+
+1. The Worker Service verifies the result, writes and reads back the
+   checkpoint, then commits the SQLite result and releases the Job. A lost
+   checkpoint acknowledgement is recovered on startup without rerunning
+   the worker. No Pod is kept alive to wait for the next attempt.
+2. The Manager's regular retry limit and review decision still apply.
+   For a retry through this Worker Service, the distributed executor pins
+   the saved SHA automatically. Direct clients must authorize the retry
+   through review and use the same repository and task, the next attempt
+   number and that exact SHA. The checkpoint is not permission to run.
+3. Before admission and again on execution (including queued recovery),
+   the controller verifies ownership and the immutable artifacts. It
+   imports the bundle before staging the revision on a fresh Job. The
+   worker gets the summary alongside its new prompt, not S3 credentials.
+   Missing or mismatched checkpoints, including blocked results from older
+   versions without this record, fail closed instead of silently using HEAD.
+
+This is **code/task restart**, not exact session continuation. The CLI
+harness does not restore a transcript, process memory, uncommitted files,
+or tool state. The same durable Worker Service can place a new Job on
+another eligible node. This does not transfer review authority to a new
+Worker Service, watch dependencies, or change when the Manager retries.
+
+Run `python -m pytest -q tests/execution/test_code_checkpoints.py` with the
+test dependencies above. The tests use loopback HTTP, Moto S3, real Git,
+the shipped unpack script and supervisor with a deterministic command.
+Each simulated Pod gets a fresh directory. No live scheduler, node placement,
+cloud permissions or external agent session is tested.
+
 ## Shared orchestrator state
 
 The coordinator defaults to SQLite for local runs. To share task, report,
@@ -97,30 +136,96 @@ The Worker Service returns a bundle, never a publication command. Import
 accepts only the expected worker scratch branch. The Manager and Domain
 Lead call the same in-process Repository Service for passing reviews:
 
-1. Lock the PostgreSQL task against new claims. Require the newest fence,
-   attempt number and exact stored completed report. Pre-fence reports
-   remain readable, but cannot authorize new distributed publication.
-2. Freeze the reviewed commit at
-   `refs/codefury/attempts/<sha256(task-id)>/<attempt>-<fence>`.
-   Repeating a pin cannot replace it, even on a retry.
-3. Prepare a merge from exact commit IDs without touching the checkout.
-   One Git ref transaction verifies the scratch and attempt tips and
-   conditionally updates the current branch and `refs/heads/codefury/project`.
-   Ancestor branches `refs/heads/codefury/{manager,domain,epic}/<sha256(id)>`
-   track the last project snapshot integrated for each persisted ancestor.
-   A changed tip rejects the transaction. Conflicts retain the attempt
-   ref for inspection and use the existing reconciliation path.
+1. Lock the task against claims. Require the newest fence, attempt number
+   and exact stored completed report. Insert one durable `merge_queue` ticket
+   per fence (state schema v4), then commit before waiting. Pre-fence
+   reports remain readable but cannot authorize new distributed publication.
+2. A reviewer drains older committed tickets on the same target through
+   its own. A PostgreSQL transaction advisory lock serializes the target
+   (canonical checkout path + branch); a separate connection keeps worker
+   heartbeats free. Use the **same absolute path, database/schema and test
+   configuration** on each coordinator. Set database idle-transaction and
+   lock timeouts high enough for a full gate. No separate daemon or broker.
+3. Recheck the fence, pin the immutable reviewed commit at
+   `refs/codefury/attempts/<sha256(task-id)>/<attempt>-<fence>`, then build
+   a candidate on the current tip. Conflicts follow the existing Domain
+   Lead reconciliation path. A newer fence invalidates an old ticket.
+4. Run the configured test command in a fresh shallow, detached Git checkout
+   of the exact candidate. It has no remote, linked worktree or inherited
+   coordinator credentials. Only exit **0** advances a queued merge, even
+   when the worker accepted pytest's no-tests exit 5. A timeout or failing
+   combination leaves the target unchanged. The existing final aggregate
+   tests are separate. This is host execution for **trusted code**, not a
+   security sandbox: the command can still access the host filesystem.
+5. One Git ref transaction verifies scratch and attempt tips and conditionally
+   updates the current branch, `refs/heads/codefury/project` and ancestor
+   `refs/heads/codefury/{manager,domain,epic}/<sha256(id)>` snapshots.
+   A changed tip rejects the transaction. A create-only receipt under
+   `refs/codefury/published/<sha256(task-id)>/<attempt>-<fence>` records the
+   winning candidate in the same transaction.
 
-This is local publication, not a network push, distributed merge queue or
-pre-merge integration test gate. Do not edit the integration checkout during
-publication. Git refs, index/files and PostgreSQL are separate commits: if
-materialization is interrupted, inspect the checkout and reconcile its index
-with the committed HEAD before replay. SQLite retains single-coordinator
-merge behavior and does not claim distributed fencing.
+Resume the interrupted run or submit another review on the same target to
+drain queued work. Restore the original command and timeout if the gate
+fingerprint changed. A crash before publication can repeat tests, so use
+side-effect-free commands. After Git commits, a replay verifies the receipt
+instead of republishing, even if the worker branch is gone. An interrupted
+checkout can be completed from its exact parent index; conflicting local
+edits require operator inspection. Do not edit the checkout during a run.
+Task status and queue outcome commit together, but PostgreSQL, Git refs and
+working files are **not** a single atomic transaction. A hard kill inside a
+test can leave an unregistered temporary directory for OS cleanup.
 
-Run `python -m pytest -q tests/execution/test_repository_service.py
-tests/graph/test_dag_driver_outbox.py` with `TEST_POSTGRES_DSN` set to a
-disposable test database.
+Publication is local, not a network push. SQLite retains single-coordinator
+behavior. With `TEST_POSTGRES_DSN` set to a disposable test database, run:
+
+```bash
+python -m pytest -q tests/execution/test_repository_service.py \
+  tests/execution/test_integration_gate.py tests/memory/test_postgres_merge_queue.py \
+  tests/graph/test_merge_queue_graph.py tests/graph/test_dag_driver_outbox.py
+```
+
+## Shared admission (ANC-15)
+
+For a PostgreSQL **distributed coordinator**, set both limits in its config:
+
+```yaml
+concurrency:
+  max_workers: 6    # local pipeline concurrency on this coordinator
+  global_slots: 5   # active assignments across this PostgreSQL schema
+  project_slots: 3  # active assignments per repo_id, across coordinators
+```
+
+A project is the existing repository ID, not a worker node. Use consistent
+repository IDs and globally distinct task IDs in a shared state schema. Install
+the same version on all coordinators. Assignment schema v3 records one policy
+per schema; new clients inherit the stored policy even if YAML omits the keys.
+Conflicting values fail startup rather than silently loosening limits. To change
+the policy, stop coordinators, drain active work, update the singleton
+`dispatch_admission_limits` row and matching configuration together, then
+restart. Schemas that never enable admission keep their previous behavior.
+
+Set `priority` on a Task (integer, default 0; larger goes first). The DAG
+orders ready tasks by priority and preserves insertion order for ties.
+The durable queue is the existing PostgreSQL dispatch outbox: priority,
+then intent creation time, then event ID. Among due intents, the project
+window is applied before the global one so a full project cannot crowd out
+another. Dependency failures, missing prerequisites, completed or expired
+attempts do not consume new assignment slots. Reservation rechecks the
+window under the existing assignment transaction lock. Reserved, queued,
+running and ambiguous assignments count until resolved; redelivery reuses
+a pinned assignment without consuming another slot. Kubernetes still places
+Pods. There is no extra queue daemon or Kafka dependency.
+
+Temporary capacity pressure reuses the same dispatch intent. If the dispatch
+recovery deadline elapses while still waiting for admission, the run pauses
+with an admission error instead of recording a failed worker result. Restore
+capacity and resume the same run once its attempt lease is reclaimable.
+An already running task is never preempted by a higher priority arrival.
+
+To exercise admission, set `TEST_POSTGRES_DSN` to a disposable local PostgreSQL
+database and run `python -m pytest -q tests/execution/test_postgres_admission.py`
+from `orchestrator/`. These tests use real database transactions with simulated
+worker endpoints; they do not create Pods.
 
 ## Prepare the worker repository
 

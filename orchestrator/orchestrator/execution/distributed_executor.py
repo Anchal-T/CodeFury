@@ -21,6 +21,7 @@ from orchestrator.execution.assignment_store import (
     StoredAssignment,
 )
 from orchestrator.execution.executor import (
+    AdmissionPendingError,
     ExecutionConflictError,
     ExecutionHandle,
     ExecutionNotFoundError,
@@ -279,17 +280,40 @@ class DistributedExecutor:
         )
         deadline = time.monotonic() + self._dispatch_recovery_deadline_s
         backoff_s = 0.25
-        while outcome.state == "UNKNOWN" and time.monotonic() < deadline:
+        # With shared admission, temporary pressure must not become a failed
+        # worker report. Keep the original intent, refresh node health and
+        # leave the surrounding attempt heartbeat running throughout.
+        bounded = (
+            outcome.state != "ACKNOWLEDGED"
+            and self._assignments.admission_enabled
+        )
+        while time.monotonic() < deadline and (
+            outcome.state == "UNKNOWN"
+            or (bounded and outcome.state in {"RETRY_WAIT", "CLAIMED"})
+        ):
             time.sleep(min(backoff_s, max(0.0, deadline - time.monotonic())))
             backoff_s = min(backoff_s * 2, 2.0)
             follow_up = self._dispatcher.deliver_event(
-                event.event_id, candidates=candidates, excluded_nodes=excluded_nodes
+                event.event_id, candidates=None if bounded else candidates,
+                excluded_nodes=excluded_nodes,
             )
-            if follow_up.state != "CLAIMED":
+            if bounded or follow_up.state != "CLAIMED":
                 outcome = follow_up
             refreshed = self._outbox.get_event(event.event_id)
             if refreshed is not None:
                 event = refreshed
+        if bounded and outcome.state == "CLAIMED":
+            # A competing coordinator may bind the claim during our last wait.
+            event = self._outbox.get_event(event.event_id) or event
+        if bounded and (
+            outcome.state == "RETRY_WAIT"
+            or (outcome.state == "CLAIMED" and existing is None
+                and event.assignment_id is None and outcome.assignment_id is None)
+        ):
+            raise AdmissionPendingError(
+                None, "dispatch still queued for admission; resume the same attempt",
+                request=request,
+            )
         assignment = existing
         if outcome.assignment_id is not None:
             assignment = self._assignments.get_by_id(outcome.assignment_id) or existing
@@ -364,6 +388,11 @@ class DistributedExecutor:
             ) != request_identity_without_prompt(stored):
                 raise
             return stored, self._outbox.prepare_intent(stored)
+
+    def recovery_hints(self, attempts: dict[str, int]) -> tuple[set[str], float]:
+        if self._outbox is None:
+            return set(), 0.0
+        return self._outbox.recovery_hints(self.repo_id, attempts)
 
     def reconcile_dispatch_outbox(self, *, limit: int = 10) -> list:
         """Deliver/reconcile all due durable dispatch intents (startup path)."""

@@ -14,9 +14,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Self
 
+from orchestrator.execution import postgres_admission
 from orchestrator.execution.assignment_store import AssignmentStore
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _RESERVATION_LOCK_KEY = 0x434F444546555259
 
 
@@ -235,6 +236,7 @@ class PostgresAssignmentStore(AssignmentStore):
                     BEFORE UPDATE ON dispatch_outbox
                     FOR EACH ROW EXECUTE FUNCTION reject_dispatch_payload_update()"""
                 )
+            connection.execute(postgres_admission.LIMITS_SCHEMA)
             if row is None:
                 connection.execute(
                     "INSERT INTO assignment_schema_version(singleton, version) "
@@ -246,6 +248,21 @@ class PostgresAssignmentStore(AssignmentStore):
                     "UPDATE assignment_schema_version SET version=%s WHERE singleton=1",
                     (_SCHEMA_VERSION,),
                 )
+
+    def enable_admission(self, global_slots: int, project_slots: int) -> None:
+        with self._transaction() as connection:
+            postgres_admission.configure(connection, global_slots, project_slots)
+
+    @property
+    def admission_enabled(self) -> bool:
+        with self._lock:
+            return self._conn().execute(
+                "SELECT 1 FROM dispatch_admission_limits"
+            ).fetchone() is not None
+
+    def _check_admission(self, connection, request) -> None:
+        if self.admission_enabled:
+            postgres_admission.check_reservation(connection, request)
 
     @contextmanager
     def shared_transaction(self) -> Iterator[_PostgresConnection]:

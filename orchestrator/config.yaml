@@ -1,5 +1,8 @@
 concurrency:
     max_workers: 3 # tune to your laptop's free RAM
+    # Shared PostgreSQL distributed admission: enable both together.
+    # global_slots: 8
+    # project_slots: 4  # per repo_id, across coordinators
 
 budgets:
     # Per-level token caps enforced at dispatch; null disables a level's cap.

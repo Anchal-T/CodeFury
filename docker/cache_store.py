@@ -9,14 +9,10 @@ import re
 import subprocess
 import tempfile
 import threading
-import time
 from pathlib import Path
 from typing import Any, BinaryIO
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX dev hosts
-    fcntl = None  # type: ignore[assignment]
+from cache_capacity import _completed_entries, _evict_to_fit, publication_lock, stage_upload
 
 DEFAULT_CACHE_DIR = "/cache"
 DEFAULT_CACHE_MAX_BYTES = 2147483648
@@ -63,83 +59,6 @@ def sha256_file(path: Path) -> str:
     with Path(path).open("rb") as stream:
         return hash_stream(stream)
 
-
-def _completed_entries(cache_dir: Path) -> list[Path]:
-    if not cache_dir.is_dir():
-        return []
-    entries: list[Path] = []
-    for subdir in cache_dir.iterdir():
-        if subdir.name == ".tmp" or not subdir.is_dir():
-            continue
-        entries.extend(p for p in subdir.glob("*.bundle") if p.is_file())
-
-    def mtime(path: Path) -> float:
-        try:
-            return path.stat().st_mtime
-        except OSError:
-            return 0.0
-
-    return sorted(entries, key=lambda p: (mtime(p), str(p)))
-
-
-def _tmp_bytes(cache_dir: Path, exclude: Path | None) -> int:
-    tmp_dir = cache_dir / ".tmp"
-    if not tmp_dir.is_dir():
-        return 0
-    total = 0
-    for child in tmp_dir.iterdir():
-        if child == exclude or not child.is_file():
-            continue
-        try:
-            total += child.stat().st_size
-        except OSError:
-            continue
-    return total
-
-
-def _sweep_tmp(cache_dir: Path, *, max_age_s: float | None = 3600.0) -> None:
-    tmp_dir = cache_dir / ".tmp"
-    if not tmp_dir.is_dir():
-        return
-    cutoff = 0.0 if max_age_s is None else time.time() - max_age_s
-    for child in tmp_dir.iterdir():
-        try:
-            if child.is_file() and child.stat().st_mtime < cutoff:
-                child.unlink(missing_ok=True)
-        except OSError:
-            continue
-
-
-def _evict_to_fit(
-    cache_dir: Path,
-    max_bytes: int,
-    incoming: int,
-    keep_key: str,
-    keep_sha: str,
-    *,
-    exclude: Path | None = None,
-) -> None:
-    keep_name = f"{keep_sha}.bundle"
-    _sweep_tmp(cache_dir)
-    candidates: list[tuple[Path, int]] = []
-    total = _tmp_bytes(cache_dir, exclude)
-    for entry in _completed_entries(cache_dir):
-        if entry.parent.name == keep_key and entry.name == keep_name:
-            continue
-        try:
-            size = entry.stat().st_size
-        except OSError:
-            continue
-        candidates.append((entry, size))
-        total += size
-    for victim, victim_size in candidates:
-        if total + incoming <= max_bytes:
-            break
-        try:
-            victim.unlink()
-        except FileNotFoundError:
-            pass
-        total -= victim_size
 
 def _run_bundle_verify(
     source: Path, cwd: Path | None = None
@@ -193,63 +112,6 @@ def _verify_git_bundle(source: Path, cache_dir: Path, sha: str) -> None:
     }
     if sha.lower() not in advertised:
         raise ValueError(f"bundle does not advertise claimed SHA {sha!r}")
-
-def publish_bundle(
-    cache_dir: Path,
-    max_bytes: int,
-    *,
-    key: str,
-    sha: str,
-    expected_sha256: str,
-    tmp_path: Path,
-) -> int:
-    """Publish a staged bundle under an inter-process lock.
-
-    The staged file is always consumed (moved) on success or removed
-    on failure, so interrupted publishes never leak staging bytes.
-    """
-    root = Path(cache_dir)
-    root.mkdir(parents=True, exist_ok=True)
-    source = Path(tmp_path)
-    lock_stream = (root / ".publish.lock").open("a+")
-    try:
-        if fcntl is not None:
-            fcntl.flock(lock_stream, fcntl.LOCK_EX)
-        try:
-            normalized_key = validate_key(key)
-            normalized_sha = validate_sha(sha)
-            expected = _validate_expected_sha256(expected_sha256)
-            if max_bytes < 0:
-                raise ValueError("max_bytes must be non-negative")
-            if not source.is_file():
-                raise ValueError(f"tmp bundle not found: {source}")
-            actual = sha256_file(source)
-            if not hmac.compare_digest(actual, expected):
-                raise ValueError(
-                    f"sha256 mismatch: expected {expected}, got {actual}"
-                )
-            _verify_git_bundle(source, root, normalized_sha)
-            size = source.stat().st_size
-            if size > max_bytes:
-                raise ValueError("entry exceeds cache capacity")
-            final = root / normalized_key / f"{normalized_sha}.bundle"
-            _evict_to_fit(
-                root, max_bytes, size, normalized_key, normalized_sha,
-                exclude=source,
-            )
-            final.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(source, final)
-            os.utime(final, None)
-            return size
-        except BaseException:
-            try:
-                source.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-    finally:
-        lock_stream.close()
-
 
 def _env_cache_dir() -> Path:
     return Path(os.environ.get("CODEFURY_CACHE_DIR") or DEFAULT_CACHE_DIR)
@@ -325,15 +187,31 @@ class CacheStore:
     def publish(
         self, *, key: str, sha: str, expected_sha256: str, tmp_path: Path
     ) -> int:
-        with self._publish_lock:
-            size = publish_bundle(
-                self.cache_dir,
-                self.max_bytes,
-                key=key,
-                sha=sha,
-                expected_sha256=expected_sha256,
-                tmp_path=tmp_path,
-            )
+        with self._publish_lock, publication_lock(self.cache_dir):
+            try:
+                return self._publish_locked(key, sha, expected_sha256, tmp_path)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+    def upload(
+        self, stream: BinaryIO, size: int, key: str, sha: str, expected_sha256: str
+    ) -> int:
+        with self._publish_lock, publication_lock(self.cache_dir):
+            with stage_upload(self.cache_dir, self.max_bytes, stream, size) as source:
+                return self._publish_locked(key, sha, expected_sha256, source)
+
+    def _publish_locked(self, key: str, sha: str, digest: str, source: Path) -> int:
+        final = self.entry_path(key, sha)
+        expected = _validate_expected_sha256(digest)
+        actual = sha256_file(source)
+        if not hmac.compare_digest(actual, expected):
+            raise ValueError(f"sha256 mismatch: expected {expected}, got {actual}")
+        _verify_git_bundle(source, self.cache_dir, sha)
+        size = source.stat().st_size
+        _evict_to_fit(self.cache_dir, self.max_bytes, size, final, exclude=source)
+        final.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(source, final)
+        os.utime(final, None)
         return size
 
     def entry_path(self, key: str, sha: str) -> Path:
