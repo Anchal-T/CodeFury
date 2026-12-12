@@ -306,8 +306,15 @@ def _run_pipeline_body(
                 )
             return report
 
-        prompt = build_worker_prompt(task, knowledge_context, feedback)
         resolved_base_sha = base_sha if base_sha is not None else base_sha_provider()
+        shared = getattr(store, "role_context", None)
+        if shared is None:
+            prompt = build_worker_prompt(task, knowledge_context, feedback)
+        else:
+            context = shared.render(
+                "worker", task, repo_id, resolved_base_sha, attempt=attempt
+            )
+            prompt = context + build_worker_prompt(task, "", feedback)
         request = ExecutionRequest(
             repo_id=repo_id,
             task_id=task.id,
@@ -358,7 +365,11 @@ def _run_pipeline_body(
                 "task-end logging",
                 lambda: runlog.event("task_end", task_id=task.id, status=task.status),
             )
-        if memory is not None and report.summary.strip():
+        if shared is not None:
+            best_effort_side_effect(
+                task.id, "report provenance", lambda: shared.observe(task, repo_id, report)
+            )
+        elif memory is not None and report.summary.strip():
             best_effort_side_effect(
                 task.id,
                 "report indexing",

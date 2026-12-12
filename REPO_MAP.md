@@ -201,6 +201,12 @@ One line per file. Updated in the same commit as any file add/remove/rename (AGE
 - `orchestrator/tests/memory/test_index_source.py` — committed-source isolation, replacement refs, bounded extraction and parser fallback tests.
 - `orchestrator/tests/memory/test_index_search.py` — deterministic lexical, reference and vector retrieval tests.
 - `orchestrator/tests/memory/test_repository_index.py` — PostgreSQL index concurrency, scope isolation, stale rejection, reuse and rollback tests.
+- `orchestrator/orchestrator/memory/context_policy.py` — strict coordinator role grants and byte-bounded, provenance-preserving JSON evidence.
+- `orchestrator/orchestrator/memory/context_ledger.py` — PostgreSQL worker attempt evidence pins and fenced, accepted report receipts.
+- `orchestrator/orchestrator/memory/role_context.py` — role-specific retrieval of pinned source, references, maps and authorized report facts.
+- `orchestrator/tests/memory/test_context_policy.py` — role path boundaries, strict grants and UTF-8 budget tests.
+- `orchestrator/tests/memory/test_role_context.py` — PostgreSQL role ranking, scope, ledger, late snapshot, semantic and failure tests.
+- `orchestrator/tests/test_cli_role_context.py` — local child environment and four-role CLI hierarchy proof with a recording worker.
 - `orchestrator/orchestrator/memory/knowledge_docs.py` — Tier-1 markdown knowledge docs: read_latest + append-only UTC-timestamped sections + parse_sections for Tier-3 indexing.
 - `orchestrator/tests/memory/test_knowledge_docs.py` — knowledge docs tests: missing-file reads, timestamped appends, history preservation.
 - `orchestrator/orchestrator/governance/__init__.py` — package marker for governance.

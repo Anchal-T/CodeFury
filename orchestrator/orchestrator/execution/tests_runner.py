@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from orchestrator.config_models import PYTEST_NO_TESTS_EXIT_CODE
+from orchestrator.execution.runner import worker_environment
 
 TEST_TIMEOUT_S = 600.0
 
@@ -36,6 +37,7 @@ def run_tests(
             test_command,
             cwd=str(cwd),
             shell=False,
+            env=worker_environment(),
             capture_output=True,
             text=True,
             timeout=timeout,

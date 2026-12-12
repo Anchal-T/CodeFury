@@ -387,7 +387,14 @@ def build_graph(
                 recovered_reports,
             ) = _resume_plan(persisted)
         else:
-            children = decomposer.decompose(parent)
+            shared = getattr(store, "role_context", None)
+            if shared is None:
+                children = decomposer.decompose(parent)
+            else:
+                context = await asyncio.to_thread(
+                    shared.plan, "manager", parent, repo_id, base_sha_provider
+                )
+                children = decomposer.decompose(parent, context=context)
             if not children:
                 return _fail_fast(parent, ["manager produced no sub-tasks"])
             try:

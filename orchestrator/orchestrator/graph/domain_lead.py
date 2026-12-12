@@ -15,6 +15,7 @@ from orchestrator.execution.merge_errors import MergeConflictError
 from orchestrator.execution.repository_service import RepositoryService
 from orchestrator.execution.worktree_manager import WorktreeManager
 from orchestrator.graph.merge_gate import require_reviewed_tip
+from orchestrator.graph.worker_attempt_leases import record_publication
 from orchestrator.memory.store import StateStore
 
 
@@ -112,6 +113,7 @@ def lead_review(
                     f"reconciliation merge failed for {recon.id}: {exc}"
                 )
             else:
+                record_publication(store, worktrees, report)
                 decision.merged_recons.append(recon.id)
             resolve(recon.id)
         else:
