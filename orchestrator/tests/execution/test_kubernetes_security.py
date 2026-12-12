@@ -137,7 +137,28 @@ def test_rbac_keeps_worker_identity_permissionless() -> None:
             assert "*" not in rule.get("verbs", [])
             if "secrets" in rule.get("resources", []):
                 assert rule.get("resourceNames") == ["codefury-cache-token"]
-    assert all(role["kind"] == "Role" for role in roles)  # no ClusterRole
+    # The only ClusterRole is the RuntimeClass preflight reader: RuntimeClass
+    # is cluster-scoped, so the namespaced Role cannot grant it. Read-only,
+    # bound solely to the controller ServiceAccount.
+    cluster_roles = [doc for doc in docs if doc["kind"] == "ClusterRole"]
+    assert len(cluster_roles) == 1
+    cluster_rules = cluster_roles[0].get("rules", [])
+    assert len(cluster_rules) == 1
+    assert cluster_rules[0]["apiGroups"] == ["node.k8s.io"]
+    assert cluster_rules[0]["resources"] == ["runtimeclasses"]
+    assert set(cluster_rules[0]["verbs"]) <= {"get", "list", "watch"}
+    cluster_bindings = [
+        doc for doc in docs if doc["kind"] == "ClusterRoleBinding"
+    ]
+    assert len(cluster_bindings) == 1
+    subjects = cluster_bindings[0].get("subjects", [])
+    assert subjects == [
+        {
+            "kind": "ServiceAccount",
+            "name": "codefury-controller",
+            "namespace": "codefury-workers",
+        }
+    ]
 
 
 def test_networkpolicies_deny_by_default_with_narrow_exceptions() -> None:

@@ -77,3 +77,34 @@ roleRef:
   kind: Role
   name: codefury-controller
   apiGroup: rbac.authorization.k8s.io
+---
+# RuntimeClass preflight (ANC-24): RuntimeClass is cluster-scoped, so the
+# namespaced Role above cannot read it and an in-cluster controller would
+# fail authorization on the require_runtime_class check even when gVisor
+# is installed. This ClusterRole grants read-only RuntimeClass discovery
+# and nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: codefury-controller-runtimeclass-reader
+  labels:
+    app.kubernetes.io/part-of: codefury
+rules:
+  - apiGroups: ["node.k8s.io"]
+    resources: ["runtimeclasses"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: codefury-controller-runtimeclass-reader
+  labels:
+    app.kubernetes.io/part-of: codefury
+subjects:
+  - kind: ServiceAccount
+    name: codefury-controller
+    namespace: codefury-workers
+roleRef:
+  kind: ClusterRole
+  name: codefury-controller-runtimeclass-reader
+  apiGroup: rbac.authorization.k8s.io

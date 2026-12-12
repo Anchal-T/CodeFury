@@ -163,9 +163,12 @@ kubectl --context kind-codefury -n codefury-workers get codefuryexecutions.codef
 ## Security model
 
 - **Namespace boundary.** Every Job and Pod the runtime creates lives
-  in `codefury-workers`. The controller Role is namespaced (no ClusterRole),
-  so even the trusted identity cannot touch other namespaces or
-  cluster-scoped resources.
+  in `codefury-workers`. The controller Role is namespaced, so the trusted
+  identity cannot touch other namespaces; the sole ClusterRole exception
+  is read-only RuntimeClass discovery for the ANC-24 preflight
+  (`get/list/watch` on `runtimeclasses.node.k8s.io`, bound only to the
+  controller ServiceAccount) — RuntimeClass is cluster-scoped and cannot
+  be granted by a namespaced Role.
 - **Controller identity (`codefury-controller`).** The trusted runtime
   identity, used when the controller itself runs in-cluster. In local kind
   development the controller runs out-of-cluster with kubeconfig

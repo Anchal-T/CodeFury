@@ -95,7 +95,10 @@ non-root, capability-free, and on `emptyDir` volumes only. ANC-24 adds:
 - **Verify the restricted controller identity, not kubeconfig.** The
   in-cluster `codefury-controller` ServiceAccount's Role is namespaced and
   limited to Jobs/Pods/Pod exec plus `get` on the single named
-  `codefury-cache-token` Secret. Check the *effective* permissions with
+  `codefury-cache-token` Secret; the sole ClusterRole exception is
+  read-only RuntimeClass discovery (`get/list/watch` on `runtimeclasses`),
+  which the `require_runtime_class` preflight needs because RuntimeClass
+  is cluster-scoped. Check the *effective* permissions with
   impersonation before trusting a deployment:
 
   ```bash
