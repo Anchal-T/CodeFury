@@ -99,6 +99,14 @@ def _prepared(
     return runtime, client, session, request, captured
 
 
+def test_release_staging_keeps_job_until_publication(tmp_path: Path, git_init: Any) -> None:
+    runtime, client, session, _, _ = _prepared(tmp_path, git_init)
+    assert session.artifact_dir.exists()
+    runtime.release_staging(session)
+    assert not session.artifact_dir.exists()
+    assert not client.deleted_calls and not session.cleaned
+
+
 def test_prepare_and_run_happy_path(tmp_path: Path, git_init: Any) -> None:
     runtime, client, session, request, captured = _prepared(tmp_path, git_init)
 

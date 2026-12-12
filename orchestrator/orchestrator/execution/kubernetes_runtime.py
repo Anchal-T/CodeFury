@@ -283,7 +283,7 @@ class KubernetesRuntime:
         self.shared = artifacts
 
     def release_staging(self, session: object) -> None:
-        if not isinstance(session, _KubernetesSession):
+        if not isinstance(session, KubernetesSession):
             raise TypeError("expected a Kubernetes session")
         session.temp_dir.cleanup()
 
